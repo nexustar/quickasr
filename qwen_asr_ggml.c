@@ -627,7 +627,7 @@ static struct ggml_tensor *linear(struct ggml_context *c, struct ggml_tensor *w,
     return ggml_add(c, ggml_mul_mat(c, w, x), b);
 }
 
-float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len) {
+static float *encoder_forward_once(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len) {
     gdec_t *g = (gdec_t *)ctx->ggml_dec;
     const qwen_config_t *cfg = &ctx->config;
     int d = cfg->enc_d_model, hd = cfg->enc_head_dim, heads = cfg->enc_heads;
@@ -731,6 +731,43 @@ float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_fram
     ggml_free(c);
     if (!ok) { free(out); qwen_ggml_lost(ctx); return NULL; }
     *out_seq_len = T;
+    return out;
+}
+
+/* Long audio as several graphs of whole attention windows (they don't see each
+ * other, so the result is the same): one graph for half an hour of audio would
+ * need tens of GB. mel is [128][mel_frames]. */
+float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len) {
+    const qwen_config_t *cfg = &ctx->config;
+    int cs = cfg->enc_chunk_size;
+    int win = (cfg->enc_n_window_infer / cs) * cs;
+    if (win <= 0) win = cs;
+    int group = win * (3200 / win > 0 ? 3200 / win : 1);
+    if (mel_frames <= group) return encoder_forward_once(ctx, mel, mel_frames, out_seq_len);
+
+    int od = cfg->enc_output_dim, total = 0, cap = 0;
+    float *out = NULL;
+    float *slice = (float *)malloc((size_t)128 * group * sizeof(float));
+    if (!slice) return NULL;
+    for (int f0 = 0; f0 < mel_frames; f0 += group) {
+        int n = mel_frames - f0 < group ? mel_frames - f0 : group;
+        for (int b = 0; b < 128; b++)
+            memcpy(slice + (size_t)b * n, mel + (size_t)b * mel_frames + f0, (size_t)n * sizeof(float));
+        int t = 0;
+        float *part = encoder_forward_once(ctx, slice, n, &t);
+        if (!part) { free(slice); free(out); return NULL; }
+        if (total + t > cap) {
+            cap = (total + t) * 2;
+            float *grown = (float *)realloc(out, (size_t)cap * od * sizeof(float));
+            if (!grown) { free(part); free(slice); free(out); return NULL; }
+            out = grown;
+        }
+        memcpy(out + (size_t)total * od, part, (size_t)t * od * sizeof(float));
+        total += t;
+        free(part);
+    }
+    free(slice);
+    *out_seq_len = total;
     return out;
 }
 
