@@ -24,7 +24,7 @@ This keeps encoder recomputation under control. For long streams, a **sliding wi
 
 These limits activate automatically when the stream is long enough to exceed them. For short files or live sessions under ~40 s, they have no effect.
 
-`--stream --silent` has a special non-interactive behavior for file input: it skips chunk-by-chunk streaming and runs one direct final refinement pass. (For live stdin streaming, chunked mode is still used.)
+`--stream --silent` streams the same way and prints only the final text.
 
 `--stream-json` replaces the plain token stream with one JSON object per line:
 

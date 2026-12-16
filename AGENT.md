@@ -211,11 +211,6 @@ Debug/env switch:
 - `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a one-pass draft (debug/regression only; output is identical either way)
 
-Important caveat:
-- In streaming mode, if no token callback is installed (for example CLI `--silent`),
-  the code uses direct final refinement instead of interactive chunk emission.
-  This path is not representative of interactive stream throughput.
-
 ## Cohere Models
 
 - `qwen_load()` checks `config.json` for `model_type: cohere_asr_v2` and loads

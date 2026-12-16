@@ -1712,26 +1712,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         return NULL;
     }
 
-    /* In non-interactive mode (no token callback) with pre-loaded audio,
-     * streaming chunks are not externally consumed and the final answer is
-     * already produced by a full refinement pass. Skip chunk-by-chunk
-     * decoding entirely. (In live mode we must still use the chunked loop.) */
-    if (!ctx->token_cb && !ctx->stream_update_cb && !live) {
-        if (qwen_verbose >= 2) {
-            fprintf(stderr, "Streaming: no token callback, using direct final refinement\n");
-        }
-        if (audio_n_samples > INT_MAX) {
-            qwen_tokenizer_free(tokenizer);
-            free(compacted_samples);
-            return NULL;
-        }
-        char *text = transcribe_segment(ctx, audio_samples, (int)audio_n_samples,
-                                        tokenizer, NULL, 0, NULL);
-        qwen_tokenizer_free(tokenizer);
-        free(compacted_samples);
-        return text;
-    }
-
     /* Raw decoded history (language + <asr_text> + text), tokenized. */
     int *raw_tokens = (int *)malloc(8192 * sizeof(int));
     int n_raw_tokens = 0;
