@@ -1,0 +1,2209 @@
+/*
+ * cohere_asr.c - Cohere Transcribe 2 (cohere-transcribe-2.0, -nano)
+ *
+ * Front end (NeMo style, as transformers' CohereAsrFeatureExtractor without dither):
+ *   preemphasis 0.97 -> STFT (n_fft 512, Hann 400 centered, hop 160, zero pad)
+ *   -> power -> 128 Slaney mel -> ln(x + 2^-24) -> per-bin mean/std over the clip
+ * Encoder (FastConformer):
+ *   Conv2D 3x3/2 (1->C) SiLU, 2x [depthwise 3x3/2 + pointwise 1x1, SiLU] (time/8, mel/8)
+ *   -> Linear(C*16 -> D); N macaron blocks, pre-RMSNorm:
+ *   x += FF1/2; x += MHSA (QK RMSNorm per head, RoPE, full attention); x += Conv; x += FF2/2
+ *   Conv module: pointwise(D->2D) GLU, depthwise k (BatchNorm folded in), SiLU, pointwise.
+ *   Final RMSNorm.
+ * Decoder: Linear bridge (D -> Hd), L layers of pre-RMSNorm
+ *   causal GQA self-attention (QK norm, RoPE) / cross-attention (QK norm) / SwiGLU,
+ *   final RMSNorm, logits tied to the token embedding.
+ * Prompt: ▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|verbatim|> <|lang|>
+ */
+
+#include "cohere_asr.h"
+#include "cohere_asr_impl.h"
+#include "qwen_asr.h"
+#include "qwen_asr_kernels.h"
+#include "qwen_asr_safetensors.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <time.h>
+
+
+/* ========================================================================
+ * Small JSON helpers (config.json, tokenizer.json)
+ * ======================================================================== */
+
+static char *read_text_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = '\0';
+    if (len) *len = got;
+    return buf;
+}
+
+static const char *js_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+    return p;
+}
+
+/* p at the opening quote; returns the char after the closing quote. */
+static const char *js_skip_string(const char *p, const char *end) {
+    p++;
+    while (p < end && *p != '"') p += (*p == '\\') ? 2 : 1;
+    return p < end ? p + 1 : end;
+}
+
+static const char *js_skip_value(const char *p, const char *end) {
+    p = js_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') return js_skip_string(p, end);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (p < end) {
+            if (*p == '"') { p = js_skip_string(p, end); continue; }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') { depth--; if (depth == 0) return p + 1; }
+            p++;
+        }
+        return end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+static void utf8_put(char **o, unsigned cp) {
+    char *s = *o;
+    if (cp < 0x80) *s++ = (char)cp;
+    else if (cp < 0x800) { *s++ = (char)(0xC0 | (cp >> 6)); *s++ = (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) {
+        *s++ = (char)(0xE0 | (cp >> 12)); *s++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+        *s++ = (char)(0x80 | (cp & 0x3F));
+    } else {
+        *s++ = (char)(0xF0 | (cp >> 18)); *s++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+        *s++ = (char)(0x80 | ((cp >> 6) & 0x3F)); *s++ = (char)(0x80 | (cp & 0x3F));
+    }
+    *o = s;
+}
+
+static unsigned hex4(const char *p) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v = v * 16 + (unsigned)(c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+    }
+    return v;
+}
+
+/* Decode the JSON string at p (opening quote) into a malloc'd UTF-8 string. */
+static char *js_string(const char *p, const char *end, const char **after) {
+    const char *q = js_skip_string(p, end);
+    if (after) *after = q;
+    char *out = (char *)malloc((size_t)(q - p) * 2 + 4);
+    if (!out) return NULL;
+    char *o = out;
+    for (p++; p < q - 1; p++) {
+        if (*p != '\\') { *o++ = *p; continue; }
+        p++;
+        switch (*p) {
+        case 'n': *o++ = '\n'; break;
+        case 't': *o++ = '\t'; break;
+        case 'r': *o++ = '\r'; break;
+        case 'b': *o++ = '\b'; break;
+        case 'f': *o++ = '\f'; break;
+        case 'u': {
+            unsigned cp = hex4(p + 1);
+            p += 4;
+            if (cp >= 0xD800 && cp < 0xDC00 && p + 6 < q && p[1] == '\\' && p[2] == 'u') {
+                unsigned lo = hex4(p + 3);
+                if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p += 6; }
+            }
+            utf8_put(&o, cp);
+            break;
+        }
+        default: *o++ = *p; break;
+        }
+    }
+    *o = '\0';
+    return out;
+}
+
+/* Value of `key` among the direct members of the object starting at obj ('{'). */
+static const char *js_get(const char *obj, const char *end, const char *key) {
+    if (!obj) return NULL;
+    const char *p = js_ws(obj, end);
+    if (p >= end || *p != '{') return NULL;
+    const char *oend = js_skip_value(p, end);
+    p++;
+    size_t klen = strlen(key);
+    while (p < oend) {
+        p = js_ws(p, oend);
+        if (*p == '}') break;
+        if (*p != '"') { p++; continue; }
+        const char *ks = p + 1;
+        const char *ke = js_skip_string(p, oend) - 1;
+        p = js_ws(ke + 1, oend);
+        if (*p != ':') return NULL;
+        p = js_ws(p + 1, oend);
+        if ((size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) return p;
+        p = js_skip_value(p, oend);
+        p = js_ws(p, oend);
+        if (*p == ',') p++;
+    }
+    return NULL;
+}
+
+static double js_num(const char *obj, const char *end, const char *key, double dflt) {
+    const char *v = js_get(obj, end, key);
+    if (!v || !(*v == '-' || (*v >= '0' && *v <= '9'))) return dflt;
+    return strtod(v, NULL);
+}
+
+/* ========================================================================
+ * Model
+ * ======================================================================== */
+
+
+static const struct { const char *code, *name; } CO_LANGS[] = {
+    {"ar", "Arabic"}, {"de", "German"}, {"el", "Greek"}, {"en", "English"},
+    {"es", "Spanish"}, {"fr", "French"}, {"it", "Italian"}, {"ja", "Japanese"},
+    {"ko", "Korean"}, {"nl", "Dutch"}, {"pl", "Polish"}, {"pt", "Portuguese"},
+    {"vi", "Vietnamese"}, {"zh", "Chinese"},
+};
+#define CO_N_LANGS ((int)(sizeof(CO_LANGS) / sizeof(CO_LANGS[0])))
+
+static double now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+int cohere_is_model_dir(const char *model_dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/config.json", model_dir);
+    size_t n = 0;
+    char *js = read_text_file(path, &n);
+    if (!js) return 0;
+    const char *v = js_get(js, js + n, "model_type");
+    int yes = v && strncmp(v, "\"cohere_asr_v2\"", 15) == 0;
+    free(js);
+    return yes;
+}
+
+/* ---- weight loading ---- */
+
+static const safetensor_t *co_find(multi_safetensors_t *ms, const char *name, safetensors_file_t **sf) {
+    const safetensor_t *t = multi_safetensors_find(ms, name, sf);
+    if (!t) fprintf(stderr, "cohere: weight not found: %s\n", name);
+    return t;
+}
+
+static float *co_f32(multi_safetensors_t *ms, const char *name) {
+    safetensors_file_t *sf = NULL;
+    const safetensor_t *t = co_find(ms, name, &sf);
+    if (!t) return NULL;
+    if (!safetensor_is_bf16(t)) return safetensors_get_f32(sf, t);
+    const uint16_t *b = safetensors_get_bf16_direct(sf, t);
+    size_t n = (size_t)safetensor_numel(t);
+    float *f = (float *)malloc(n * sizeof(float));
+    if (!f || !b) { free(f); return NULL; }
+    uint32_t *d = (uint32_t *)(void *)f;
+    for (size_t i = 0; i < n; i++) d[i] = (uint32_t)b[i] << 16;
+    return f;
+}
+
+static uint16_t *co_bf16(multi_safetensors_t *ms, const char *name) {
+    safetensors_file_t *sf = NULL;
+    const safetensor_t *t = co_find(ms, name, &sf);
+    if (!t) return NULL;
+    if (!safetensor_is_bf16(t)) {
+        fprintf(stderr, "cohere: %s is not bf16\n", name);
+        return NULL;
+    }
+    return safetensors_get_bf16_direct(sf, t);
+}
+
+static int co_weight(co_model_t *m, multi_safetensors_t *ms, co_w_t *w, const char *name, int out, int in) {
+    w->out = out; w->in = in; w->f = NULL; w->h = NULL;
+    if (m->enc_f32) w->f = co_f32(ms, name);
+    else w->h = co_bf16(ms, name);
+    return (w->f || w->h) ? 0 : -1;
+}
+
+static void co_linear(float *y, const float *x, const co_w_t *w, const float *b, int seq) {
+    if (w->f) qwen_linear(y, x, w->f, b, seq, w->in, w->out);
+    else qwen_linear_bf16(y, x, w->h, b, seq, w->in, w->out);
+}
+
+static int parse_config(co_model_t *m, const char *model_dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/config.json", model_dir);
+    size_t n = 0;
+    char *js = read_text_file(path, &n);
+    if (!js) return -1;
+    const char *end = js + n;
+    const char *e = js_get(js, end, "encoder_config");
+    const char *d = js_get(js, end, "decoder_config");
+    const char *a = js_get(js, end, "alignment_head_config");
+    if (!e || !d) { free(js); return -1; }
+    m->D = (int)js_num(e, end, "hidden_size", 0);
+    m->n_layers = (int)js_num(e, end, "num_hidden_layers", 0);
+    m->n_heads = (int)js_num(e, end, "num_attention_heads", 0);
+    m->inter = (int)js_num(e, end, "intermediate_size", 0);
+    m->ksize = (int)js_num(e, end, "conv_kernel_size", 9);
+    m->sub_ch = (int)js_num(e, end, "subsampling_conv_channels", 256);
+    m->eps = (float)js_num(e, end, "rms_norm_eps", 1e-6);
+    m->enc_theta = (float)js_num(js_get(e, end, "rope_parameters"), end, "rope_theta", 10000.0);
+    m->hd = m->n_heads ? m->D / m->n_heads : 0;
+    m->Hd = (int)js_num(d, end, "hidden_size", 0);
+    m->n_dec = (int)js_num(d, end, "num_hidden_layers", 0);
+    m->dh = (int)js_num(d, end, "num_attention_heads", 0);
+    m->dkv = (int)js_num(d, end, "num_key_value_heads", m->dh);
+    m->dhd = (int)js_num(d, end, "head_dim", m->dh ? m->Hd / m->dh : 0);
+    m->dinter = (int)js_num(d, end, "intermediate_size", 0);
+    m->vocab = (int)js_num(d, end, "vocab_size", 0);
+    m->dec_theta = (float)js_num(js_get(d, end, "rope_parameters"), end, "rope_theta", 10000.0);
+    m->ctc_layer = a ? (int)js_num(a, end, "word_timestamp_layer", 8) : 8;
+    free(js);
+    if (m->D <= 0 || m->n_layers <= 0 || m->n_layers > CO_MAX_ENC_LAYERS || m->Hd <= 0 ||
+        m->n_dec <= 0 || m->n_dec > CO_MAX_DEC_LAYERS || m->vocab <= 0 || m->hd * m->n_heads != m->D) {
+        fprintf(stderr, "cohere: unexpected config.json\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int load_tokenizer(co_model_t *m, const char *model_dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/tokenizer.json", model_dir);
+    size_t n = 0;
+    char *js = read_text_file(path, &n);
+    if (!js) { fprintf(stderr, "cohere: cannot read %s\n", path); return -1; }
+    const char *end = js + n;
+    const char *model = js_get(js, end, "model");
+    const char *vocab = js_get(model, end, "vocab");
+    if (!vocab || *vocab != '{') { free(js); return -1; }
+    m->pieces = (char **)calloc((size_t)m->vocab, sizeof(char *));
+    m->byte_of = (short *)malloc((size_t)m->vocab * sizeof(short));
+    for (int i = 0; i < m->vocab; i++) m->byte_of[i] = -1;
+    char **raw = (char **)calloc((size_t)m->vocab, sizeof(char *));
+    const char *vend = js_skip_value(vocab, end);
+    const char *p = vocab + 1;
+    while (p < vend) {
+        p = js_ws(p, vend);
+        if (*p != '"') { p++; continue; }
+        const char *after;
+        char *key = js_string(p, vend, &after);
+        p = js_ws(after, vend);
+        if (*p == ':') p++;
+        long id = strtol(p, (char **)&p, 10);
+        if (id >= 0 && id < m->vocab && !raw[id]) raw[id] = key;
+        else free(key);
+        p = js_ws(p, vend);
+        if (*p == ',') p++;
+    }
+    free(js);
+
+    m->tok_eos = m->tok_space = m->tok_ctx = m->tok_sot = m->tok_pnc = -1;
+    m->tok_verbatim = m->tok_clean = m->tok_unklang = -1;
+    m->n_special = 0;
+    for (int i = 0; i < m->vocab; i++) {
+        const char *s = raw[i];
+        if (!s) continue;
+        size_t l = strlen(s);
+        int special = (s[0] == '<' && l > 2 && s[l - 1] == '>' &&
+                       !(l == 6 && s[1] == '0' && s[2] == 'x'));
+        if (special && i + 1 > m->n_special) m->n_special = i + 1;
+        if (!strcmp(s, "<|endoftext|>")) m->tok_eos = i;
+        else if (!strcmp(s, "\xE2\x96\x81")) m->tok_space = i;
+        else if (!strcmp(s, "<|startofcontext|>")) m->tok_ctx = i;
+        else if (!strcmp(s, "<|startoftranscript|>")) m->tok_sot = i;
+        else if (!strcmp(s, "<|pnc|>")) m->tok_pnc = i;
+        else if (!strcmp(s, "<|verbatim|>")) m->tok_verbatim = i;
+        else if (!strcmp(s, "<|clean|>")) m->tok_clean = i;
+        else if (!strcmp(s, "<|unklang|>")) m->tok_unklang = i;
+        if (special) continue;
+        if (l == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>') {
+            m->byte_of[i] = (short)(hex4((char[]){'0', '0', s[3], s[4]}) & 0xFF);
+            continue;
+        }
+        /* replace ▁ (E2 96 81) with ' ' */
+        char *o = (char *)malloc(l + 1), *q = o;
+        for (size_t k = 0; k < l;) {
+            if (k + 2 < l + 0 && (unsigned char)s[k] == 0xE2 && (unsigned char)s[k + 1] == 0x96 &&
+                (unsigned char)s[k + 2] == 0x81) { *q++ = ' '; k += 3; }
+            else *q++ = s[k++];
+        }
+        *q = '\0';
+        m->pieces[i] = o;
+    }
+    m->special = (char **)calloc((size_t)(m->n_special + 1), sizeof(char *));
+    for (int i = 0; i < m->n_special; i++) { m->special[i] = raw[i]; raw[i] = NULL; }
+    for (int i = 0; i < m->vocab; i++) free(raw[i]);
+    free(raw);
+    if (m->tok_eos < 0 || m->tok_space < 0 || m->tok_ctx < 0 || m->tok_sot < 0 || m->tok_pnc < 0 ||
+        m->tok_verbatim < 0 || m->tok_unklang < 0) {
+        fprintf(stderr, "cohere: tokenizer.json lacks the prompt tokens\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int lang_token(const co_model_t *m, const char *code) {
+    char want[16];
+    snprintf(want, sizeof(want), "<|%s|>", code);
+    for (int i = 0; i < m->n_special; i++)
+        if (m->special[i] && !strcmp(m->special[i], want)) return i;
+    return -1;
+}
+
+/* ---- mel filters (transformers' mel_filter_bank, slaney scale and norm) ---- */
+
+static double hz_to_mel(double f) {
+    double m = 3.0 * f / 200.0;
+    if (f >= 1000.0) m = 15.0 + log(f / 1000.0) * (27.0 / log(6.4));
+    return m;
+}
+
+static double mel_to_hz(double m) {
+    double f = 200.0 * m / 3.0;
+    if (m >= 15.0) f = 1000.0 * exp(log(6.4) / 27.0 * (m - 15.0));
+    return f;
+}
+
+static void build_mel(co_model_t *m) {
+    double ff[CO_MEL + 2];
+    double mmax = hz_to_mel(8000.0);
+    for (int i = 0; i < CO_MEL + 2; i++) ff[i] = mel_to_hz(mmax * i / (CO_MEL + 1));
+    m->mel_fb = (float *)calloc((size_t)CO_MEL * CO_NFREQ, sizeof(float));
+    for (int k = 0; k < CO_NFREQ; k++) {
+        double f = 8000.0 * k / (CO_NFREQ - 1);
+        for (int j = 0; j < CO_MEL; j++) {
+            double down = -(ff[j] - f) / (ff[j + 1] - ff[j]);
+            double up = (ff[j + 2] - f) / (ff[j + 2] - ff[j + 1]);
+            double v = down < up ? down : up;
+            if (v < 0) v = 0;
+            v *= 2.0 / (ff[j + 2] - ff[j]);
+            m->mel_fb[(size_t)j * CO_NFREQ + k] = (float)v;
+        }
+    }
+    memset(m->hann, 0, sizeof(m->hann));
+    int off = (CO_NFFT - CO_WIN) / 2;
+    for (int i = 0; i < CO_WIN; i++)
+        m->hann[off + i] = (float)(0.5 - 0.5 * cos(2.0 * M_PI * i / (CO_WIN - 1)));
+    for (int i = 0; i < CO_NFFT / 2; i++) {
+        m->tw_re[i] = (float)cos(-2.0 * M_PI * i / CO_NFFT);
+        m->tw_im[i] = (float)sin(-2.0 * M_PI * i / CO_NFFT);
+    }
+}
+
+static void fft512(const co_model_t *m, float *re, float *im) {
+    int n = CO_NFFT;
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        int half = len >> 1, step = n / len;
+        for (int i = 0; i < n; i += len) {
+            for (int k = 0; k < half; k++) {
+                float wr = m->tw_re[k * step], wi = m->tw_im[k * step];
+                float xr = re[i + k + half], xi = im[i + k + half];
+                float tr = xr * wr - xi * wi, ti = xr * wi + xi * wr;
+                re[i + k + half] = re[i + k] - tr; im[i + k + half] = im[i + k] - ti;
+                re[i + k] += tr; im[i + k] += ti;
+            }
+        }
+    }
+}
+
+/* ---- threading: split [0, n) over the kernel pool ---- */
+typedef void (*co_range_fn)(void *arg, int start, int end);
+typedef struct { co_range_fn f; void *arg; int n; } co_par_t;
+static void co_par_worker(int tid, int nt, void *arg) {
+    co_par_t *p = (co_par_t *)arg;
+    int s = (int)((long long)p->n * tid / nt), e = (int)((long long)p->n * (tid + 1) / nt);
+    if (e > s) p->f(p->arg, s, e);
+}
+static void co_par(co_range_fn f, void *arg, int n) {
+    co_par_t p = {f, arg, n};
+    if (n < 2) { if (n > 0) f(arg, 0, n); return; }
+    qwen_parallel_for(co_par_worker, &p);
+}
+
+typedef struct { const co_model_t *m; const float *x; int n; float *mel; } co_melf_t;
+static void mel_frames(void *arg, int t0, int t1) {
+    co_melf_t *a = (co_melf_t *)arg;
+    const co_model_t *m = a->m;
+    const float *x = a->x;
+    int n = a->n;
+    float *mel = a->mel;
+    float re[CO_NFFT], im[CO_NFFT], pw[CO_NFREQ];
+    for (int t = t0; t < t1; t++) {
+        int start = t * CO_HOP - CO_NFFT / 2;
+        for (int i = 0; i < CO_NFFT; i++) {
+            int s = start + i;
+            float v = 0.0f;
+            if (s >= 0 && s < n) v = s == 0 ? x[0] : x[s] - 0.97f * x[s - 1];
+            re[i] = v * m->hann[i];
+            im[i] = 0.0f;
+        }
+        fft512(m, re, im);
+        for (int k = 0; k < CO_NFREQ; k++) pw[k] = re[k] * re[k] + im[k] * im[k];
+        for (int j = 0; j < CO_MEL; j++) {
+            const float *fb = m->mel_fb + (size_t)j * CO_NFREQ;
+            float s = 0.0f;
+            for (int k = 0; k < CO_NFREQ; k++) s += fb[k] * pw[k];
+            mel[(size_t)t * CO_MEL + j] = logf(s + 5.9604645e-08f);
+        }
+    }
+}
+
+/* [T, 128] normalized log-mel, T = n / 160 (the frames the HF extractor marks valid). */
+static float *co_mel(const co_model_t *m, const float *x, int n, int *out_T) {
+    int T = n / CO_HOP;
+    *out_T = T;
+    if (T < 2) return NULL;
+    float *mel = (float *)malloc((size_t)T * CO_MEL * sizeof(float));
+    co_melf_t mf = {m, x, n, mel};
+    co_par(mel_frames, &mf, T);
+    for (int j = 0; j < CO_MEL; j++) {
+        double mean = 0.0, var = 0.0;
+        for (int t = 0; t < T; t++) mean += mel[(size_t)t * CO_MEL + j];
+        mean /= T;
+        for (int t = 0; t < T; t++) {
+            double d = mel[(size_t)t * CO_MEL + j] - mean;
+            var += d * d;
+        }
+        float sd = (float)sqrt(var / (T - 1)) + 1e-5f;
+        for (int t = 0; t < T; t++) {
+            float *v = &mel[(size_t)t * CO_MEL + j];
+            *v = (float)((*v - mean) / sd);
+        }
+    }
+    return mel;
+}
+
+/* ---- encoder ---- */
+
+
+typedef struct { float *y; const float *a, *b; int width; } co_silu_t;
+static void silu_rows(void *arg, int s, int e) {
+    co_silu_t *t = (co_silu_t *)arg;
+    size_t o = (size_t)s * t->width;
+    qwen_silu_mul_range(t->y + o, t->a + o, t->b ? t->b + o : NULL, (e - s) * t->width);
+}
+/* y = SiLU(a) * b over rows x width (b may be NULL; y may alias a) */
+static void par_silu_mul(float *y, const float *a, const float *b, int rows, int width) {
+    co_silu_t t = {y, a, b, width};
+    co_par(silu_rows, &t, rows);
+}
+static void silu_n(float *x, size_t n) {
+    int w = 1024;
+    par_silu_mul(x, x, NULL, (int)(n / w), w);
+    if (n % w) qwen_silu_mul_range(x + n - n % w, x + n - n % w, NULL, (int)(n % w));
+}
+
+/* conv0: 3x3 stride 2 pad 1, 1 -> C channels, mel [T][128] -> channels-last [H1][64][C], SiLU */
+typedef struct { float *out; const float *in, *wt, *b; int T, H1, C; } co_conv0_t;
+static void conv0_rows(void *arg, int s, int e) {
+    co_conv0_t *t = (co_conv0_t *)arg;
+    int C = t->C, W = CO_MEL, W1 = CO_MEL / 2;
+    for (int oh = s; oh < e; oh++) {
+        for (int ow = 0; ow < W1; ow++) {
+            float *o = t->out + ((size_t)oh * W1 + ow) * C;
+            memcpy(o, t->b, (size_t)C * sizeof(float));
+            for (int kh = 0; kh < 3; kh++) {
+                int ih = 2 * oh - 1 + kh;
+                if (ih < 0 || ih >= t->T) continue;
+                for (int kw = 0; kw < 3; kw++) {
+                    int iw = 2 * ow - 1 + kw;
+                    if (iw < 0 || iw >= W) continue;
+                    float v = t->in[(size_t)ih * W + iw];
+                    const float *w = t->wt + (kh * 3 + kw) * C;
+                    for (int c = 0; c < C; c++) o[c] += v * w[c];
+                }
+            }
+        }
+        size_t base = (size_t)oh * W1 * C;
+        qwen_silu_mul_range(t->out + base, t->out + base, NULL, W1 * C);
+    }
+}
+
+/* depthwise 3x3, stride 2, pad 1, channels-last: in [H][W][C] -> out [H2][W2][C]; wt is [9][C] */
+typedef struct { float *out; const float *in, *wt, *b; int H, W, C; } co_dw_t;
+static void dw_rows(void *arg, int s, int e) {
+    co_dw_t *t = (co_dw_t *)arg;
+    int C = t->C, W2 = (t->W - 1) / 2 + 1;
+    for (int oh = s; oh < e; oh++) {
+        for (int ow = 0; ow < W2; ow++) {
+            float *o = t->out + ((size_t)oh * W2 + ow) * C;
+            memcpy(o, t->b, (size_t)C * sizeof(float));
+            for (int kh = 0; kh < 3; kh++) {
+                int ih = 2 * oh - 1 + kh;
+                if (ih < 0 || ih >= t->H) continue;
+                for (int kw = 0; kw < 3; kw++) {
+                    int iw = 2 * ow - 1 + kw;
+                    if (iw < 0 || iw >= t->W) continue;
+                    const float *src = t->in + ((size_t)ih * t->W + iw) * C;
+                    const float *w = t->wt + (kh * 3 + kw) * C;
+                    for (int c = 0; c < C; c++) o[c] += w[c] * src[c];
+                }
+            }
+        }
+    }
+}
+static void dw3x3s2(float *out, const float *in, const float *wt, const float *b, int H, int W, int C) {
+    co_dw_t t = {out, in, wt, b, H, W, C};
+    co_par(dw_rows, &t, (H - 1) / 2 + 1);
+}
+
+/* g[r] = SiLU(gu[r][0:I]) * gu[r][I:2I] */
+typedef struct { float *g; const float *gu; int I; } co_gu_t;
+static void gu_rows(void *arg, int s0, int e0) {
+    co_gu_t *t = (co_gu_t *)arg;
+    for (int r = s0; r < e0; r++)
+        qwen_silu_mul_range(t->g + (size_t)r * t->I, t->gu + (size_t)r * 2 * t->I, t->gu + (size_t)r * 2 * t->I + t->I, t->I);
+}
+
+/* conv module middle: GLU over [S, 2D] -> [S, D], then depthwise conv over time (k, pad (k-1)/2) */
+typedef struct { const float *in; float *out; int D; } co_glu_t;
+static void glu_rows(void *arg, int s, int e) {
+    co_glu_t *t = (co_glu_t *)arg;
+    int D = t->D;
+    for (int r = s; r < e; r++) {
+        const float *a = t->in + (size_t)r * 2 * D;
+        float *o = t->out + (size_t)r * D;
+        /* a * sigmoid(g) = a * SiLU(g) / g, so compute sigmoid directly */
+        qwen_silu_mul_range(o, a + D, NULL, D);            /* o = g * sigmoid(g) */
+        for (int c = 0; c < D; c++) {
+            float g = a[D + c];
+            float sg = g != 0.0f ? o[c] / g : 0.5f;
+            o[c] = a[c] * sg;
+        }
+    }
+}
+typedef struct { float *out; const float *in, *w, *b; int S, D, K; } co_dwt_t;
+static void dwt_rows(void *arg, int s, int e) {
+    co_dwt_t *t = (co_dwt_t *)arg;
+    int D = t->D, K = t->K, pad = (K - 1) / 2;
+    for (int r = s; r < e; r++) {
+        float *dst = t->out + (size_t)r * D;
+        memcpy(dst, t->b, (size_t)D * sizeof(float));
+        for (int j = 0; j < K; j++) {
+            int src_t = r + j - pad;
+            if (src_t < 0 || src_t >= t->S) continue;
+            const float *src = t->in + (size_t)src_t * D, *w = t->w + (size_t)j * D;
+            for (int c = 0; c < D; c++) dst[c] += w[c] * src[c];
+        }
+        qwen_silu_mul_range(dst, dst, NULL, D);
+    }
+}
+
+/* Encoder output [S, D] (after the final norm); with ctc_out, also the
+ * hidden state after block ctc_layer (before the final norm). */
+/* QUICKASR_COHERE_PROF=1: per-stage times, printed at exit */
+enum { P_MEL, P_SUB, P_FFLIN, P_FFACT, P_ATTLIN, P_ATTCORE, P_CONVLIN, P_CONVDW, P_NORM, P_DEC, P_DSETUP, P_DPASS1, P_DPASSN, P_N };
+static double co_prof[P_N];
+static long co_stat_pass, co_stat_rows, co_stat_tok, co_stat_draftless;
+static int co_prof_on = -1;
+static const char *co_prof_name[P_N] = {"mel", "subsample", "ffn linear", "ffn act", "attn linear",
+                                        "attn core", "conv linear", "conv dw+glu", "norm/rope/add", "decoder",
+                                        " (dec setup)", " (1-row pass)", " (multi pass)"};
+static void co_prof_print(void) {
+    double tot = 0;
+    for (int i = 0; i < P_DSETUP; i++) tot += co_prof[i];
+    for (int i = 0; i < P_N; i++)
+        fprintf(stderr, "  %-14s %8.1f ms  %5.1f%%\n", co_prof_name[i], co_prof[i], tot > 0 ? 100 * co_prof[i] / tot : 0);
+    fprintf(stderr, "  decoder passes %ld (%ld without draft), rows %ld, tokens %ld\n", co_stat_pass,
+            co_stat_draftless, co_stat_rows, co_stat_tok);
+}
+static double prof_t;
+#define PROF_START() do { if (co_prof_on) prof_t = now_ms(); } while (0)
+#define PROF(cat) do { if (co_prof_on) { double _n = now_ms(); co_prof[cat] += _n - prof_t; prof_t = _n; } } while (0)
+
+static void co_prof_init(void) {
+    if (co_prof_on < 0) {
+        const char *e = getenv("QUICKASR_COHERE_PROF");
+        co_prof_on = e && e[0] == '1';
+        if (co_prof_on) atexit(co_prof_print);
+    }
+}
+
+static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, float **ctc_out) {
+    co_prof_init();
+    PROF_START();
+    int C = m->sub_ch, D = m->D;
+    int H1 = (T - 1) / 2 + 1, W1 = CO_MEL / 2;
+    float *a = (float *)malloc((size_t)C * H1 * W1 * sizeof(float));
+    float *b = (float *)malloc((size_t)C * H1 * W1 * sizeof(float));
+    co_conv0_t c0 = {b, mel, m->c0_wt, m->c0_b, T, H1, C};
+    co_par(conv0_rows, &c0, H1);
+    int H = H1, W = W1;
+    for (int stage = 0; stage < 2; stage++) {
+        int H2 = (H - 1) / 2 + 1, W2 = (W - 1) / 2 + 1;
+        dw3x3s2(a, b, stage ? m->c5_wt : m->c2_wt, stage ? m->c5_b : m->c2_b, H, W, C);
+        co_linear(b, a, stage ? &m->c6 : &m->c3, stage ? m->c6_b : m->c3_b, H2 * W2);
+        silu_n(b, (size_t)H2 * W2 * C);
+        H = H2; W = W2;
+    }
+    int S = H, F = W;  /* F = 16 */
+    float *flat = a;   /* [S][C*F], index c*F + f */
+    for (int t = 0; t < S; t++)
+        for (int f = 0; f < F; f++)
+            for (int c = 0; c < C; c++)
+                flat[(size_t)t * C * F + (size_t)c * F + f] = b[((size_t)t * F + f) * C + c];
+    float *x = (float *)malloc((size_t)S * D * sizeof(float));
+    co_linear(x, flat, &m->pre_out, m->pre_out_b, S);
+    free(a); free(b);
+    PROF(P_SUB);
+
+    int hd = m->hd, I = m->inter, K = m->ksize;
+    int *pos = (int *)malloc((size_t)S * sizeof(int));
+    for (int i = 0; i < S; i++) pos[i] = i;
+    float *cosv = (float *)malloc((size_t)S * hd * sizeof(float));
+    float *sinv = (float *)malloc((size_t)S * hd * sizeof(float));
+    qwen_compute_rope_neox(cosv, sinv, pos, S, hd, m->enc_theta);
+    free(pos);
+
+    size_t big = (size_t)S * (2 * I > 2 * D ? 2 * I : 2 * D);
+    float *xn = (float *)malloc((size_t)S * D * sizeof(float));
+    float *g = (float *)malloc(big * sizeof(float));
+    float *u = (float *)malloc(big * sizeof(float));
+    float *q = (float *)malloc((size_t)S * D * sizeof(float));
+    float *k = (float *)malloc((size_t)S * D * sizeof(float));
+    float *v = (float *)malloc((size_t)S * D * sizeof(float));
+    float *o = (float *)malloc((size_t)S * D * sizeof(float));
+    int ws[2] = {0, S};
+    float scale = 1.0f / sqrtf((float)hd);
+    if (ctc_out) *ctc_out = NULL;
+    PROF(P_NORM);
+
+    for (int li = 0; li < m->n_layers; li++) {
+        co_enc_layer_t *l = &m->L[li];
+        for (int half = 0; half < 2; half++) {
+            if (half == 1) {
+                /* attention */
+                qwen_rms_norm(xn, x, l->n_att, S, D, m->eps);
+                PROF(P_NORM);
+                co_linear(q, xn, &l->wq, NULL, S);
+                co_linear(k, xn, &l->wk, NULL, S);
+                co_linear(v, xn, &l->wv, NULL, S);
+                PROF(P_ATTLIN);
+                qwen_rms_norm_per_head(q, l->q_norm, S, m->n_heads, hd, m->eps);
+                qwen_rms_norm_per_head(k, l->k_norm, S, m->n_heads, hd, m->eps);
+                qwen_apply_rope_neox(q, cosv, sinv, S, m->n_heads, hd);
+                qwen_apply_rope_neox(k, cosv, sinv, S, m->n_heads, hd);
+                PROF(P_NORM);
+                qwen_bidirectional_attention(o, q, k, v, S, m->n_heads, hd, scale, ws, 1);
+                PROF(P_ATTCORE);
+                co_linear(q, o, &l->wo, l->wo_b, S);
+                PROF(P_ATTLIN);
+                qwen_add_inplace(x, q, S * D);
+                /* convolution module */
+                qwen_rms_norm(xn, x, l->n_conv, S, D, m->eps);
+                PROF(P_NORM);
+                co_linear(g, xn, &l->pw1, l->pw1_b, S);          /* [S, 2D] */
+                PROF(P_CONVLIN);
+                co_glu_t gl = {g, u, D};
+                co_par(glu_rows, &gl, S);
+                co_dwt_t dt = {o, u, l->dw_wt, l->dw_b, S, D, K};
+                co_par(dwt_rows, &dt, S);
+                PROF(P_CONVDW);
+                co_linear(q, o, &l->pw2, l->pw2_b, S);
+                PROF(P_CONVLIN);
+                qwen_add_inplace(x, q, S * D);
+            }
+            /* feed-forward (half 0: FF1, half 1: FF2), residual * 0.5 */
+            qwen_rms_norm(xn, x, half ? l->n_ff2 : l->n_ff1, S, D, m->eps);
+            PROF(P_NORM);
+            const co_w_t *guw = half ? &l->ff2_gu : &l->ff1_gu;
+            if (guw->f) {
+                /* one GEMM into u [S, 2I] (gate | up), then g = SiLU(gate) * up */
+                co_linear(u, xn, guw, half ? l->ff2_gu_b : l->ff1_gu_b, S);
+                PROF(P_FFLIN);
+                co_gu_t gt = {g, u, I};
+                co_par(gu_rows, &gt, S);
+            } else {
+                co_linear(g, xn, half ? &l->ff2_gate : &l->ff1_gate, half ? l->ff2_gate_b : l->ff1_gate_b, S);
+                co_linear(u, xn, half ? &l->ff2_up : &l->ff1_up, half ? l->ff2_up_b : l->ff1_up_b, S);
+                PROF(P_FFLIN);
+                par_silu_mul(g, g, u, S, I);
+            }
+            PROF(P_FFACT);
+            co_linear(o, g, half ? &l->ff2_down : &l->ff1_down, half ? l->ff2_down_b : l->ff1_down_b, S);
+            PROF(P_FFLIN);
+            for (size_t i = 0; i < (size_t)S * D; i++) x[i] += 0.5f * o[i];
+            PROF(P_NORM);
+        }
+        if (ctc_out && li == m->ctc_layer) {
+            *ctc_out = (float *)malloc((size_t)S * D * sizeof(float));
+            memcpy(*ctc_out, x, (size_t)S * D * sizeof(float));
+        }
+    }
+    qwen_rms_norm(xn, x, m->final_norm, S, D, m->eps);
+    PROF(P_NORM);
+    free(x); free(g); free(u); free(q); free(k); free(v); free(o); free(cosv); free(sinv);
+    *out_S = S;
+    return xn;
+}
+
+/* ---- decoder ---- */
+
+static void co_dec_setup(co_model_t *m, const float *enc, int S) {
+    if (S > m->s_cap) {
+        free(m->ck); free(m->cv);
+        m->s_cap = S + 64;
+        m->ck = (float *)malloc((size_t)m->n_dec * m->s_cap * m->dh * m->dhd * sizeof(float));
+        m->cv = (float *)malloc((size_t)m->n_dec * m->s_cap * m->dh * m->dhd * sizeof(float));
+    }
+    m->S = S;
+    int Hd = m->Hd, cd = m->dh * m->dhd;
+    float *br = (float *)malloc((size_t)S * Hd * sizeof(float));
+    qwen_linear_nobias_bf16(br, enc, m->bridge, S, m->D, Hd);
+    for (int li = 0; li < m->n_dec; li++) {
+        co_dec_layer_t *l = &m->DL[li];
+        float *K = m->ck + (size_t)li * m->s_cap * cd;
+        float *V = m->cv + (size_t)li * m->s_cap * cd;
+        qwen_linear_nobias_bf16(K, br, l->ck, S, Hd, cd);
+        qwen_linear_nobias_bf16(V, br, l->cv, S, Hd, cd);
+        qwen_rms_norm_per_head(K, l->ck_norm, S, m->dh, m->dhd, m->eps);
+    }
+    free(br);
+}
+
+#define CO_MULTI QWEN_MULTI_MAX_X
+
+/* Decoder over n <= CO_MULTI tokens at positions pos0..pos0+n-1 (one pass over
+ * the weights); xo receives the final-normed hidden states [n, Hd]. */
+static void co_dec_multi(co_model_t *m, const int *toks, int n, int pos0, float *xo) {
+    int Hd = m->Hd, hd = m->dhd, qd = m->dh * hd, kvd = m->dkv * hd, I = m->dinter, cd = m->dh * hd;
+    float *x = (float *)malloc((size_t)n * Hd * sizeof(float));
+    float *xn = (float *)malloc((size_t)n * Hd * sizeof(float));
+    float *q = (float *)malloc((size_t)n * qd * sizeof(float));
+    float *k = (float *)malloc((size_t)n * kvd * sizeof(float));
+    float *v = (float *)malloc((size_t)n * kvd * sizeof(float));
+    float *att = (float *)malloc((size_t)n * qd * sizeof(float));
+    float *o = (float *)malloc((size_t)n * Hd * sizeof(float));
+    size_t gun = (size_t)n * 2 * I > (size_t)n * (qd + 2 * kvd) ? (size_t)n * 2 * I : (size_t)n * (qd + 2 * kvd);
+    float *gu = (float *)malloc(gun * sizeof(float));
+    float *cs = (float *)malloc((size_t)n * hd * sizeof(float));
+    float *sn = (float *)malloc((size_t)n * hd * sizeof(float));
+    int pos[CO_MULTI];
+    for (int r = 0; r < n; r++) {
+        pos[r] = pos0 + r;
+        const uint16_t *e = m->emb + (size_t)toks[r] * Hd;
+        uint32_t *xi = (uint32_t *)(void *)(x + (size_t)r * Hd);
+        for (int i = 0; i < Hd; i++) xi[i] = (uint32_t)e[i] << 16;
+    }
+    qwen_compute_rope_neox(cs, sn, pos, n, hd, m->dec_theta);
+    float scale = 1.0f / sqrtf((float)hd);
+    for (int li = 0; li < m->n_dec; li++) {
+        co_dec_layer_t *l = &m->DL[li];
+        /* self-attention */
+        qwen_rms_norm(xn, x, l->self_norm, n, Hd, m->eps);
+        qwen_matvec_bf16_qkv_multi(q, k, v, xn, Hd, l->sq, l->sk, l->sv, Hd, qd, kvd, n);
+        qwen_rms_norm_per_head(q, l->sq_norm, n, m->dh, hd, m->eps);
+        qwen_rms_norm_per_head(k, l->sk_norm, n, m->dkv, hd, m->eps);
+        qwen_apply_rope_neox(q, cs, sn, n, m->dh, hd);
+        qwen_apply_rope_neox(k, cs, sn, n, m->dkv, hd);
+        float *Kc = m->kv_k + (size_t)li * CO_MAX_LEN * kvd;
+        float *Vc = m->kv_v + (size_t)li * CO_MAX_LEN * kvd;
+        memcpy(Kc + (size_t)pos0 * kvd, k, (size_t)n * kvd * sizeof(float));
+        memcpy(Vc + (size_t)pos0 * kvd, v, (size_t)n * kvd * sizeof(float));
+        qwen_causal_attention(att, q, Kc, Vc, n, pos0 + n, m->dh, m->dkv, hd, scale, pos0);
+        qwen_matvec_bf16_multi(o, Hd, att, qd, l->so, qd, Hd, n);
+        qwen_add_inplace(x, o, n * Hd);
+        /* cross-attention (every query sees all S frames) */
+        qwen_rms_norm(xn, x, l->cross_norm, n, Hd, m->eps);
+        qwen_matvec_bf16_multi(q, qd, xn, Hd, l->cq, Hd, qd, n);
+        qwen_rms_norm_per_head(q, l->cq_norm, n, m->dh, hd, m->eps);
+        qwen_causal_attention(att, q, m->ck + (size_t)li * m->s_cap * cd, m->cv + (size_t)li * m->s_cap * cd,
+                              n, m->S, m->dh, m->dh, hd, scale, m->S - 1);
+        qwen_matvec_bf16_multi(o, Hd, att, qd, l->co, qd, Hd, n);
+        qwen_add_inplace(x, o, n * Hd);
+        /* SwiGLU */
+        qwen_rms_norm(xn, x, l->ffn_norm, n, Hd, m->eps);
+        qwen_matvec_bf16_multi(gu, I, xn, Hd, l->gate, Hd, I, n);
+        qwen_matvec_bf16_multi(gu + (size_t)n * I, I, xn, Hd, l->up, Hd, I, n);
+        qwen_silu_mul_range(gu, gu, gu + (size_t)n * I, n * I);
+        qwen_matvec_bf16_multi(o, Hd, gu, I, l->down, I, Hd, n);
+        qwen_add_inplace(x, o, n * Hd);
+    }
+    qwen_rms_norm(xo, x, m->dec_norm, n, Hd, m->eps);
+    free(x); free(xn); free(q); free(k); free(v); free(att); free(o); free(gu); free(cs); free(sn);
+}
+
+/* ---- CTC head: character times for a transcript ---- */
+
+static unsigned utf8_next(const char **ps) {
+    const unsigned char *p = (const unsigned char *)*ps;
+    unsigned c = p[0];
+    int l = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    if (l == 2) c = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+    else if (l == 3) c = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    else if (l == 4) c = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    for (int i = 1; i < l; i++) if (!p[i]) { l = i; break; }
+    *ps += l;
+    return c;
+}
+
+/* Normalized code point for matching, 0 for punctuation and spaces. */
+static unsigned norm_cp(unsigned c) {
+    if (c >= 0xFF01 && c <= 0xFF5E) c -= 0xFEE0;                 /* fullwidth ASCII */
+    if (c < 0x80) {
+        if (isalnum((int)c)) return (unsigned)tolower((int)c);
+        return 0;
+    }
+    if (c <= 0xBF || (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x303F) ||
+        (c >= 0xFF00 && c <= 0xFF65 && !(c >= 0xFF66))) return 0;
+    if (c == 0x30FB || c == 0x30FC) return c == 0x30FC ? c : 0;   /* keep ー, drop ・ */
+    return c;
+}
+
+static int load_align_vocab(co_model_t *m, const char *model_dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/alignment_tokenizer/tokenizer.json", model_dir);
+    size_t n = 0;
+    char *js = read_text_file(path, &n);
+    if (!js) return -1;
+    const char *end = js + n;
+    const char *vocab = js_get(js_get(js, end, "model"), end, "vocab");
+    if (!vocab || *vocab != '{') { free(js); return -1; }
+    m->apieces = (char **)calloc((size_t)m->ctc_V, sizeof(char *));
+    m->ablank = -1;
+    const char *vend = js_skip_value(vocab, end), *p = vocab + 1;
+    while (p < vend) {
+        p = js_ws(p, vend);
+        if (*p != '"') { p++; continue; }
+        const char *after;
+        char *key = js_string(p, vend, &after);
+        p = js_ws(after, vend);
+        if (*p == ':') p++;
+        long id = strtol(p, (char **)&p, 10);
+        if (id >= 0 && id < m->ctc_V) {
+            if (!strcmp(key, "\xE2\x96\x81")) m->ablank = (int)id;
+            /* drop "▁" and byte/special pieces; ASCII lowercase */
+            char *o = key, *q = key;
+            if (key[0] == '<' && strlen(key) > 2 && key[strlen(key) - 1] == '>') *o = '\0';
+            while (*q) {
+                if ((unsigned char)q[0] == 0xE2 && (unsigned char)q[1] == 0x96 && (unsigned char)q[2] == 0x81) { q += 3; continue; }
+                *o++ = (char)tolower((unsigned char)*q++);
+            }
+            *o = '\0';
+            if (key[0]) { free(m->apieces[id]); m->apieces[id] = key; key = NULL; }
+        }
+        free(key);
+        p = js_ws(p, vend);
+        if (*p == ',') p++;
+    }
+    free(js);
+    /* single-character pieces -> label (the first id wins) */
+    for (int i = 0; i < 128; i++) m->achar_ascii[i] = -1;
+    m->achar_cp = (unsigned *)malloc((size_t)m->ctc_V * sizeof(unsigned));
+    m->achar_id = (int *)malloc((size_t)m->ctc_V * sizeof(int));
+    m->n_achar = 0;
+    for (int id = 0; id < m->ctc_V; id++) {
+        const char *q = m->apieces[id];
+        if (!q) continue;
+        unsigned c = utf8_next(&q);
+        if (*q) continue;
+        c = norm_cp(c);
+        if (!c) continue;
+        if (c < 0x80) { if (m->achar_ascii[c] < 0) m->achar_ascii[c] = id; continue; }
+        m->achar_cp[m->n_achar] = c; m->achar_id[m->n_achar] = id; m->n_achar++;
+    }
+    /* sort by code point (insertion into place is fine for a few thousand) */
+    for (int i = 1; i < m->n_achar; i++) {
+        unsigned c = m->achar_cp[i]; int id = m->achar_id[i], j = i - 1;
+        while (j >= 0 && (m->achar_cp[j] > c || (m->achar_cp[j] == c && m->achar_id[j] > id))) {
+            m->achar_cp[j + 1] = m->achar_cp[j]; m->achar_id[j + 1] = m->achar_id[j]; j--;
+        }
+        m->achar_cp[j + 1] = c; m->achar_id[j + 1] = id;
+    }
+    /* keep the first (lowest id) of duplicates: binary search may land on any; dedup */
+    int w = 0;
+    for (int i = 0; i < m->n_achar; i++)
+        if (w == 0 || m->achar_cp[w - 1] != m->achar_cp[i]) { m->achar_cp[w] = m->achar_cp[i]; m->achar_id[w] = m->achar_id[i]; w++; }
+    m->n_achar = w;
+    return m->ablank >= 0 ? 0 : -1;
+}
+
+/* log-sum-exp of rows of a [rows, V] matrix */
+typedef struct { const float *x; float *out; int V; } co_lse_t;
+static void lse_rows(void *arg, int s0, int e0) {
+    co_lse_t *t = (co_lse_t *)arg;
+    float *buf = (float *)malloc((size_t)t->V * sizeof(float));
+    for (int r = s0; r < e0; r++) {
+        const float *x = t->x + (size_t)r * t->V;
+        float mx = x[0];
+        for (int i = 1; i < t->V; i++) if (x[i] > mx) mx = x[i];
+        /* exp(x - mx) = SiLU-free path: reuse the vectorized SiLU helper on -(x - mx)?
+         * simpler: exp via expf, the compiler vectorizes this loop with -ffast-math */
+        double z = 0;
+        for (int i = 0; i < t->V; i++) { buf[i] = expf(x[i] - mx); }
+        for (int i = 0; i < t->V; i++) z += buf[i];
+        t->out[r] = mx + (float)log(z);
+    }
+    free(buf);
+}
+
+/* Label id of a single normalized code point in the alignment vocabulary, -1 if none. */
+static int co_char_label(const co_model_t *m, unsigned c) {
+    if (c < 0x80) return m->achar_ascii[c];
+    /* binary search in the sorted (code point, id) table */
+    int lo = 0, hi = m->n_achar - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (m->achar_cp[mid] == c) return m->achar_id[mid];
+        if (m->achar_cp[mid] < c) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* End time (s from the window start) of each code point of text, by Viterbi forced
+ * alignment of its characters on the CTC head; returns the code point count. */
+static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, float *times, int cap) {
+    int nh = 0, L = 0;
+    int *lab = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));
+    int *lcp = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));  /* label -> code point index */
+    for (const char *q = text; *q && nh < cap;) {
+        unsigned c = norm_cp(utf8_next(&q));
+        times[nh] = -1.0f;
+        int id = c ? co_char_label(m, c) : -1;
+        if (id >= 0) { lab[L] = id; lcp[L] = nh; L++; }
+        nh++;
+    }
+    int reps = 0;
+    for (int i = 1; i < L; i++) reps += lab[i] == lab[i - 1];
+    int split = S >= L + reps ? 1 : 2 * S >= L + reps ? 2 : 0;
+    if (L == 0 || split == 0) { free(lab); free(lcp); return nh; }
+
+    /* log-softmax over the vocabulary, kept only for the labels used and the blank */
+    int V = m->ctc_V;
+    float *lg = (float *)malloc((size_t)S * V * sizeof(float));
+    co_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
+    int T = S * split, NS = 2 * L + 1;
+    float *lp = (float *)malloc((size_t)S * (L + 1) * sizeof(float));  /* [S][L labels + blank] */
+    float *lse = (float *)malloc((size_t)S * sizeof(float));
+    co_lse_t lt = {lg, lse, V};
+    co_par(lse_rows, &lt, S);
+    for (int t = 0; t < S; t++) {
+        const float *r = lg + (size_t)t * V;
+        for (int i = 0; i < L; i++) lp[(size_t)t * (L + 1) + i] = r[lab[i]] - lse[t];
+        lp[(size_t)t * (L + 1) + L] = r[m->ablank] - lse[t];
+    }
+    free(lse);
+    free(lg);
+    /* Viterbi over the CTC states blank, l0, blank, l1, ..., blank */
+    float *dp = (float *)malloc((size_t)NS * sizeof(float)), *nd = (float *)malloc((size_t)NS * sizeof(float));
+    unsigned char *bp = (unsigned char *)malloc((size_t)T * NS);
+    const float NEG = -1e30f;
+    for (int s2 = 0; s2 < NS; s2++) dp[s2] = NEG;
+    for (int t = 0; t < T; t++) {
+        const float *row = lp + (size_t)(t / split) * (L + 1);
+        for (int s2 = 0; s2 < NS; s2++) {
+            float e = (s2 & 1) ? row[s2 / 2] : row[L];
+            float best;
+            unsigned char from;
+            if (t == 0) {
+                best = s2 <= 1 ? 0.0f : NEG;
+                from = 0;
+            } else {
+                best = dp[s2]; from = 0;
+                if (s2 >= 1 && dp[s2 - 1] > best) { best = dp[s2 - 1]; from = 1; }
+                if (s2 >= 2 && (s2 & 1) && lab[s2 / 2] != lab[s2 / 2 - 1] && dp[s2 - 2] > best) { best = dp[s2 - 2]; from = 2; }
+            }
+            nd[s2] = best <= NEG / 2 ? NEG : best + e;
+            bp[(size_t)t * NS + s2] = from;
+        }
+        float *tmp = dp; dp = nd; nd = tmp;
+    }
+    int s2 = NS - 1;
+    if (NS >= 2 && dp[NS - 2] > dp[NS - 1]) s2 = NS - 2;
+    if (dp[s2] > NEG / 2) {
+        /* walk back; the last frame of each label's state gives its end */
+        for (int t = T - 1; t >= 0; t--) {
+            if ((s2 & 1) && times[lcp[s2 / 2]] < 0) times[lcp[s2 / 2]] = (float)(t + 1) * 0.08f / split;
+            s2 -= bp[(size_t)t * NS + s2];
+        }
+    }
+    free(dp); free(nd); free(bp); free(lp); free(lab); free(lcp);
+    float last = -1.0f;
+    for (int i = 0; i < nh; i++) {
+        if (times[i] >= 0) last = times[i];
+        else times[i] = last;
+    }
+    /* characters before the first aligned one (punctuation, a character without a
+     * label) end no later than it does; left at -1 they would stop the time filter */
+    int f = 0;
+    while (f < nh && times[f] < 0) f++;
+    if (f < nh) for (int i = 0; i < f; i++) times[i] = times[f];
+    return nh;
+}
+
+/* ---- load ---- */
+
+void *cohere_load(const char *model_dir, void *safetensors) {
+    multi_safetensors_t *ms = (multi_safetensors_t *)safetensors;
+    co_model_t *m = (co_model_t *)calloc(1, sizeof(co_model_t));
+    if (!m) return NULL;
+    if (parse_config(m, model_dir) != 0) { fprintf(stderr, "cohere: bad config.json\n"); cohere_free(m); return NULL; }
+    if (load_tokenizer(m, model_dir) != 0) { fprintf(stderr, "cohere: bad tokenizer.json\n"); cohere_free(m); return NULL; }
+
+    /* f32 encoder weights unless they would take more than ~2.5 GB; QUICKASR_COHERE_ENC_F32 overrides */
+    double enc_params = (double)m->n_layers * (3.0 * m->D * m->inter * 2 + 4.0 * m->D * m->D + 3.0 * m->D * m->D);
+    m->enc_f32 = enc_params * 4 < 2.5e9;
+    /* on a GPU the encoder weights go to the device: no host f32 copies */
+    if (qwen_device && strcasecmp(qwen_device, "cpu") != 0) m->enc_f32 = 0;
+    const char *ev = getenv("QUICKASR_COHERE_ENC_F32");
+    if (ev && *ev) m->enc_f32 = ev[0] != '0';
+
+    char n[256];
+    int C = m->sub_ch, D = m->D, I = m->inter, K = m->ksize, ok = 1;
+#define FAIL() do { if (ok) fprintf(stderr, "cohere: cannot load %s\n", n); ok = 0; } while (0)
+#define F32(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_f32(ms, n))) FAIL(); } while (0)
+#define W(dst, o, i, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (co_weight(m, ms, &(dst), n, o, i)) FAIL(); } while (0)
+#define BF(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_bf16(ms, n))) FAIL(); } while (0)
+    F32(m->c0_w, "encoder.pre_encode.conv.0.weight"); F32(m->c0_b, "encoder.pre_encode.conv.0.bias");
+    F32(m->c2_w, "encoder.pre_encode.conv.2.weight"); F32(m->c2_b, "encoder.pre_encode.conv.2.bias");
+    F32(m->c5_w, "encoder.pre_encode.conv.5.weight"); F32(m->c5_b, "encoder.pre_encode.conv.5.bias");
+    W(m->c3, C, C, "encoder.pre_encode.conv.3.weight"); F32(m->c3_b, "encoder.pre_encode.conv.3.bias");
+    W(m->c6, C, C, "encoder.pre_encode.conv.6.weight"); F32(m->c6_b, "encoder.pre_encode.conv.6.bias");
+    W(m->pre_out, D, C * (CO_MEL / 8), "encoder.pre_encode.out.weight");
+    F32(m->pre_out_b, "encoder.pre_encode.out.bias");
+    F32(m->final_norm, "encoder.final_norm.weight");
+    for (int i = 0; ok && i < m->n_layers; i++) {
+        co_enc_layer_t *l = &m->L[i];
+        const char *p = "encoder.layers";
+        F32(l->n_ff1, "%s.%d.norm_feed_forward1.weight", p, i);
+        F32(l->n_att, "%s.%d.norm_self_att.weight", p, i);
+        F32(l->n_conv, "%s.%d.norm_conv.weight", p, i);
+        F32(l->n_ff2, "%s.%d.norm_feed_forward2.weight", p, i);
+        for (int f = 1; f <= 2; f++) {
+            co_w_t *gw = f == 1 ? &l->ff1_gate : &l->ff2_gate, *uw = f == 1 ? &l->ff1_up : &l->ff2_up,
+                   *dw = f == 1 ? &l->ff1_down : &l->ff2_down;
+            float **gb = f == 1 ? &l->ff1_gate_b : &l->ff2_gate_b, **ub = f == 1 ? &l->ff1_up_b : &l->ff2_up_b,
+                  **db = f == 1 ? &l->ff1_down_b : &l->ff2_down_b;
+            W(*gw, I, D, "%s.%d.feed_forward%d.gate_proj.weight", p, i, f);
+            F32(*gb, "%s.%d.feed_forward%d.gate_proj.bias", p, i, f);
+            W(*uw, I, D, "%s.%d.feed_forward%d.up_proj.weight", p, i, f);
+            F32(*ub, "%s.%d.feed_forward%d.up_proj.bias", p, i, f);
+            W(*dw, D, I, "%s.%d.feed_forward%d.down_proj.weight", p, i, f);
+            F32(*db, "%s.%d.feed_forward%d.down_proj.bias", p, i, f);
+        }
+        W(l->wq, D, D, "%s.%d.self_attn.linear_q.weight", p, i);
+        W(l->wk, D, D, "%s.%d.self_attn.linear_k.weight", p, i);
+        W(l->wv, D, D, "%s.%d.self_attn.linear_v.weight", p, i);
+        W(l->wo, D, D, "%s.%d.self_attn.linear_out.weight", p, i);
+        F32(l->wo_b, "%s.%d.self_attn.linear_out.bias", p, i);
+        F32(l->q_norm, "%s.%d.self_attn.q_norm.weight", p, i);
+        F32(l->k_norm, "%s.%d.self_attn.k_norm.weight", p, i);
+        W(l->pw1, 2 * D, D, "%s.%d.conv.pointwise_conv1.weight", p, i);
+        F32(l->pw1_b, "%s.%d.conv.pointwise_conv1.bias", p, i);
+        W(l->pw2, D, D, "%s.%d.conv.pointwise_conv2.weight", p, i);
+        F32(l->pw2_b, "%s.%d.conv.pointwise_conv2.bias", p, i);
+        float *bnw, *bnb, *rm, *rv;
+        F32(l->dw_w, "%s.%d.conv.depthwise_conv.weight", p, i);
+        F32(l->dw_b, "%s.%d.conv.depthwise_conv.bias", p, i);
+        F32(bnw, "%s.%d.conv.batch_norm.weight", p, i);
+        F32(bnb, "%s.%d.conv.batch_norm.bias", p, i);
+        F32(rm, "%s.%d.conv.batch_norm.running_mean", p, i);
+        F32(rv, "%s.%d.conv.batch_norm.running_var", p, i);
+        if (ok) {
+            for (int c = 0; c < D; c++) {
+                float s = bnw[c] / sqrtf(rv[c] + 1e-5f);
+                for (int j = 0; j < K; j++) l->dw_w[c * K + j] *= s;
+                l->dw_b[c] = (l->dw_b[c] - rm[c]) * s + bnb[c];
+            }
+        }
+        free(bnw); free(bnb); free(rm); free(rv);
+        if (ok && m->enc_f32) {
+            /* fuse gate and up: [2I, D] and [2I] (frees the separate copies) */
+            co_w_t *gs[2] = {&l->ff1_gate, &l->ff2_gate}, *us[2] = {&l->ff1_up, &l->ff2_up}, *fs[2] = {&l->ff1_gu, &l->ff2_gu};
+            float **gb[2] = {&l->ff1_gate_b, &l->ff2_gate_b}, **ub[2] = {&l->ff1_up_b, &l->ff2_up_b}, **fb[2] = {&l->ff1_gu_b, &l->ff2_gu_b};
+            for (int f = 0; f < 2; f++) {
+                float *w = (float *)malloc((size_t)2 * I * D * sizeof(float));
+                float *bb = (float *)malloc((size_t)2 * I * sizeof(float));
+                memcpy(w, gs[f]->f, (size_t)I * D * sizeof(float));
+                memcpy(w + (size_t)I * D, us[f]->f, (size_t)I * D * sizeof(float));
+                memcpy(bb, *gb[f], (size_t)I * sizeof(float));
+                memcpy(bb + I, *ub[f], (size_t)I * sizeof(float));
+                free((void *)gs[f]->f); free((void *)us[f]->f);
+                gs[f]->f = NULL; us[f]->f = NULL;
+                fs[f]->f = w; fs[f]->out = 2 * I; fs[f]->in = D;
+                *fb[f] = bb;
+            }
+        }
+        if (ok) {
+            l->dw_wt = (float *)malloc((size_t)K * D * sizeof(float));
+            for (int c = 0; c < D; c++)
+                for (int j = 0; j < K; j++) l->dw_wt[(size_t)j * D + c] = l->dw_w[c * K + j];
+        }
+    }
+    const char *dp = "transf_decoder._decoder";
+    BF(m->emb, "%s.embedding.token_embedding.weight", dp);
+    BF(m->bridge, "%s.encoder_bridge.weight", dp);
+    F32(m->dec_norm, "%s.final_norm.weight", dp);
+    for (int i = 0; ok && i < m->n_dec; i++) {
+        co_dec_layer_t *l = &m->DL[i];
+        F32(l->self_norm, "%s.layers.%d.self_norm.weight", dp, i);
+        F32(l->cross_norm, "%s.layers.%d.cross_norm.weight", dp, i);
+        F32(l->ffn_norm, "%s.layers.%d.ffn_norm.weight", dp, i);
+        BF(l->sq, "%s.layers.%d.self_attention.q_proj.weight", dp, i);
+        BF(l->sk, "%s.layers.%d.self_attention.k_proj.weight", dp, i);
+        BF(l->sv, "%s.layers.%d.self_attention.v_proj.weight", dp, i);
+        BF(l->so, "%s.layers.%d.self_attention.o_proj.weight", dp, i);
+        F32(l->sq_norm, "%s.layers.%d.self_attention.q_norm.weight", dp, i);
+        F32(l->sk_norm, "%s.layers.%d.self_attention.k_norm.weight", dp, i);
+        BF(l->cq, "%s.layers.%d.cross_attention.q_proj.weight", dp, i);
+        BF(l->ck, "%s.layers.%d.cross_attention.k_proj.weight", dp, i);
+        BF(l->cv, "%s.layers.%d.cross_attention.v_proj.weight", dp, i);
+        BF(l->co, "%s.layers.%d.cross_attention.o_proj.weight", dp, i);
+        F32(l->cq_norm, "%s.layers.%d.cross_attention.q_norm.weight", dp, i);
+        F32(l->ck_norm, "%s.layers.%d.cross_attention.k_norm.weight", dp, i);
+        BF(l->gate, "%s.layers.%d.ffn.gate_proj.weight", dp, i);
+        BF(l->up, "%s.layers.%d.ffn.up_proj.weight", dp, i);
+        BF(l->down, "%s.layers.%d.ffn.down_proj.weight", dp, i);
+    }
+#undef FAIL
+#undef F32
+#undef W
+#undef BF
+    if (!ok) { cohere_free(m); return NULL; }
+    {
+        /* optional: the CTC head times text for streaming (window trimming) */
+        safetensors_file_t *sf = NULL;
+        snprintf(n, sizeof(n), "aux_ctc.heads.%d.net.1.weight", m->ctc_layer);
+        const safetensor_t *t = multi_safetensors_find(ms, n, &sf);
+        if (t && t->ndim >= 2) {
+            m->ctc_V = (int)t->shape[0];
+            if (co_weight(m, ms, &m->ctc_w, n, m->ctc_V, D) == 0) {
+                snprintf(n, sizeof(n), "aux_ctc.heads.%d.net.1.bias", m->ctc_layer);
+                m->ctc_b = co_f32(ms, n);
+                m->has_ctc = m->ctc_b && load_align_vocab(m, model_dir) == 0;
+            }
+        }
+        if (!m->has_ctc && qwen_verbose >= 1) fprintf(stderr, "cohere: no CTC head, streaming trims at quiet points\n");
+    }
+    float **srcs[3] = {&m->c0_w, &m->c2_w, &m->c5_w}, **dsts[3] = {&m->c0_wt, &m->c2_wt, &m->c5_wt};
+    for (int k = 0; k < 3; k++) {
+        *dsts[k] = (float *)malloc((size_t)9 * C * sizeof(float));
+        for (int c = 0; c < C; c++)
+            for (int j = 0; j < 9; j++) (*dsts[k])[(size_t)j * C + c] = (*srcs[k])[c * 9 + j];
+    }
+
+    build_mel(m);
+    m->kv_k = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
+    m->kv_v = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
+    m->lang_tok = m->tok_unklang;
+    m->lang_code[0] = '\0';
+    const char *cm = getenv("QUICKASR_COHERE_CLEAN");
+    m->clean_mode = cm && cm[0] == '1' && m->tok_clean >= 0;
+    const char *nr = getenv("QUICKASR_COHERE_NO_REPEAT_NGRAM");
+    m->no_repeat_ngram = nr && *nr ? atoi(nr) : 6;
+    if (qwen_device && strcasecmp(qwen_device, "cpu") != 0) {
+#ifdef USE_GGML
+        int rc = co_gpu_init(m);
+        if (rc == -2) { cohere_free(m); return NULL; }
+        if (rc != 0) fprintf(stderr, "qwen_load: no usable GPU, running on the CPU\n");
+        if (rc == 0 && m->enc_f32) {
+            /* the encoder runs on the device: drop the host f32 copies of its matrices */
+            co_w_t *top[3] = {&m->c3, &m->c6, &m->pre_out};
+            for (int k = 0; k < 3; k++) { free((void *)top[k]->f); top[k]->f = NULL; }
+            for (int i = 0; i < m->n_layers; i++) {
+                co_enc_layer_t *l = &m->L[i];
+                co_w_t *ws[] = {&l->ff1_gate, &l->ff1_up, &l->ff1_down, &l->ff2_gate, &l->ff2_up, &l->ff2_down,
+                                &l->ff1_gu, &l->ff2_gu, &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
+                for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) { free((void *)ws[j]->f); ws[j]->f = NULL; }
+            }
+        }
+#else
+        fprintf(stderr, "qwen_load: built without GPU support (make gpu), running on the CPU\n");
+#endif
+    }
+    if (qwen_verbose >= 1)
+        fprintf(stderr, "Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",
+                m->n_layers, m->D, m->enc_f32 ? "f32" : "bf16", m->n_dec, m->Hd, m->vocab);
+    return m;
+}
+
+void cohere_free(void *cv) {
+    co_model_t *m = (co_model_t *)cv;
+    if (!m) return;
+#ifdef USE_GGML
+    co_gpu_free(m);
+#endif
+    free(m->c0_wt); free(m->c2_wt); free(m->c5_wt);
+    free(m->c0_w); free(m->c0_b); free(m->c2_w); free(m->c2_b); free(m->c5_w); free(m->c5_b);
+    free(m->c3_b); free(m->c6_b); free(m->pre_out_b); free(m->final_norm);
+    if (m->enc_f32) { free((void *)m->c3.f); free((void *)m->c6.f); free((void *)m->pre_out.f); }
+    for (int i = 0; i < m->n_layers; i++) {
+        co_enc_layer_t *l = &m->L[i];
+        float *fs[] = {l->n_ff1, l->n_att, l->n_conv, l->n_ff2, l->ff1_gate_b, l->ff1_up_b, l->ff1_down_b,
+                       l->ff2_gate_b, l->ff2_up_b, l->ff2_down_b, l->wo_b, l->q_norm, l->k_norm,
+                       l->pw1_b, l->pw2_b, l->dw_w, l->dw_b, l->dw_wt, l->ff1_gu_b, l->ff2_gu_b};
+        for (size_t j = 0; j < sizeof(fs) / sizeof(fs[0]); j++) free(fs[j]);
+        if (m->enc_f32) {
+            co_w_t *ws[] = {&l->ff1_gate, &l->ff1_up, &l->ff1_down, &l->ff2_gate, &l->ff2_up, &l->ff2_down, &l->ff1_gu, &l->ff2_gu,
+                            &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
+            for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) free((void *)ws[j]->f);
+        }
+    }
+    for (int i = 0; i < m->n_dec; i++) {
+        co_dec_layer_t *l = &m->DL[i];
+        free(l->self_norm); free(l->cross_norm); free(l->ffn_norm);
+        free(l->sq_norm); free(l->sk_norm); free(l->cq_norm); free(l->ck_norm);
+    }
+    free(m->dec_norm);
+    if (m->pieces) for (int i = 0; i < m->vocab; i++) free(m->pieces[i]);
+    if (m->special) for (int i = 0; i < m->n_special; i++) free(m->special[i]);
+    free(m->pieces); free(m->byte_of); free(m->special); free(m->mel_fb);
+    free(m->kv_k); free(m->kv_v); free(m->ck); free(m->cv);
+    if (m->enc_f32) free((void *)m->ctc_w.f);
+    free(m->ctc_b);
+    if (m->apieces) for (int i = 0; i < m->ctc_V; i++) free(m->apieces[i]);
+    free(m->apieces); free(m->achar_cp); free(m->achar_id);
+    free(m);
+}
+
+/* ---- language ---- */
+
+const char *cohere_supported_languages_csv(void) {
+    return "Arabic,German,Greek,English,Spanish,French,Italian,Japanese,Korean,Dutch,Polish,Portuguese,"
+           "Vietnamese,Chinese (or codes ar,de,el,en,es,fr,it,ja,ko,nl,pl,pt,vi,zh)";
+}
+
+int cohere_set_language(void *cv, const char *language) {
+    co_model_t *m = (co_model_t *)cv;
+    if (!language || !*language) {
+        m->lang_tok = m->tok_unklang;
+        m->lang_code[0] = '\0';
+        return 0;
+    }
+    const char *code = NULL;
+    for (int i = 0; i < CO_N_LANGS; i++)
+        if (!strcasecmp(language, CO_LANGS[i].code) || !strcasecmp(language, CO_LANGS[i].name)) code = CO_LANGS[i].code;
+    if (!code) return -1;
+    int id = lang_token(m, code);
+    if (id < 0) return -1;
+    m->lang_tok = id;
+    snprintf(m->lang_code, sizeof(m->lang_code), "%s", code);
+    return 0;
+}
+
+/* ========================================================================
+ * Transcription
+ * ======================================================================== */
+
+/* Text of generated ids (prompt excluded), surrounding whitespace stripped. */
+static char *co_text(const co_model_t *m, const int *ids, int n) {
+    size_t cap = 64, len = 0;
+    for (int i = 0; i < n; i++)
+        if (ids[i] >= 0 && ids[i] < m->vocab && m->pieces[ids[i]]) cap += strlen(m->pieces[ids[i]]);
+    cap += (size_t)n;
+    char *s = (char *)malloc(cap);
+    for (int i = 0; i < n; i++) {
+        int id = ids[i];
+        if (id < 0 || id >= m->vocab) continue;
+        if (m->byte_of[id] >= 0) { s[len++] = (char)m->byte_of[id]; continue; }
+        const char *p = m->pieces[id];
+        if (!p) continue;
+        size_t l = strlen(p);
+        memcpy(s + len, p, l);
+        len += l;
+    }
+    s[len] = '\0';
+    size_t a = 0;
+    while (a < len && isspace((unsigned char)s[a])) a++;
+    while (len > a && isspace((unsigned char)s[len - 1])) len--;
+    memmove(s, s + a, len - a);
+    s[len - a] = '\0';
+    return s;
+}
+
+/* Length of the longest prefix of s[0..n) that ends on a UTF-8 boundary. */
+static size_t utf8_whole(const char *s, size_t n) {
+    size_t i = n;
+    int back = 0;
+    while (i > 0 && back < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) { i--; back++; }
+    if (i == 0) return 0;
+    unsigned char c = (unsigned char)s[i - 1];
+    int need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    return (back + 1 >= need) ? n : i - 1;
+}
+
+typedef struct {
+    qwen_ctx_t *ctx;
+    size_t emitted;      /* bytes of this segment's text already sent to token_cb */
+} co_emit_t;
+
+static void co_emit_progress(const co_model_t *m, co_emit_t *em, const int *ids, int n, int final) {
+    if (!em || !em->ctx->token_cb) return;
+    char *t = co_text(m, ids, n);
+    size_t l = strlen(t);
+    if (!final) l = utf8_whole(t, l);
+    if (l > em->emitted) {
+        char save = t[l];
+        t[l] = '\0';
+        em->ctx->token_cb(t + em->emitted, em->ctx->token_cb_userdata);
+        t[l] = save;
+        em->emitted = l;
+    }
+    free(t);
+}
+
+/* Greedy token of each of n final hidden rows. */
+static void co_argmax_rows(co_model_t *m, const float *xo, int n, int *best) {
+    qwen_argmax_matvec_bf16_multi(xo, m->Hd, m->emb, m->Hd, m->vocab, n, best);
+}
+
+/* 1 if cand would repeat an n-gram of seq[0..len) (transformers' NoRepeatNGram). */
+static int co_banned(const int *seq, int len, int ng, int cand) {
+    if (ng <= 0 || len + 1 < ng) return 0;
+    for (int j = 0; j + ng <= len; j++)
+        if (seq[j + ng - 1] == cand && memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0)
+            return 1;
+    return 0;
+}
+
+/* Greedy next token from a final hidden state, given the sequence so far. */
+static int co_pick(co_model_t *m, const float *xrow, int grow, int best, const int *seq, int len,
+                   float *logits) {
+    int ng = m->no_repeat_ngram;
+    if (!co_banned(seq, len, ng, best)) return best;
+#ifdef USE_GGML
+    if (m->gpu) co_gpu_logits_row(m, grow, logits);
+    else
+#endif
+    qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
+    (void)grow;
+    for (int j = 0; j + ng <= len; j++)
+        if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    int b = 0;
+    for (int i = 1; i < m->vocab; i++) if (logits[i] > logits[b]) b = i;
+    return b;
+}
+
+/* Decoder over n tokens at pos0..: each row's greedy token in best (CPU: the rows'
+ * hidden states also in xo). */
+static void co_batch(co_model_t *m, const int *toks, int n, int pos0, float *xo, int *best) {
+#ifdef USE_GGML
+    if (m->gpu) {
+        co_gpu_decode(m, toks, n, pos0, best);
+        return;
+    }
+#endif
+    co_dec_multi(m, toks, n, pos0, xo);
+    co_argmax_rows(m, xo, n, best);
+}
+
+/* Greedy decode; ids gets the tokens (no prompt, no EOS), returns their count. A
+ * draft (e.g. the previous stream step's tokens) is checked up to CO_MULTI tokens
+ * per pass; the result is the same as decoding token by token. */
+static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, const int *draft, int n_draft) {
+    int seq[CO_MAX_LEN + CO_MULTI];
+    int nrow = CO_MULTI > CO_PROMPT_LEN ? CO_MULTI : CO_PROMPT_LEN;
+    float *xo = (float *)malloc((size_t)nrow * m->Hd * sizeof(float));
+    float *logits = (float *)malloc((size_t)m->vocab * sizeof(float));
+    int toks[CO_MULTI], best[CO_MULTI > CO_PROMPT_LEN ? CO_MULTI : CO_PROMPT_LEN];
+    int prompt[CO_PROMPT_LEN] = {m->tok_space, m->tok_ctx, m->tok_sot, m->tok_pnc,
+                                 m->clean_mode ? m->tok_clean : m->tok_verbatim, m->lang_tok};
+    memcpy(seq, prompt, sizeof(prompt));
+    co_batch(m, prompt, CO_PROMPT_LEN, 0, xo, best);
+    int lr = CO_PROMPT_LEN - 1;
+    int len = CO_PROMPT_LEN;                    /* tokens in the KV cache */
+    int pending = co_pick(m, xo + (size_t)lr * m->Hd, lr, best[lr], seq, len, logits);
+    int n_out = 0, dp = 0;                      /* dp: draft index expected next */
+    int nb_max = CO_MULTI;                      /* adapts to how much of the draft holds */
+    while (pending != m->tok_eos && n_out < max_new && len < CO_MAX_LEN) {
+        /* accept the pending token */
+        ids[n_out++] = pending;
+        seq[len] = pending;
+        int aligned = 0;
+        if (draft) {
+            if (dp < n_draft && draft[dp] == pending) { dp++; aligned = 1; }
+            else {
+                /* realign: nearest k with draft[k] == pending, preferring one whose previous token
+                 * also matches; none: skip the draft this round and try again next token */
+                int found = -1, fd = 1 << 30;
+                for (int pass = 0; pass < 2 && found < 0; pass++) {
+                    for (int k2 = 0; k2 < n_draft; k2++) {
+                        if (draft[k2] != pending) continue;
+                        int d = k2 > dp ? k2 - dp : dp - k2;
+                        if (pass == 0 && !(n_out >= 2 && k2 > 0 && draft[k2 - 1] == ids[n_out - 2])) continue;
+                        if (pass == 1 && d > 16 && n_out > 1) continue;
+                        if (d < fd) { fd = d; found = k2; }
+                    }
+                }
+                if (found >= 0) { dp = found + 1; aligned = 1; }
+            }
+        }
+        if (em) co_emit_progress(m, em, ids, n_out, 0);
+        /* batch: the pending token, then draft tokens that would follow it */
+        int nb = 1;
+        toks[0] = pending;
+        if (aligned)
+            while (nb < nb_max && dp + nb - 1 < n_draft && len + nb < CO_MAX_LEN) { toks[nb] = draft[dp + nb - 1]; nb++; }
+        double tp0 = co_prof_on > 0 ? now_ms() : 0;
+        co_batch(m, toks, nb, len, xo, best);
+        if (co_prof_on > 0) co_prof[nb == 1 ? P_DPASS1 : P_DPASSN] += now_ms() - tp0;
+        co_stat_pass++; co_stat_rows += nb; co_stat_draftless += nb == 1;
+        int r = 0;
+        for (;;) {
+            /* row r predicts the token after toks[r]; context is seq[0..len+r] */
+            seq[len + r] = toks[r];
+            int pred = co_pick(m, xo + (size_t)r * m->Hd, r, best[r], seq, len + r + 1, logits);
+            if (r + 1 < nb && pred == toks[r + 1] && pred != m->tok_eos && n_out < max_new) {
+                ids[n_out++] = pred;
+                dp++;
+                r++;
+                if (em) co_emit_progress(m, em, ids, n_out, 0);
+                continue;
+            }
+            pending = pred;
+            break;
+        }
+        len += r + 1;
+        if (nb > 1) {
+            /* r draft tokens held: next time ask for a bit more than that */
+            nb_max = r + 1 == nb ? nb * 2 : 2 * r + 4;
+            if (nb_max > CO_MULTI) nb_max = CO_MULTI;
+            if (nb_max < 4) nb_max = 4;
+        }
+    }
+    if (em) co_emit_progress(m, em, ids, n_out, 1);
+    co_stat_tok += n_out;
+    free(xo); free(logits);
+    return n_out;
+}
+
+/* Transcribe one clip (<= 35 s). Returns text; perf in *enc_ms, *dec_ms, *ntok. */
+static char *co_clip(co_model_t *m, const float *x, int n, co_emit_t *em,
+                     const int *draft, int n_draft, int *out_ids, int *out_n,
+                     float **ctc_hid, int *ctc_S,
+                     double *enc_ms, double *dec_ms, int *ntok) {
+    co_prof_init();
+    double t0 = now_ms();
+    int T = 0, S = 0;
+    float *mel = co_mel(m, x, n, &T);
+    if (co_prof_on > 0) co_prof[P_MEL] += now_ms() - t0;
+    if (ctc_hid) *ctc_hid = NULL;
+    if (ctc_S) *ctc_S = 0;
+    if (!mel) { if (out_n) *out_n = 0; return strdup(""); }
+    const char *dump = getenv("QUICKASR_COHERE_DUMP");  /* debug: write mel.f32, enc.f32, ctc8.f32 there */
+    float *hid = NULL;
+#ifdef USE_GGML
+    if (m->gpu) {
+        S = co_gpu_encode(m, mel, T, ctc_hid ? &hid : NULL);
+        free(mel);
+        double t1g = now_ms();
+        if (ctc_hid) { *ctc_hid = hid; *ctc_S = S; }
+        else free(hid);
+        int ids[CO_MAX_LEN];
+        int k = S > 0 ? co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft) : 0;
+        if (out_ids) memcpy(out_ids, ids, (size_t)k * sizeof(int));
+        if (out_n) *out_n = k;
+        double t2g = now_ms();
+        if (co_prof_on > 0) { co_prof[P_SUB] += t1g - t0; co_prof[P_DEC] += t2g - t1g; }
+        if (enc_ms) *enc_ms += t1g - t0;
+        if (dec_ms) *dec_ms += t2g - t1g;
+        if (ntok) *ntok += k;
+        return co_text(m, ids, k);
+    }
+#endif
+    float *enc = co_encode(m, mel, T, &S, (ctc_hid || (dump && *dump)) ? &hid : NULL);
+    if (dump && *dump && hid) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/ctc8.f32", dump);
+        FILE *f = fopen(p, "wb");
+        if (f) { fwrite(hid, sizeof(float), (size_t)S * m->D, f); fclose(f); }
+    }
+    if (ctc_hid) { *ctc_hid = hid; *ctc_S = S; hid = NULL; }
+    free(hid);
+    if (dump && *dump) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/mel.f32", dump);
+        FILE *f = fopen(p, "wb");
+        if (f) { fwrite(mel, sizeof(float), (size_t)T * CO_MEL, f); fclose(f); }
+        snprintf(p, sizeof(p), "%s/enc.f32", dump);
+        f = fopen(p, "wb");
+        if (f) { fwrite(enc, sizeof(float), (size_t)S * m->D, f); fclose(f); }
+    }
+    free(mel);
+    double t1 = now_ms();
+    co_dec_setup(m, enc, S);
+    if (co_prof_on > 0) co_prof[P_DSETUP] += now_ms() - t1;
+    free(enc);
+    int ids[CO_MAX_LEN];
+    int k = co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft);
+    if (out_ids) memcpy(out_ids, ids, (size_t)k * sizeof(int));
+    if (out_n) *out_n = k;
+    double t2 = now_ms();
+    if (co_prof_on > 0) co_prof[P_DEC] += t2 - t1;
+    if (enc_ms) *enc_ms += t1 - t0;
+    if (dec_ms) *dec_ms += t2 - t1;
+    if (ntok) *ntok += k;
+    return co_text(m, ids, k);
+}
+
+/* transformers' CohereAsrFeatureExtractor._split_audio_chunks_energy */
+static int co_split(const float *x, int n, int *starts, int max_chunks) {
+    int chunk = (int)lroundf(CO_CLIP_SEC * QWEN_SAMPLE_RATE);
+    int ctxs = (int)lroundf(CO_SPLIT_SEARCH_SEC * QWEN_SAMPLE_RATE);
+    int win = 1600, k = 0, idx = 0;
+    if ((float)n / QWEN_SAMPLE_RATE <= CO_CLIP_SEC - CO_SPLIT_SEARCH_SEC || n <= chunk) {
+        starts[k++] = 0;
+        starts[k] = n;
+        return k;
+    }
+    while (idx < n && k < max_chunks) {
+        starts[k++] = idx;
+        if (idx + chunk >= n) break;
+        int s0 = idx + chunk - ctxs > idx ? idx + chunk - ctxs : idx;
+        int s1 = idx + chunk < n ? idx + chunk : n;
+        int split;
+        if (s1 <= s0) split = idx + chunk;
+        else if (s1 - s0 <= win) split = (s0 + s1) / 2;
+        else {
+            double best = 1e300;
+            split = s0;
+            for (int i = 0; i < s1 - s0 - win; i += win) {
+                double e = 0.0;
+                for (int j = 0; j < win; j++) e += (double)x[s0 + i + j] * x[s0 + i + j];
+                e = sqrt(e / win);
+                if (e < best) { best = e; split = s0 + i; }
+            }
+        }
+        if (split < idx + 1) split = idx + 1;
+        if (split > n) split = n;
+        idx = split;
+    }
+    starts[k] = n;
+    return k;
+}
+
+static int co_no_space_lang(const co_model_t *m, const char *joined) {
+    if (!strcmp(m->lang_code, "ja") || !strcmp(m->lang_code, "zh")) return 1;
+    if (m->lang_code[0]) return 0;
+    /* auto: mostly CJK ideographs or kana */
+    int cjk = 0, other = 0;
+    for (const unsigned char *p = (const unsigned char *)joined; *p;) {
+        unsigned cp = *p;
+        int l = cp < 0x80 ? 1 : (cp >> 5) == 6 ? 2 : (cp >> 4) == 14 ? 3 : 4;
+        if (l == 3) cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) cjk++;
+        else if (cp > 0x20 && !(cp < 0x80 && ispunct((int)cp))) other++;
+        p += l;
+    }
+    return cjk > other;
+}
+
+char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
+    co_model_t *m = (co_model_t *)ctx->cohere;
+    double t0 = now_ms();
+    ctx->perf_encode_ms = ctx->perf_decode_ms = 0;
+    ctx->perf_text_tokens = 0;
+    int max_chunks = n_samples / (QWEN_SAMPLE_RATE) + 4;
+    int *starts = (int *)malloc((size_t)(max_chunks + 1) * sizeof(int));
+    int nc = co_split(samples, n_samples, starts, max_chunks);
+    char **texts = (char **)calloc((size_t)nc, sizeof(char *));
+    size_t total = 1;
+    for (int c = 0; c < nc; c++) {
+        co_emit_t em = {ctx, 0};
+        if (c > 0 && ctx->token_cb && !(m->lang_code[0] && co_no_space_lang(m, "")))
+            ctx->token_cb(" ", ctx->token_cb_userdata);
+        float *dh = NULL;
+        int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") && m->has_ctc;
+        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, NULL, NULL,
+                           dbg ? &dh : NULL, dbg ? &dS : NULL,
+                           &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+        if (dh) {
+            /* debug: CTC end time of each character */
+            int cap = (int)strlen(texts[c]) + 1;
+            float *tm = (float *)malloc((size_t)cap * sizeof(float));
+            int ncp = co_ctc_times(m, dh, dS, texts[c], tm, cap);
+            const char *q = texts[c];
+            for (int i = 0; i < ncp; i++) {
+                const char *s0 = q;
+                utf8_next(&q);
+                fprintf(stderr, "%.*s@%.2f ", (int)(q - s0), s0, tm[i]);
+            }
+            fprintf(stderr, "\n");
+            free(tm); free(dh);
+        }
+        total += strlen(texts[c]) + 1;
+    }
+    char *spaced = (char *)malloc(total), *tight = (char *)malloc(total);
+    spaced[0] = tight[0] = '\0';
+    for (int c = 0; c < nc; c++) {
+        if (!texts[c][0]) continue;
+        if (spaced[0]) strcat(spaced, " ");
+        strcat(spaced, texts[c]);
+        strcat(tight, texts[c]);
+        free(texts[c]);
+    }
+    free(texts);
+    free(starts);
+    char *out;
+    if (co_no_space_lang(m, tight)) { out = tight; free(spaced); }
+    else { out = spaced; free(tight); }
+    ctx->perf_audio_ms = 1000.0 * n_samples / QWEN_SAMPLE_RATE;
+    ctx->perf_total_ms = now_ms() - t0;
+    return out;
+}
+
+/* ========================================================================
+ * Streaming: sliding window re-decoded every chunk, LocalAgreement-2 on text
+ *
+ * The committed text inside the window (`done`) is taken off the hypothesis,
+ * the rest is compared with the previous step's and the common prefix is
+ * committed. CTC forced alignment times the characters: past CO_TRIM_SEC the
+ * window starts again CO_OVERLAP_SEC before the end of the committed text
+ * (without a CTC head: at a quiet point, checked by decoding the head). Past
+ * CO_FORCE_SEC without a cut, everything is committed and the window restarts.
+ * docs/cohere.md describes the details.
+ * ======================================================================== */
+
+static double CO_TRIM_SEC = 15.0;   /* QUICKASR_COHERE_TRIM */
+#define CO_KEEP_SEC 4.0
+#define CO_FORCE_SEC 25.0
+
+typedef struct { char *s; size_t n, cap; } co_str_t;
+
+static void cs_append(co_str_t *b, const char *p, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        b->cap = (b->n + n + 1) * 2 + 64;
+        b->s = (char *)realloc(b->s, b->cap);
+    }
+    memcpy(b->s + b->n, p, n);
+    b->n += n;
+    b->s[b->n] = '\0';
+}
+
+static void cs_set(co_str_t *b, const char *p, size_t n) { b->n = 0; cs_append(b, p ? p : "", p ? n : 0); }
+
+/* Byte offsets of the code points of s (plus the end): returns their count. */
+static int cp_offsets(const char *s, int *off, int cap) {
+    int k = 0;
+    size_t i = 0, n = strlen(s);
+    while (i < n && k < cap - 1) {
+        off[k++] = (int)i;
+        unsigned char c = (unsigned char)s[i];
+        i += c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+        if (i > n) i = n;
+    }
+    off[k] = (int)n;
+    return k;
+}
+
+static int cp_eq(const char *a, int ai, int al, const char *b, int bi, int bl) {
+    return al == bl && memcmp(a + ai, b + bi, (size_t)al) == 0;
+}
+
+/* Semi-global alignment: the prefix of `hay` that best matches all of `pat`
+ * (edit distance over code points). Returns its length in bytes; *cost gets
+ * the distance and *pat_cp the code points of pat. */
+static int align_prefix(const char *pat, const char *hay, int *cost, int *pat_cp) {
+    static int po[4096], ho[4096];
+    int np = cp_offsets(pat, po, 4096), nh = cp_offsets(hay, ho, 4096);
+    if (pat_cp) *pat_cp = np;
+    int *prev = (int *)malloc((size_t)(nh + 1) * sizeof(int));
+    int *cur = (int *)malloc((size_t)(nh + 1) * sizeof(int));
+    for (int j = 0; j <= nh; j++) prev[j] = j;
+    for (int i = 1; i <= np; i++) {
+        cur[0] = i;
+        for (int j = 1; j <= nh; j++) {
+            int sub = prev[j - 1] + !cp_eq(pat, po[i - 1], po[i] - po[i - 1], hay, ho[j - 1], ho[j] - ho[j - 1]);
+            int del = prev[j] + 1, ins = cur[j - 1] + 1;
+            cur[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+        }
+        int *t = prev; prev = cur; cur = t;
+    }
+    int best = 0;
+    for (int j = 1; j <= nh; j++) if (prev[j] <= prev[best]) best = j;
+    if (cost) *cost = prev[best];
+    int r = ho[best];
+    free(prev); free(cur);
+    return r;
+}
+
+
+typedef struct {
+    qwen_ctx_t *ctx;
+    co_model_t *m;
+    co_str_t total;      /* all committed text */
+    co_str_t done;       /* committed text inside the window */
+    co_str_t prev;       /* previous step's uncommitted continuation */
+    double last_t;       /* stream time (s) where the last committed character ends, -1: unknown */
+    int hyp[CO_MAX_LEN]; /* previous step's tokens for the window: the next step's draft */
+    int n_hyp;
+    int spaced;          /* language writes spaces between words (-1: undecided) */
+} co_stream_t;
+
+static int st_spaced(co_stream_t *st, const char *sample) {
+    if (st->m->lang_code[0]) return !co_no_space_lang(st->m, "");
+    if (st->spaced < 0 && strlen(sample) >= 12) st->spaced = !co_no_space_lang(st->m, sample);
+    return st->spaced != 0;
+}
+
+/* Commit text (append to total/done, adding a seam space when needed) and report the tail. */
+static void st_emit(co_stream_t *st, const char *commit, size_t n, const char *tail) {
+    co_str_t c = {0};
+    if (n > 0) {
+        int spaced = st_spaced(st, commit);
+        unsigned char first = (unsigned char)commit[0];
+        if (spaced && st->total.n > 0 && !isspace((unsigned char)st->total.s[st->total.n - 1]) &&
+            !isspace(first) && !(first < 0x80 && ispunct(first)))
+            cs_append(&c, " ", 1);
+        size_t a = 0;
+        if (st->total.n == 0) while (a < n && isspace((unsigned char)commit[a])) a++;
+        cs_append(&c, commit + a, n - a);
+        cs_append(&st->total, c.s, c.n);
+        cs_append(&st->done, commit, n);
+    }
+    qwen_ctx_t *ctx = st->ctx;
+    const char *cm = c.s ? c.s : "";
+    if (ctx->stream_update_cb) ctx->stream_update_cb(cm, tail ? tail : "", ctx->stream_update_cb_userdata);
+    else if (ctx->token_cb && c.n > 0) ctx->token_cb(cm, ctx->token_cb_userdata);
+    free(c.s);
+}
+
+static double CO_OVERLAP_SEC = 3.0; /* QUICKASR_COHERE_OVERLAP */
+
+/* Longest common prefix of a and b on content characters (punctuation and
+ * spaces ignored): byte offset in a just after the last matching content char. */
+static size_t lcp_content(const char *a, const char *b) {
+    const char *pa = a, *pb = b;
+    size_t best = 0;
+    for (;;) {
+        unsigned ca = 0, cb = 0;
+        while (*pa) { const char *q = pa; ca = norm_cp(utf8_next(&q)); if (ca) break; pa = q; }
+        while (*pb) { const char *q = pb; cb = norm_cp(utf8_next(&q)); if (cb) break; pb = q; }
+        if (!*pa || !*pb || ca != cb) return best;
+        utf8_next(&pa); utf8_next(&pb);
+        best = (size_t)(pa - a);
+    }
+}
+
+/* If the content characters of pre are a prefix of those of s, the byte offset
+ * in s after them (and after punctuation right behind); else -1. */
+static long content_prefix(const char *s, const char *pre) {
+    const char *ps = s, *pp = pre;
+    for (;;) {
+        unsigned cp = 0, cs = 0;
+        while (*pp) { const char *q = pp; cp = norm_cp(utf8_next(&q)); if (cp) break; pp = q; }
+        if (!*pp) break;
+        while (*ps) { const char *q = ps; cs = norm_cp(utf8_next(&q)); if (cs) break; ps = q; }
+        if (!*ps || cs != cp) return -1;
+        utf8_next(&pp); utf8_next(&ps);
+    }
+    while (*ps) { const char *q = ps; if (norm_cp(utf8_next(&q))) break; ps = q; }
+    return (long)(ps - s);
+}
+
+/* Quietest 100 ms of x[lo, hi) (RMS over 1600 samples, step 400); -1 if none. */
+static int quiet_point(const float *x, int lo, int hi) {
+    int best = -1;
+    double be = 1e300;
+    for (int i = lo; i + 1600 <= hi; i += 400) {
+        double e = 0;
+        for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
+        if (e < be) { be = e; best = i + 800; }
+    }
+    return best;
+}
+
+/* Decode the window [b_sec, b_sec + n) and commit what two steps agree on (all of
+ * it when final). Returns where to move the window start (samples, 0: keep). */
+static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int final) {
+    qwen_ctx_t *ctx = st->ctx;
+    co_model_t *m = st->m;
+    int use_ctc = m->has_ctc;
+    float *hid = NULL;
+    int hS = 0;
+    char *hyp = co_clip(m, x, n, NULL, st->hyp, st->n_hyp, st->hyp, &st->n_hyp,
+                        use_ctc ? &hid : NULL, use_ctc ? &hS : NULL,
+                        &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+    double t0 = co_prof_on > 0 ? now_ms() : 0;
+    int cap = (int)strlen(hyp) + 1, ncp = 0;
+    float *tm = NULL;
+    if (hid) {
+        tm = (float *)malloc((size_t)cap * sizeof(float));
+        ncp = co_ctc_times(m, hid, hS, hyp, tm, cap);
+    }
+    /* Too little text for the speech in a long window (the decoder skipped some):
+     * decode the two halves, split at a quiet point near the middle, and keep that
+     * if it holds clearly more. */
+    if (tm && (double)n / QWEN_SAMPLE_RATE >= 8.0) {
+        double peak = 0, speech = 0;
+        for (int i = 0; i + 1600 <= n; i += 1600) {
+            double e = 0;
+            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
+            if (sqrt(e / 1600) > peak) peak = sqrt(e / 1600);
+        }
+        for (int i = 0; i + 1600 <= n; i += 1600) {
+            double e = 0;
+            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
+            if (sqrt(e / 1600) > 0.1 * peak && sqrt(e / 1600) > 0.003) speech += 0.1;
+        }
+        int content = 0;
+        for (const char *q = hyp; *q;) if (norm_cp(utf8_next(&q))) content++;
+        if (qwen_verbose >= 2)
+            fprintf(stderr, "[cohere stream] density: %d chars, %.1fs speech in %.1fs\n", content, speech, (double)n / QWEN_SAMPLE_RATE);
+        if (speech >= 4.0 && content < 3.0 * speech) {
+            int split = quiet_point(x, (int)(0.4 * n), (int)(0.6 * n));
+            if (split <= 0) split = n / 2;
+            int ov = QWEN_SAMPLE_RATE;   /* the second half starts 1 s early */
+            float *h1 = NULL, *h2 = NULL;
+            int S1 = 0, S2 = 0;
+            char *t1 = co_clip(m, x, split, NULL, NULL, 0, NULL, NULL, &h1, &S1,
+                               &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+            char *t2 = co_clip(m, x + split - ov, n - split + ov, NULL, NULL, 0, NULL, NULL, &h2, &S2,
+                               &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+            size_t l1 = strlen(t1), l2 = strlen(t2);
+            float *m1 = (float *)malloc((l1 + 1) * sizeof(float)), *m2 = (float *)malloc((l2 + 1) * sizeof(float));
+            int c1 = h1 ? co_ctc_times(m, h1, S1, t1, m1, (int)l1 + 1) : 0;
+            int c2 = h2 ? co_ctc_times(m, h2, S2, t2, m2, (int)l2 + 1) : 0;
+            free(h1); free(h2);
+            /* part 2 without what ends inside the overlap, then a short repeat of part 1's end */
+            double off = (double)(split - ov) / QWEN_SAMPLE_RATE, cut_t = (double)split / QWEN_SAMPLE_RATE;
+            const char *q = t2;
+            int i2 = 0;
+            while (*q && i2 < c2 && m2[i2] >= 0 && off + m2[i2] <= cut_t + 0.04) { utf8_next(&q); i2++; }
+            for (int kk = 8; kk > 0; kk--) {
+                const char *r2 = q;
+                int j = 0;
+                for (; j < kk && *r2; j++) utf8_next(&r2);
+                size_t l = (size_t)(r2 - q);
+                if (l > 0 && l <= l1 && memcmp(t1 + l1 - l, q, l) == 0) { q = r2; i2 += j; break; }
+            }
+            int c_new = 0;
+            for (const char *r = t1; *r;) if (norm_cp(utf8_next(&r))) c_new++;
+            for (const char *r = q; *r;) if (norm_cp(utf8_next(&r))) c_new++;
+            if (qwen_verbose >= 2)
+                fprintf(stderr, "[cohere stream] sparse: %d chars for %.1fs speech; halves at %.1fs give %d\n", content,
+                        speech, cut_t, c_new);
+            if (c_new > content * 1.3 + 4) {
+                size_t add = strlen(q);
+                char *nh = (char *)malloc(l1 + add + 1);
+                memcpy(nh, t1, l1);
+                memcpy(nh + l1, q, add + 1);
+                float *ntm = (float *)malloc((l1 + add + 1) * sizeof(float));
+                memcpy(ntm, m1, (size_t)c1 * sizeof(float));
+                int nn = c1;
+                for (; i2 < c2; i2++) ntm[nn++] = m2[i2] >= 0 ? (float)(off + m2[i2]) : -1.0f;
+                free(hyp); free(tm);
+                hyp = nh; tm = ntm; ncp = nn; cap = (int)(l1 + add + 1);
+            }
+            free(t1); free(t2); free(m1); free(m2);
+        }
+    }
+    /* The decoder sometimes ends early on a long window, leaving speech after its
+     * last word: decode that rest on its own and append it (up to twice). */
+    for (int round = 0; round < 2 && tm; round++) {
+        double nsec = (double)n / QWEN_SAMPLE_RATE;
+        double hend = ncp > 0 && tm[ncp - 1] >= 0 ? tm[ncp - 1] : 0.0;
+        if (nsec - hend < 3.0) break;
+        int s0 = (int)((hend > 0.5 ? hend - 0.5 : 0.0) * QWEN_SAMPLE_RATE);
+        if (s0 >= n || s0 == 0) break;   /* s0 == 0: the same audio again would give the same text */
+        /* speech after hend: 100 ms frames louder than a tenth of the window's loudest */
+        double peak = 0, spoken = 0;
+        for (int i = 0; i + 1600 <= n; i += 1600) {
+            double e = 0;
+            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
+            e = sqrt(e / 1600);
+            if (e > peak) peak = e;
+        }
+        int h0 = (int)(hend * QWEN_SAMPLE_RATE) + 8000;
+        for (int i = h0 < 0 ? 0 : h0; i + 1600 <= n; i += 1600) {
+            double e = 0;
+            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
+            if (sqrt(e / 1600) > 0.1 * peak && sqrt(e / 1600) > 0.003) spoken += 0.1;
+        }
+        if (spoken < 1.0) break;
+        float *h2 = NULL;
+        int S2 = 0;
+        char *t2 = co_clip(m, x + s0, n - s0, NULL, NULL, 0, NULL, NULL, &h2, &S2,
+                           &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+        int cap2 = (int)strlen(t2) + 1;
+        float *tm2 = (float *)malloc((size_t)cap2 * sizeof(float));
+        int n2 = h2 ? co_ctc_times(m, h2, S2, t2, tm2, cap2) : 0;
+        free(h2);
+        /* drop what ends before hend (the overlap), then a short repeat of hyp's end */
+        double off = (double)s0 / QWEN_SAMPLE_RATE;
+        const char *q = t2;
+        int i2 = 0;
+        while (*q && i2 < n2 && tm2[i2] >= 0 && off + tm2[i2] <= hend + 0.04) { utf8_next(&q); i2++; }
+        size_t hl = strlen(hyp);
+        for (int kk = 8; kk > 0; kk--) {
+            const char *r2 = q;
+            int j = 0;
+            for (; j < kk && *r2; j++) utf8_next(&r2);
+            size_t l = (size_t)(r2 - q);
+            if (l > 0 && l <= hl && memcmp(hyp + hl - l, q, l) == 0) { q = r2; i2 += j; break; }
+        }
+        if (qwen_verbose >= 2)
+            fprintf(stderr, "[cohere stream] early end at %.2fs of %.2fs: rest decoded \"%s\"\n", hend, nsec, q);
+        if (!*q) { free(t2); free(tm2); break; }
+        size_t add = strlen(q);
+        char *nh = (char *)malloc(hl + add + 1);
+        memcpy(nh, hyp, hl);
+        memcpy(nh + hl, q, add + 1);
+        float *ntm = (float *)malloc((hl + add + 1) * sizeof(float));
+        memcpy(ntm, tm, (size_t)ncp * sizeof(float));
+        int nn = ncp;
+        for (; i2 < n2; i2++) ntm[nn++] = tm2[i2] >= 0 ? (float)(off + tm2[i2]) : -1.0f;
+        free(hyp); free(tm); free(t2); free(tm2);
+        hyp = nh; tm = ntm; ncp = nn; cap = (int)(hl + add + 1);
+    }
+    /* code point index of a byte offset of hyp */
+    #define CP_AT(off) ({ int _c = 0; for (const char *_q = hyp; *_q && (size_t)(_q - hyp) < (size_t)(off); ) { utf8_next(&_q); _c++; } _c; })
+    const char *rest = hyp;
+    if (st->done.n > 0) {
+        long cpx = content_prefix(hyp, st->done.s);
+        int cost = 0, pcp = 0, off = -1;
+        if (cpx < 0) off = align_prefix(st->done.s, hyp, &cost, &pcp);
+        if (cpx >= 0) rest = hyp + cpx;
+        else if (cost <= 2 + pcp / 4) rest = hyp + off;
+        else if (tm && st->last_t >= 0) {
+            /* keep what ends after the last committed character (with a margin: dropping
+             * new speech loses it for good, a repeat is caught below) */
+            double lt = st->last_t - b_sec - 0.3;
+            const char *q = hyp;
+            int i = 0;
+            while (*q && i < ncp && tm[i] >= 0 && tm[i] <= lt) { utf8_next(&q); i++; }
+            rest = q;
+            for (int kk = 8; kk > 0; kk--) {
+                const char *r2 = rest;
+                for (int j = 0; j < kk && *r2; j++) utf8_next(&r2);
+                size_t l = (size_t)(r2 - rest);
+                if (l > 0 && l <= st->done.n && memcmp(st->done.s + st->done.n - l, rest, l) == 0) { rest = r2; break; }
+            }
+        }
+    }
+    size_t k = final ? strlen(rest) : lcp_content(rest, st->prev.s ? st->prev.s : "");
+    if (!final && k > 0 && k < strlen(rest) && st_spaced(st, rest)) {
+        /* commit whole words only */
+        while (k > 0 && !isspace((unsigned char)rest[k - 1])) k--;
+    }
+    st_emit(st, rest, k, rest + k);
+    cs_set(&st->prev, rest + k, strlen(rest + k));
+    size_t cend = (size_t)(rest - hyp) + k;
+    int ci = tm ? CP_AT(cend) : 0;
+    /* Text committed by agreement was in the previous step's hypothesis too, so it
+     * ends before that step's window did: cap the aligned time there (forced
+     * alignment can pull the last characters onto later, untranscribed speech). */
+    double cap_t = (double)n / QWEN_SAMPLE_RATE - (final ? 0.0 : ctx->stream_chunk_sec);
+    if (tm) for (int i = 0; i < ci && i < ncp; i++) if (tm[i] > cap_t) tm[i] = (float)cap_t;
+    if (k > 0 && tm && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) st->last_t = b_sec + tm[ci - 1];
+    if (qwen_verbose >= 2)
+        fprintf(stderr, "[cohere stream] b=%.1fs n=%.1fs hyp=\"%s\" commit=%zu last_t=%.2f\n", b_sec, n / 16000.0, hyp,
+                k, st->last_t);
+    int cut = 0;
+    if (!final && tm && (double)n / QWEN_SAMPLE_RATE > CO_TRIM_SEC && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) {
+        double e = tm[ci - 1], nb = e - CO_OVERLAP_SEC;
+        if (st->last_t >= 0 && st->last_t - b_sec < e) e = st->last_t - b_sec, nb = e - CO_OVERLAP_SEC;
+        if (nb >= 1.0 && e <= (double)n / QWEN_SAMPLE_RATE - 0.3) {
+            /* done = the hypothesis' committed code points that end after nb */
+            const char *q = hyp, *start = NULL;
+            for (int i = 0; i < ci; i++) {
+                const char *here = q;
+                utf8_next(&q);
+                if (!start && tm[i] > nb + 0.04) start = here;
+            }
+            if (!start) start = hyp + cend;
+            cs_set(&st->done, start, (size_t)(hyp + cend - start));
+            cut = (int)(nb * QWEN_SAMPLE_RATE);
+        }
+        if (qwen_verbose >= 2)
+            fprintf(stderr, "[cohere stream] trim: committed ends %.2fs -> cut %.2fs, done=\"%s\"\n", e,
+                    cut / 16000.0, cut ? st->done.s : "");
+    }
+    #undef CP_AT
+    if (co_prof_on > 0) co_prof[P_NORM] += now_ms() - t0;
+    free(tm);
+    free(hid);
+    free(hyp);
+    return cut;
+}
+
+
+/* Try to move the window start to a quiet point whose text is all committed.
+ * x is the window [b, t]; returns the new start offset within it (0: no trim). */
+static int st_trim(co_stream_t *st, const float *x, int n) {
+    int lo = (int)(2.0 * QWEN_SAMPLE_RATE), hi = n - (int)(CO_KEEP_SEC * QWEN_SAMPLE_RATE);
+    if (hi - lo < QWEN_SAMPLE_RATE || st->done.n == 0) return 0;
+    int c = quiet_point(x, lo, hi);
+    if (c <= 0) return 0;
+    qwen_ctx_t *ctx = st->ctx;
+    char *head = co_clip(st->m, x, c, NULL, st->hyp, st->n_hyp, NULL, NULL, NULL, NULL, &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+    int cost = 0, ncp = 0;
+    int p = align_prefix(head, st->done.s, &cost, &ncp);
+    /* the head must be (nearly) all inside the committed text */
+    int ok = head[0] && cost <= 2 + ncp / 5 && (size_t)p < st->done.n + 1;
+    if (ok && (size_t)p == st->done.n && cost > 0) ok = 0;  /* may run past what is committed */
+    if (qwen_verbose >= 2)
+        fprintf(stderr, "[cohere stream] trim at %.1fs head=\"%s\" cost=%d -> %s\n", c / 16000.0, head, cost,
+                ok ? "cut" : "keep");
+    free(head);
+    if (!ok) return 0;
+    char *left = strdup(st->done.s + p);
+    cs_set(&st->done, left, strlen(left));
+    free(left);
+    return c;
+}
+
+char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samples,
+                               qwen_live_audio_t *live) {
+    co_model_t *m = (co_model_t *)ctx->cohere;
+    const char *ev;
+    if ((ev = getenv("QUICKASR_COHERE_TRIM")) && *ev) CO_TRIM_SEC = atof(ev);
+    if ((ev = getenv("QUICKASR_COHERE_OVERLAP")) && *ev) CO_OVERLAP_SEC = atof(ev);
+    co_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.ctx = ctx; st.m = m; st.spaced = -1; st.last_t = -1;
+    cs_set(&st.total, "", 0); cs_set(&st.done, "", 0); cs_set(&st.prev, "", 0);
+    double t_start = now_ms(), busy_ms = 0;
+    ctx->perf_encode_ms = ctx->perf_decode_ms = 0;
+    ctx->perf_text_tokens = 0;
+    int chunk = (int)(ctx->stream_chunk_sec * QWEN_SAMPLE_RATE);
+    if (chunk < QWEN_SAMPLE_RATE / 4) chunk = QWEN_SAMPLE_RATE / 4;
+
+    /* audio[0..have) holds samples [base, base + have) of the stream */
+    float *buf = NULL;
+    int64_t base = 0, have = 0, cap = 0;
+    if (!live) { buf = (float *)samples; have = n_samples; }
+    int64_t b = 0, t = 0;          /* window start, decoded end (stream samples) */
+    int eof = live ? 0 : 1, flushed = 0, paused = 0;
+    double idle_since = now_ms();
+    int64_t idle_seen = -1;
+
+    for (;;) {
+        int flush = 0;
+        if (live) {
+            pthread_mutex_lock(&live->mutex);
+            for (;;) {
+                int64_t avail = live->sample_offset + live->n_samples;
+                if (avail >= t + chunk || live->eof) break;
+                double now = now_ms();
+                if (avail != idle_seen) {
+                    idle_seen = avail; idle_since = now;
+                    if (avail > t) flushed = 0;   /* new audio since the flush: flush again when it stops */
+                }
+                int pending = avail > t || st.prev.n > 0;
+                double deadline = -1;
+                if (ctx->stream_idle_flush_ms > 0 && pending && !flushed) deadline = idle_since + ctx->stream_idle_flush_ms;
+                else if (ctx->stream_pause_reset_ms > 0 && !paused && b < avail)
+                    deadline = idle_since + ctx->stream_pause_reset_ms;
+                if (deadline < 0) { pthread_cond_wait(&live->cond, &live->mutex); continue; }
+                if (deadline <= now) {
+                    if (ctx->stream_idle_flush_ms > 0 && pending && !flushed) flush = 1;
+                    else { paused = 1; flush = 2; }
+                    break;
+                }
+                struct timeval tv;
+                gettimeofday(&tv, NULL);
+                int64_t us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec + (int64_t)((deadline - now) * 1000.0) + 1000;
+                struct timespec ts = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
+                pthread_cond_timedwait(&live->cond, &live->mutex, &ts);
+            }
+            /* mirror new samples */
+            int64_t ls = live->sample_offset, ln = live->n_samples;
+            if (ls + ln > base + have) {
+                int64_t from = base + have > ls ? base + have : ls;
+                int64_t add = ls + ln - from;
+                if (have + add > cap) {
+                    cap = (have + add) * 2 + QWEN_SAMPLE_RATE;
+                    buf = (float *)realloc(buf, (size_t)cap * sizeof(float));
+                }
+                memcpy(buf + have, live->samples + (from - ls), (size_t)add * sizeof(float));
+                have += add;
+            }
+            live->sample_offset = ls + ln;
+            live->n_samples = 0;
+            eof = live->eof;
+            pthread_mutex_unlock(&live->mutex);
+            if (base + have > t + chunk - 1 || eof) { flushed = 0; paused = 0; }
+            ctx->perf_audio_ms = 1000.0 * (double)(base + have) / QWEN_SAMPLE_RATE;
+        }
+        int64_t end = base + have;
+        if (flush == 1 && end <= t) {
+            /* idle flush with nothing new to decode: the tail is final */
+            if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
+            cs_set(&st.prev, "", 0);
+            st.last_t = (double)t / QWEN_SAMPLE_RATE;
+            flushed = 1;
+            continue;
+        }
+        if (flush == 2 && end > t) {
+            /* pause reset with audio no step has decoded yet: decode it first */
+            st_step(&st, buf + (b - base), (int)(end - b), (double)b / QWEN_SAMPLE_RATE, 1);
+            cs_set(&st.prev, "", 0);
+            t = end;
+        }
+        if (flush == 2) {
+            /* pause reset: the next speech starts a fresh window */
+            if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
+            cs_set(&st.prev, "", 0); cs_set(&st.done, "", 0);
+            b = t = end;
+            st.n_hyp = 0;
+            continue;
+        }
+        int final = eof && end <= t + chunk;
+        int64_t nt = flush || final ? end : t + chunk;
+        if (nt > end) nt = end;
+        if (nt <= t && !final) { if (eof) break; continue; }
+        t = nt;
+        double step_t0 = now_ms();
+        int ccut = st_step(&st, buf + (b - base), (int)(t - b), (double)b / QWEN_SAMPLE_RATE, final || flush);
+        if (flush) { flushed = 1; cs_set(&st.prev, "", 0); }
+        if (final) break;
+        double win = (double)(t - b) / QWEN_SAMPLE_RATE;
+        if (ccut > 0) {
+            b += ccut;
+        } else if (win > CO_TRIM_SEC) {
+            int cut = m->has_ctc ? 0 : st_trim(&st, buf + (b - base), (int)(t - b));
+            if (cut > 0) {
+                b += cut;
+                cs_set(&st.prev, "", 0);
+                st.n_hyp = 0;  /* the old tokens no longer start the window */
+            } else if (win > CO_FORCE_SEC) {
+                if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
+                cs_set(&st.prev, "", 0); cs_set(&st.done, "", 0);
+                b = t;
+                st.n_hyp = 0;
+            }
+        }
+        busy_ms += now_ms() - step_t0;
+        /* live: drop audio before the window */
+        if (live && b - base > 60 * QWEN_SAMPLE_RATE) {
+            int64_t drop = b - base;
+            memmove(buf, buf + drop, (size_t)(have - drop) * sizeof(float));
+            have -= drop;
+            base = b;
+        }
+    }
+    if (live) free(buf);
+    if (ctx->stream_update_cb) ctx->stream_update_cb("", "", ctx->stream_update_cb_userdata);
+    /* compute time only (live, the rest is waiting for audio) */
+    ctx->perf_total_ms = live ? busy_ms : now_ms() - t_start;
+    if (!live) ctx->perf_audio_ms = 1000.0 * n_samples / QWEN_SAMPLE_RATE;
+    free(st.done.s); free(st.prev.s);
+    return st.total.s;
+}

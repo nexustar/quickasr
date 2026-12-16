@@ -6,6 +6,7 @@
  */
 
 #include "qwen_asr.h"
+#include "cohere_asr.h"
 #include "qwen_asr_kernels.h"
 #include "qwen_asr_ggml.h"
 #include "qwen_asr_safetensors.h"
@@ -81,6 +82,11 @@ static void reset_prompt_cache(qwen_ctx_t *ctx) {
 
 int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt) {
     if (!ctx) return -1;
+    if (ctx->cohere) {
+        if (!prompt || !prompt[0]) return 0;
+        fprintf(stderr, "Cohere models take no --prompt\n");
+        return -1;
+    }
 
     char *dup = NULL;
     if (prompt && prompt[0] != '\0') {
@@ -119,6 +125,7 @@ static int is_supported_language(const char *language) {
 
 int qwen_set_force_language(qwen_ctx_t *ctx, const char *language) {
     if (!ctx) return -1;
+    if (ctx->cohere) return cohere_set_language(ctx->cohere, language);
 
     if (!language || language[0] == '\0') {
         free(ctx->force_language);
@@ -238,6 +245,23 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     }
     ctx->safetensors = ms;
 
+    if (cohere_is_model_dir(model_dir)) {
+        ctx->cohere = cohere_load(model_dir, ms);
+        if (!ctx->cohere) {
+            fprintf(stderr, "qwen_load: failed to load the Cohere model\n");
+            qwen_free(ctx);
+            return NULL;
+        }
+        ctx->segment_sec = 0.0f;
+        ctx->search_sec = 3.0f;
+        ctx->stream_chunk_sec = 2.0f;
+        ctx->stream_idle_flush_ms = 800;
+        ctx->stream_pause_reset_ms = 3000;
+        ctx->stream_max_new_tokens = 32;
+        if (qwen_verbose >= 1) fprintf(stderr, "Model loaded.\n");
+        return ctx;
+    }
+
     /* Detect model configuration */
     detect_config(ctx);
 
@@ -306,6 +330,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
 
 void qwen_free(qwen_ctx_t *ctx) {
     if (!ctx) return;
+    if (ctx->cohere) { cohere_free(ctx->cohere); ctx->cohere = NULL; }
 
     #define FREE0(p) do { free(p); (p) = NULL; } while (0)
 
@@ -974,6 +999,7 @@ static void segment_emit_cb(const char *piece, void *userdata) {
 }
 
 char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
+    if (ctx->cohere) return cohere_transcribe_audio(ctx, samples, n_samples);
     ctx->perf_total_ms = 0;
     ctx->perf_text_tokens = 0;
     ctx->perf_audio_ms = 1000.0 * (double)n_samples / (double)QWEN_SAMPLE_RATE;
@@ -1427,6 +1453,7 @@ static int stream_reanchor_text_state(qwen_ctx_t *ctx,
  * provide the complete audio upfront. */
 static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                           qwen_live_audio_t *live) {
+    if (ctx->cohere) return cohere_transcribe_stream(ctx, samples, n_samples, live);
     const qwen_config_t *cfg = &ctx->config;
     int dim = cfg->dec_hidden;
     int chunk_samples = (int)(ctx->stream_chunk_sec * QWEN_SAMPLE_RATE);

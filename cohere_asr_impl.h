@@ -1,0 +1,117 @@
+/*
+ * cohere_asr_impl.h - internals of the Cohere Transcribe port shared by
+ * cohere_asr.c (CPU) and cohere_ggml.c (GPU through ggml)
+ */
+#ifndef COHERE_ASR_IMPL_H
+#define COHERE_ASR_IMPL_H
+
+#include <stdint.h>
+
+#define CO_MAX_ENC_LAYERS 64
+#define CO_MAX_DEC_LAYERS 16
+#define CO_MEL 128
+#define CO_NFFT 512
+#define CO_HOP 160
+#define CO_WIN 400
+#define CO_NFREQ (CO_NFFT / 2 + 1)
+#define CO_PROMPT_LEN 6
+#define CO_MAX_LEN 512            /* generation_config max_length, prompt included */
+#define CO_CLIP_SEC 35.0f         /* max_audio_clip_s */
+#define CO_SPLIT_SEARCH_SEC 5.0f  /* overlap_chunk_second */
+
+typedef struct {
+    const float *f;      /* f32 copy, or NULL */
+    const uint16_t *h;   /* bf16 (mmapped), used when f is NULL */
+    int out, in;
+} co_w_t;
+
+typedef struct {
+    float *n_ff1, *n_att, *n_conv, *n_ff2;
+    co_w_t ff1_gate, ff1_up, ff1_down, ff2_gate, ff2_up, ff2_down;
+    co_w_t ff1_gu, ff2_gu;   /* f32 mode: gate and up as one [2I, D] matrix (f set), else unset */
+    float *ff1_gu_b, *ff2_gu_b;
+    float *ff1_gate_b, *ff1_up_b, *ff1_down_b, *ff2_gate_b, *ff2_up_b, *ff2_down_b;
+    co_w_t wq, wk, wv, wo;
+    float *wo_b, *q_norm, *k_norm;
+    co_w_t pw1, pw2;
+    float *pw1_b, *pw2_b;
+    float *dw_w, *dw_b;  /* [D, K], BatchNorm folded in */
+    float *dw_wt;        /* the same as [K][D] */
+} co_enc_layer_t;
+
+typedef struct {
+    float *self_norm, *cross_norm, *ffn_norm;
+    uint16_t *sq, *sk, *sv, *so;
+    float *sq_norm, *sk_norm;
+    uint16_t *cq, *ck, *cv, *co;
+    float *cq_norm, *ck_norm;
+    uint16_t *gate, *up, *down;
+} co_dec_layer_t;
+
+typedef struct {
+    /* config */
+    int D, n_layers, n_heads, hd, inter, ksize, sub_ch, ctc_layer;
+    float eps, enc_theta;
+    int Hd, n_dec, dh, dkv, dhd, dinter, vocab;
+    float dec_theta;
+    int enc_f32;
+    void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
+
+    /* encoder */
+    float *c0_w, *c0_b, *c2_w, *c2_b, *c5_w, *c5_b;  /* conv0 [C,1,3,3]; depthwise [C,9] */
+    float *c0_wt, *c2_wt, *c5_wt;                     /* the same as [9][C] */
+    co_w_t c3, c6, pre_out;
+    float *c3_b, *c6_b, *pre_out_b;
+    co_enc_layer_t L[CO_MAX_ENC_LAYERS];
+    float *final_norm;
+
+    /* decoder */
+    uint16_t *emb, *bridge;
+    co_dec_layer_t DL[CO_MAX_DEC_LAYERS];
+    float *dec_norm;
+
+    /* CTC (word timestamp) head on the output of block ctc_layer, and its vocabulary */
+    co_w_t ctc_w;
+    float *ctc_b;
+    int ctc_V, ablank, has_ctc;
+    char **apieces;      /* [ctc_V] piece text without "▁", lowercase; NULL if none */
+    int achar_ascii[128];               /* single-character labels */
+    unsigned *achar_cp; int *achar_id; int n_achar;
+
+    /* tokenizer */
+    char **pieces;       /* [vocab] decoded piece text ("▁" -> " "), NULL for specials and bytes */
+    short *byte_of;      /* byte value of <0xHH> pieces, -1 otherwise */
+    char **special;      /* [n_special] names of the special tokens (e.g. "<|ja|>") */
+    int tok_eos, tok_space, tok_ctx, tok_sot, tok_pnc, tok_verbatim, tok_clean, tok_unklang;
+    int n_special;       /* ids below this are special */
+
+    /* language */
+    int lang_tok;        /* <|xx|> or <|unklang|> */
+    char lang_code[8];   /* "" for auto */
+    int clean_mode;
+    int no_repeat_ngram;
+
+    /* mel */
+    float *mel_fb;       /* [128, 257] */
+    float hann[CO_NFFT];
+    float tw_re[CO_NFFT / 2], tw_im[CO_NFFT / 2];
+
+    /* decoder state */
+    float *kv_k, *kv_v;  /* [n_dec, CO_MAX_LEN, dkv] */
+    float *ck, *cv;      /* [n_dec, S_cap, dh] */
+    int s_cap;
+    int S;
+} co_model_t;
+
+#ifdef USE_GGML
+/* GPU (cohere_ggml.c). init: 0 ok, -1 no GPU, -2 no such device. encode: mel
+ * [T, 128] -> S, cross-attention K/V kept for decode, optional CTC hidden [S, D]
+ * (malloc'd). decode: n tokens at pos0.. -> each row's greedy token. */
+int co_gpu_init(co_model_t *m);
+void co_gpu_free(co_model_t *m);
+int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid);
+int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best);
+void co_gpu_logits_row(co_model_t *m, int r, float *out);  /* row r of the last co_gpu_decode */
+#endif
+
+#endif

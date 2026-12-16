@@ -189,6 +189,7 @@ typedef void (*qwen_stream_update_cb)(const char *commit, const char *tail, void
 
 typedef struct {
     qwen_config_t config;
+    void *cohere;              /* Cohere Transcribe model (cohere_asr.c), else NULL */
     qwen_encoder_t encoder;
     qwen_decoder_t decoder;
 

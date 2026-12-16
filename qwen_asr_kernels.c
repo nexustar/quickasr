@@ -170,6 +170,31 @@ static void parallel_for(parallel_fn_t fn, void *arg) {
     pthread_mutex_unlock(&tp.mutex);
 }
 
+void qwen_parallel_for(void (*fn)(int tid, int n_threads, void *arg), void *arg) {
+    parallel_for(fn, arg);
+}
+
+/* y[i] = SiLU(a[i]) * (b ? b[i] : 1) for i < n, vForce exp on Apple. */
+void qwen_silu_mul_range(float *y, const float *a, const float *b, int n) {
+#if defined(USE_BLAS) && defined(__APPLE__)
+    float t[256];
+    for (int i = 0; i < n; i += 256) {
+        int m = n - i < 256 ? n - i : 256;
+        for (int j = 0; j < m; j++) t[j] = -a[i + j];
+        vvexpf(t, t, &m);
+        for (int j = 0; j < m; j++) {
+            float s = a[i + j] / (1.0f + t[j]);
+            y[i + j] = b ? s * b[i + j] : s;
+        }
+    }
+#else
+    for (int i = 0; i < n; i++) {
+        float s = a[i] / (1.0f + expf(-a[i]));
+        y[i] = b ? s * b[i] : s;
+    }
+#endif
+}
+
 /* OpenBLAS runs single-threaded; large sgemm calls are split into tiles of C
  * that the pool claims dynamically. C = A * op(B), op(B) = B^T if trans_b. */
 #ifdef USE_OPENBLAS

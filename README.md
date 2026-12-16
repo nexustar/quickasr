@@ -48,6 +48,15 @@ The 1.7B model is more accurate and about twice as slow as 0.6B. Int8 copies
 [1.7B](https://huggingface.co/quickasr/Qwen3-ASR-1.7B-q8); `--q8` or choices 3/4) use less
 memory.
 
+quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages) from its
+Hugging Face download, on the CPU or the GPU. On Japanese conversations Nano is more
+accurate than Qwen3-ASR 1.7B and streams with less CPU than 0.6B; see
+[docs/cohere.md](docs/cohere.md).
+```bash
+hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir cohere-nano
+./quickasr -d cohere-nano --stdin --stream --language ja
+```
+
 ## Usage
 
 ```bash
@@ -96,6 +105,7 @@ int8 copy of a model, smaller and lighter on memory, on the CPU and the GPU.
 - [docs/usage.md](docs/usage.md): offline and segmented modes, `--past-text`, silence skipping, GPU devices, int8 models, language, prompt, stdin
 - [docs/performance.md](docs/performance.md): all benchmarks and memory use
 - [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests, C API
+- [docs/cohere.md](docs/cohere.md): Cohere Transcribe 2 models, results, how their streaming works
 - [MODEL.md](MODEL.md): model architecture and weight format
 
 ## License

@@ -129,6 +129,10 @@ void qwen_rms_norm_per_head(float *x, const float *weight,
  * ======================================================================== */
 
 void qwen_silu(float *x, int n);
+/* y = SiLU(a) * b (b may be NULL), vectorized exp where available; y may alias a. */
+void qwen_silu_mul_range(float *y, const float *a, const float *b, int n);
+/* Run fn(tid, n_threads, arg) on the kernel thread pool (tid 0 on the caller). */
+void qwen_parallel_for(void (*fn)(int tid, int n_threads, void *arg), void *arg);
 void qwen_gelu(float *x, int n);
 void qwen_softmax(float *x, int rows, int cols);
 /* out[seq,inter] = SiLU(gate_up[seq,2*inter][:,even]) * gate_up[:,odd] */

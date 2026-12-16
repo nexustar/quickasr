@@ -5,6 +5,7 @@
  */
 
 #include "qwen_asr.h"
+#include "cohere_asr.h"
 #include "qwen_asr_audio.h"
 #include "qwen_asr_kernels.h"
 #include <ctype.h>
@@ -352,7 +353,8 @@ int main(int argc, char **argv) {
     if (force_language && qwen_set_force_language(ctx, force_language) != 0) {
         fprintf(stderr, "Unsupported language for --language: %s\n",
                 force_language);
-        fprintf(stderr, "Supported languages: %s\n", qwen_supported_languages_csv());
+        fprintf(stderr, "Supported languages: %s\n",
+                ctx->cohere ? cohere_supported_languages_csv() : qwen_supported_languages_csv());
         qwen_free(ctx);
         return 1;
     }

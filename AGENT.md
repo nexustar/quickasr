@@ -10,6 +10,9 @@ models:
 - `Qwen3-ASR-0.6B`
 - `Qwen3-ASR-1.7B`
 
+and Cohere Transcribe 2 (`cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`, HF
+repo layout as downloaded), in `cohere_asr.c` / `cohere_ggml.c` (see "Cohere Models" below).
+
 Primary target is CPU inference (BLAS + architecture-specific SIMD paths);
 `make gpu` adds an optional ggml GPU path (`--device gpu`).
 
@@ -110,6 +113,11 @@ From `qwen_load()` and CLI:
   - architecture dispatch macros
 - `qwen_asr_ggml.c`
   - GPU path: encoder and decoder as ggml graphs, device KV cache (only with `USE_GGML`)
+- `cohere_asr.c` / `cohere_asr.h`
+  - Cohere Transcribe 2: front end, FastConformer encoder, cross-attention decoder,
+    CTC-head forced alignment, offline and streaming flows (own stream loop)
+- `cohere_ggml.c` / `cohere_asr_impl.h`
+  - Cohere on a ggml GPU (only with `USE_GGML`); the model structs shared with `cohere_asr.c`
 - `scripts/build-ggml.sh`
   - fetches the pinned ggml release (sha256) into `.ggml/` and builds it for `make gpu`
 - `scripts/build-vulkan-tools.sh`
@@ -207,6 +215,46 @@ Important caveat:
 - In streaming mode, if no token callback is installed (for example CLI `--silent`),
   the code uses direct final refinement instead of interactive chunk emission.
   This path is not representative of interactive stream throughput.
+
+## Cohere Models
+
+- `qwen_load()` checks `config.json` for `model_type: cohere_asr_v2` and loads
+  `ctx->cohere` instead of the Qwen weights; `qwen_transcribe_audio`, the stream entry
+  points, `--language` (code or English name) and `--prompt` (rejected) dispatch to
+  `cohere_asr.c`. Nothing else in the Qwen path knows about it.
+- Encoder weights are f32 unless that would pass ~2.5 GB (the 2B model stays bf16,
+  converted per call) or a GPU is requested; `QUICKASR_COHERE_ENC_F32=0|1` overrides. Decoder
+  weights are bf16 mmapped.
+- `--device gpu` (`make gpu`): `cohere_ggml.c` uploads all encoder and decoder matrices as
+  f16. One graph per clip/window runs the encoder, the bridge and every decoder layer's
+  cross-attention K/V (kept on the device, only the CTC hidden state comes back); one
+  graph per decoder batch returns each row's argmax (the full logits row is read only when
+  a no-repeat-ngram ban needs it). The depthwise time convolution is `ggml_ssm_conv` on the
+  padded sequence. The CTC head, alignment and stream logic stay on the CPU. Output
+  matches the CPU path on the test clips.
+- Decoding is greedy with `no_repeat_ngram_size` 6 (`QUICKASR_COHERE_NO_REPEAT_NGRAM`, 0 off);
+  `QUICKASR_COHERE_CLEAN=1` asks for the clean transcript instead of verbatim.
+- Offline: audio over 30 s is split at quiet points exactly like transformers'
+  `CohereAsrFeatureExtractor` (35 s chunks, 5 s search).
+- Streaming (`cohere_transcribe_stream`): every chunk the window [b, t] is decoded
+  from scratch, the previous step's tokens serve as a draft checked up to 16 at a time
+  (same result as token-by-token greedy). The committed text in the window is taken
+  off the hypothesis (content-character prefix, else edit-distance prefix, else by CTC
+  time), the rest is compared with the previous step's (punctuation ignored) and the
+  common prefix is committed. Times come from forced alignment of the text's
+  characters on the CTC head (`aux_ctc.heads.<word_timestamp_layer>`) with the
+  alignment tokenizer's single-character labels; times of committed text are capped at
+  the previous step's window end. Past `QUICKASR_COHERE_TRIM` s (15) the window start moves
+  to the committed end minus `QUICKASR_COHERE_OVERLAP` s (3). A window of 8 s or more with
+  under 3 content characters per second of speech is decoded again as two halves (split
+  at a quiet point near the middle), kept if that holds clearly more. If the hypothesis
+  stops 3 s or more before a window that still has speech, the rest is decoded on its own
+  and appended. Past 25 s without a cut, everything is committed and the window restarts.
+- Debug: `QUICKASR_COHERE_PROF=1` (stage times at exit, GPU build/alloc/compute split), `QUICKASR_COHERE_DUMP=<dir>` (mel,
+  encoder output and CTC hidden state of each clip as f32), `QUICKASR_COHERE_TIMES=1`
+  (offline: CTC time of each character), `--debug` (per-step stream log).
+- Reference checks: mel and encoder output match transformers (fp32) within 1e-4;
+  offline text matches token for token on test clips.
 
 ## Segmented Mode Notes
 
