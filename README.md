@@ -6,24 +6,60 @@ quickasr started as a fork of [antirez/qwen-asr](https://github.com/antirez/qwen
 
 ## How Fast Is It?
 
-Times faster than real time on an **Apple M1 Pro** (16 GB) for
+Reference machine: **Apple M1 Pro** (16 GB). Compare yours with it to see what will run.
+
+Speed is how many seconds of audio one second of computing transcribes: at 10x, a minute of
+audio takes 6 s. For live audio anything above 1x keeps up. Measured with
 `samples/night_of_the_living_dead_1968/119s_theres_supposed_to_be_another_broadcast.wav`
-(119 s, in the repository), excluding model loading, and the delay before live speech
-appears on screen:
+(119 s, in the repository), model loading excluded. Latency is how long after a word is
+spoken it first shows, with speech fed in real time (180 s each of AISHELL-1 and
+LibriSpeech test speech), streaming in the default 2 s chunks.
 
-| | 0.6B CPU | 0.6B GPU | 1.7B CPU | 1.7B GPU | 1.7B GPU, 1 s chunks |
-|---|---|---|---|---|---|
-| Offline, whole file (`-S 0`) | 13.1x | 23.7x | 7.0x | 11.3x | — |
-| Offline, 30 s segments (`-S 30`) | 14.7x | 24.8x | 7.1x | 11.8x | — |
-| Streaming (`--stream`) | 4.3x | 10.1x | 1.9x | 4.9x | 3.2x |
-| Live streaming latency, p50 (Chinese / English) | 1.35 / 1.58 s | 1.11 / 1.30 s | 1.96 / 2.22 s | 1.29 / 1.46 s | 0.62 / 0.83 s |
+| | Offline | Streaming | Live latency, p50 (Chinese / English) |
+|---|---|---|---|
+| Qwen3-ASR 0.6B, CPU | 14.7x | 4.3x | 1.35 / 1.58 s |
+| Qwen3-ASR 0.6B, GPU | 24.8x | 10.1x | 1.11 / 1.30 s |
+| Qwen3-ASR 1.7B, CPU | 7.1x | 1.9x | 1.96 / 2.22 s |
+| Qwen3-ASR 1.7B, GPU | 11.8x | 4.9x | 1.29 / 1.46 s |
+| Cohere Transcribe 2 Nano, CPU | 59x | 9.4x | — / 1.15 s |
+| Cohere Transcribe 2 Nano, GPU | 90x | 18.4x | — / 1.10 s |
+| Cohere Transcribe 2 2B, CPU | 16.7x | 2.2x | — / 1.76 s |
+| Cohere Transcribe 2 2B, GPU | 28x | 5.1x | — / 1.37 s |
 
-Streaming re-decodes recent audio every chunk (2 s by default, `--stream-chunk-sec`) to
-keep the text stable, so it costs more than offline decoding; anything above 1x keeps up
-with live audio, which both models do on the CPU alone. Smaller chunks show text sooner
-for more compute. The latency row is audio fed in real time (180 s each of AISHELL-1 and
-LibriSpeech test speech), from the end of a word to its first appearance. All numbers,
-how they were measured and memory use are in [docs/performance.md](docs/performance.md).
+Offline is in segments of about 30 s (`-S 30` for Qwen3-ASR; Cohere models always split at
+quiet points). Streaming decodes the recent audio again at every chunk to keep the text
+stable, so it costs more than offline. Halving the chunk (`--stream-chunk-sec 1`) about
+halves the latency and doubles the work: Nano on the GPU goes from 18.4x to 9.8x and from
+1.10 s to 0.54 s, Qwen3-ASR 1.7B on the GPU from 4.9x to 3.2x and from 1.29 s to 0.62 s. A
+setup with speed to spare can show text sooner that way.
+
+All numbers, how they were measured and memory use are in
+[docs/performance.md](docs/performance.md) and [docs/cohere.md](docs/cohere.md).
+
+## Which Model?
+
+Error rates when streaming (GPU, 2 s chunks, language set; lower is better):
+
+| | Qwen3-ASR 0.6B | Qwen3-ASR 1.7B | Cohere Nano | Cohere 2B |
+|---|---|---|---|---|
+| Japanese conversations (CER) | 14.3% | 11.1% | 9.2% | **7.7%** |
+| Japanese, FLEURS (CER) | 9.6% | 6.0% | 6.0% | **3.6%** |
+| Korean, FLEURS (CER) | 4.9% | 3.7% | 3.2% | **2.3%** |
+| Chinese, FLEURS (CER) | 10.1% | 9.1% | 9.4% | **8.0%** |
+| Chinese, AISHELL-1 (CER) | 1.9% | **1.2%** | 4.0% | 2.3% |
+| Cantonese, FLEURS (CER) | 6.9% | **5.5%** | not supported | not supported |
+| English, LibriSpeech (WER) | 3.2% | **2.9%** | 4.4% | 4.4% |
+| German / Spanish / French, FLEURS (WER) | 6.8 / 6.1 / 10.0% | **4.0 / 5.0 / 9.2%** | 10.6 / 9.5 / 13.1% | 10.0 / 10.2 / **9.2%** |
+
+- **Japanese, Korean**: Cohere. Nano is the light choice and matches or beats Qwen3-ASR
+  1.7B; 2B is the most accurate, on a GPU.
+- **Chinese**: Qwen3-ASR 1.7B or Cohere 2B; Nano falls behind on read Mandarin.
+- **English, European languages, Cantonese and the other Qwen3-ASR languages**: Qwen3-ASR,
+  1.7B where the machine allows it.
+- **Weak CPU, no GPU**: Nano (its languages) or Qwen3-ASR 0.6B.
+
+The Japanese conversations are 66 hand-annotated clips (93 min); FLEURS is about 8 min per
+language, LibriSpeech 10 min each of test-clean and test-other, AISHELL-1 10 min.
 
 ## Install
 
@@ -49,9 +85,7 @@ The 1.7B model is more accurate and about twice as slow as 0.6B. Int8 copies
 memory.
 
 quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages) from its
-Hugging Face download, on the CPU or the GPU. On Japanese conversations Nano is more
-accurate than Qwen3-ASR 1.7B and streams with less CPU than 0.6B; see
-[docs/cohere.md](docs/cohere.md).
+Hugging Face download, on the CPU or the GPU; see [docs/cohere.md](docs/cohere.md).
 ```bash
 hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir cohere-nano
 ./quickasr -d cohere-nano --stdin --stream --language ja
