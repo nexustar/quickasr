@@ -1311,6 +1311,30 @@ int cohere_set_language(void *cv, const char *language) {
  * Transcription
  * ======================================================================== */
 
+/* Drop bytes that don't form valid UTF-8 (byte-fallback tokens the model emits out of
+ * order), in place; returns the new length. */
+static size_t utf8_clean(char *s, size_t n) {
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        size_t l = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3
+                 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        int ok = l > 0 && i + l <= n;
+        for (size_t k = 1; ok && k < l; k++) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
+        if (ok && l >= 3) {
+            unsigned char d = (unsigned char)s[i + 1];
+            if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F))
+                ok = 0;   /* overlong, surrogate or past U+10FFFF */
+        }
+        if (!ok) { i++; continue; }
+        memmove(s + o, s + i, l);
+        o += l;
+        i += l;
+    }
+    s[o] = '\0';
+    return o;
+}
+
 /* Text of generated ids (prompt excluded), surrounding whitespace stripped. */
 static char *co_text(const co_model_t *m, const int *ids, int n) {
     size_t cap = 64, len = 0;
@@ -1329,6 +1353,7 @@ static char *co_text(const co_model_t *m, const int *ids, int n) {
         len += l;
     }
     s[len] = '\0';
+    len = utf8_clean(s, len);
     size_t a = 0;
     while (a < len && isspace((unsigned char)s[a])) a++;
     while (len > a && isspace((unsigned char)s[len - 1])) len--;
