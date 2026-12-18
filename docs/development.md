@@ -68,7 +68,8 @@ make blas ARCH_FLAGS=-march=x86-64-v3 OPENBLAS_CFLAGS=-I/opt/openblas/include \
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds all
 platforms into `npm/platforms/<platform>/`, runs a transcription smoke test on
-each, and publishes the platform packages and then `quickasr` to npm. The same
+Linux and Windows (macOS runners are too often unavailable; check the Mac builds
+locally with `scripts/build-darwin.sh`), and publishes the platform packages and then `quickasr` to npm. The same
 binaries go to the tag's GitHub release as `quickasr-<version>-<platform>.tar.gz`
 (`.zip` on Windows, `scripts/package-cli.sh`); the test job runs that archive's
 binary, which downloads its default model like a first use.

@@ -72,7 +72,7 @@ jobs:
       matrix:
         include:
           - key: darwin-arm64
-            runner: macos-15
+            runner: macos-latest
           # Last Intel image; after it, cross-build with -arch x86_64
           - key: darwin-x64
             runner: macos-15-intel
@@ -160,10 +160,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # No macOS: its hosted runners often never start (a release waited
+          # hours for one); the Mac builds are checked locally instead
           - { os: ubuntu-latest, key: linux-x64 }
           - { os: ubuntu-24.04-arm, key: linux-arm64 }
-          - { os: macos-15, key: darwin-arm64 }
-          - { os: macos-15-intel, key: darwin-x64 }
           - { os: windows-latest, key: win32-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
