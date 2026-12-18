@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "quickasr_log.h"
 
 /* ========================================================================
  * Basic Operations

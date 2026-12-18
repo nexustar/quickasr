@@ -11,6 +11,7 @@
 #include "cohere_asr_impl.h"
 #include "qwen_asr.h"
 #include "qwen_asr_kernels.h"
+#include "qwen_asr_ggml.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -109,13 +110,6 @@ static int up_f32(struct ggml_tensor *t, const float *src) {
 
 /* ---- device ---- */
 
-static void g_log(enum ggml_log_level level, const char *text, void *user) {
-    static enum ggml_log_level last = GGML_LOG_LEVEL_NONE;
-    (void)user;
-    if (level != GGML_LOG_LEVEL_CONT) last = level;
-    if (qwen_verbose >= 2 || (qwen_verbose >= 1 && last == GGML_LOG_LEVEL_ERROR)) fputs(text, stderr);
-}
-
 static void g_threads(ggml_backend_t b) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b));
     ggml_backend_set_n_threads_t fn =
@@ -124,14 +118,16 @@ static void g_threads(ggml_backend_t b) {
 }
 
 static int g_compute(gco_t *g, struct ggml_cgraph *gf) {
+    if (qa_ggml_fail_test()) return 0;
     return ggml_backend_sched_graph_compute(g->sched, gf) == GGML_STATUS_SUCCESS &&
            ggml_backend_graph_compute(g->dev, g->probe) == GGML_STATUS_SUCCESS;
 }
 
-static void g_lost(void) {
-    fprintf(stderr, "GPU computation failed (out of GPU memory?); run with --device cpu\n");
-    fflush(NULL);
-    _Exit(1);
+/* As qwen_ggml_lost: report once, then every GPU call fails at once. */
+static void g_lost(co_model_t *m) {
+    if (!m->gpu_failed)
+        qa_log("GPU computation failed (out of GPU memory?); run with --device cpu\n");
+    m->gpu_failed = 1;
 }
 
 static void g_report(gco_t *g, struct ggml_cgraph *gf, const char *what) {
@@ -143,10 +139,10 @@ static void g_report(gco_t *g, struct ggml_cgraph *gf, const char *what) {
         struct ggml_tensor *t = ggml_graph_node(gf, i);
         ggml_backend_t b = ggml_backend_sched_get_tensor_backend(g->sched, t);
         if (b == g->dev) n_dev++;
-        else if (b == g->cpu) { n_cpu++; fprintf(stderr, "  on CPU: %s (%s)\n", ggml_op_desc(t), t->name); }
+        else if (b == g->cpu) { n_cpu++; qa_log("  on CPU: %s (%s)\n", ggml_op_desc(t), t->name); }
     }
-    fprintf(stderr, "cohere ggml %s: %d nodes, %d splits, %s: %d, CPU: %d\n", what, ggml_graph_n_nodes(gf),
-            ggml_backend_sched_get_n_splits(g->sched), ggml_backend_name(g->dev), n_dev, n_cpu);
+    qa_log("cohere ggml %s: %d nodes, %d splits, %s: %d, CPU: %d\n", what, ggml_graph_n_nodes(gf),
+           ggml_backend_sched_get_n_splits(g->sched), ggml_backend_name(g->dev), n_dev, n_cpu);
 }
 
 void co_gpu_free(co_model_t *m) {
@@ -167,14 +163,7 @@ void co_gpu_free(co_model_t *m) {
 }
 
 int co_gpu_init(co_model_t *m) {
-    static int log_set = 0;
-    if (!log_set) {
-        log_set = 1;
-        ggml_log_set(g_log, NULL);
-#ifdef GGML_BACKEND_DL
-        ggml_backend_load_all();
-#endif
-    }
+    qa_ggml_setup();
     ggml_backend_dev_t dev;
     if (strcasecmp(qwen_device, "gpu") == 0) {
         dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -183,7 +172,7 @@ int co_gpu_init(co_model_t *m) {
     } else {
         dev = ggml_backend_dev_by_name(qwen_device);
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            fprintf(stderr, "qwen_load: no device named %s (see --list-devices)\n", qwen_device);
+            qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
             return -2;
         }
     }
@@ -195,7 +184,7 @@ int co_gpu_init(co_model_t *m) {
     if (!g->dev || !g->cpu) { co_gpu_free(m); return -1; }
     g_threads(g->dev);
     g_threads(g->cpu);
-    if (qwen_verbose >= 1) fprintf(stderr, "GPU: %s\n", ggml_backend_name(g->dev));
+    if (qwen_verbose >= 1) qa_log("GPU: %s\n", ggml_backend_name(g->dev));
 
     int D = m->D, C = m->sub_ch, I = m->inter, K = m->ksize, hd = m->hd;
     int Hd = m->Hd, qd = m->dh * m->dhd, kvd = m->dkv * m->dhd, cd = m->dh * m->dhd, DI = m->dinter;
@@ -277,7 +266,7 @@ int co_gpu_init(co_model_t *m) {
         G->down = ggml_new_tensor_2d(c, F16, DI, Hd);
     }
     g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
-    if (!g->wbuf) { fprintf(stderr, "ggml: weight allocation failed\n"); co_gpu_free(m); return -1; }
+    if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); co_gpu_free(m); return -1; }
 
     int bad = up_f16_from_f32(g->c0w, m->c0_w) | up_f32(g->c0b, m->c0_b) | up_f32(g->c2w, m->c2_w) |
               up_f32(g->c2b, m->c2_b) | up_f32(g->c5w, m->c5_w) | up_f32(g->c5b, m->c5_b) |
@@ -319,7 +308,7 @@ int co_gpu_init(co_model_t *m) {
                up_f32(G->ck_norm, l->ck_norm) | up_f16_from_bf16(G->gate, l->gate) |
                up_f16_from_bf16(G->up, l->up) | up_f16_from_bf16(G->down, l->down);
     }
-    if (bad) { fprintf(stderr, "ggml: weight upload failed\n"); co_gpu_free(m); return -1; }
+    if (bad) { qa_log("ggml: weight upload failed\n"); co_gpu_free(m); return -1; }
 
     struct ggml_init_params sp = {(size_t)4 * m->n_dec * ggml_tensor_overhead(), NULL, true};
     g->sctx = ggml_init(sp);
@@ -370,20 +359,21 @@ static double g_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv
 static double g_t_build, g_t_alloc, g_t_comp, g_t_get; static int g_n_enc;
 static double d_t_build, d_t_alloc, d_t_set, d_t_comp, d_t_get; static int d_n;
 static void g_print(void) {
-    fprintf(stderr, "  gpu encoder: %d calls, build %.0f ms, alloc %.0f ms, compute %.0f ms, read %.0f ms\n", g_n_enc,
-            g_t_build, g_t_alloc, g_t_comp, g_t_get);
-    fprintf(stderr, "  gpu decoder: %d calls, build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms, read %.0f ms\n",
-            d_n, d_t_build, d_t_alloc, d_t_set, d_t_comp, d_t_get);
+    qa_log("  gpu encoder: %d calls, build %.0f ms, alloc %.0f ms, compute %.0f ms, read %.0f ms\n", g_n_enc,
+           g_t_build, g_t_alloc, g_t_comp, g_t_get);
+    qa_log("  gpu decoder: %d calls, build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms, read %.0f ms\n",
+           d_n, d_t_build, d_t_alloc, d_t_set, d_t_comp, d_t_get);
 }
 
 int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
     gco_t *g = (gco_t *)m->gpu;
     static int prof = -1;
     if (prof < 0) { const char *e = getenv("QUICKASR_COHERE_PROF"); prof = e && e[0] == '1'; if (prof) atexit(g_print); }
+    if (m->gpu_failed) return -1;
     double tb = g_ms();
     int D = m->D, H = m->n_heads, hd = m->hd, K = m->ksize, pad = (K - 1) / 2;
     int S = (((T - 1) / 2 + 1 - 1) / 2 + 1 - 1) / 2 + 1;
-    if (S > G_S_MAX) { fprintf(stderr, "cohere gpu: %d frames is too long\n", S); return -1; }
+    if (S > G_S_MAX) { qa_log("cohere gpu: %d frames is too long\n", S); return -1; }
     float eps = m->eps;
 
     struct ggml_init_params p = {g->meta_size, g->meta, true};
@@ -474,14 +464,14 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
 
     double ta = g_ms();
     ggml_backend_sched_reset(g->sched);
-    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); return -1; }
+    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); g_lost(m); return -1; }
     double tc = g_ms();
     ggml_backend_tensor_set(in, mel, 0, (size_t)T * CO_MEL * sizeof(float));
     int32_t *pv = (int32_t *)malloc((size_t)S * sizeof(int32_t));
     for (int i = 0; i < S; i++) pv[i] = i;
     ggml_backend_tensor_set(pos, pv, 0, (size_t)S * sizeof(int32_t));
     free(pv);
-    if (!g_compute(g, gf)) { ggml_free(c); g_lost(); }
+    if (!g_compute(g, gf)) { ggml_free(c); g_lost(m); return -1; }
     double td = g_ms();
     g_report(g, gf, "encoder");
     if (hid) {
@@ -510,6 +500,7 @@ int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
     int dh = m->dh, dkv = m->dkv, hd = m->dhd, qd = dh * hd, kvd = dkv * hd, cd = dh * hd;
     int kv_len = pos0 + n, S = g->S;
     float eps = m->eps;
+    if (m->gpu_failed) return -1;
     double tb = g_ms();
     struct ggml_init_params p = {g->meta_size, g->meta, true};
     struct ggml_context *c = ggml_init(p);
@@ -564,7 +555,7 @@ int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
 
     double ta = g_ms();
     ggml_backend_sched_reset(g->sched);
-    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); return -1; }
+    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); g_lost(m); return -1; }
     double ts = g_ms();
     ggml_backend_tensor_set(ids, toks, 0, (size_t)n * sizeof(int32_t));
     int32_t pv[64];
@@ -575,14 +566,14 @@ int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
         free(g->mask);
         g->mask = (ggml_fp16_t *)malloc(mn * sizeof(ggml_fp16_t));
         g->mask_cap = g->mask ? mn : 0;
-        if (!g->mask) { ggml_free(c); return -1; }
+        if (!g->mask) { ggml_free(c); g_lost(m); return -1; }
     }
     const uint16_t neg_inf = 0xFC00, zero = 0;
     for (int i = 0; i < n; i++)
         for (int j = 0; j < kv_len; j++) memcpy(&g->mask[(size_t)i * kv_len + j], j <= pos0 + i ? &zero : &neg_inf, 2);
     ggml_backend_tensor_set(mask, g->mask, 0, mn * sizeof(ggml_fp16_t));
     double tc = g_ms();
-    if (!g_compute(g, gf)) { ggml_free(c); g_lost(); }
+    if (!g_compute(g, gf)) { ggml_free(c); g_lost(m); return -1; }
     double td = g_ms();
     g_report(g, gf, "decoder");
     ggml_backend_tensor_get(am, best, 0, (size_t)n * sizeof(int32_t));

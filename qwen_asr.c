@@ -27,17 +27,37 @@ int qwen_verbose = 0;
 const char *qwen_device = NULL;
 int qwen_monitor = 0;
 
-int qwen_list_devices(int json) {
+int qwen_list_devices(FILE *out, int json) {
     if (json)
-        printf("[{\"name\":\"cpu\",\"description\":\"CPU\",\"type\":\"cpu\",\"threads\":%d,"
-               "\"default\":true,\"gpu_default\":false}", qwen_get_threads());
+        fprintf(out, "[{\"name\":\"cpu\",\"description\":\"CPU\",\"type\":\"cpu\",\"threads\":%d,"
+                "\"default\":true,\"gpu_default\":false}", qwen_get_threads());
     else
-        printf("cpu: CPU (%d threads) [default]\n", qwen_get_threads());
+        fprintf(out, "cpu: CPU (%d threads) [default]\n", qwen_get_threads());
 #ifdef USE_GGML
-    qwen_ggml_list_devices(json);
+    qwen_ggml_list_devices(out, json);
 #endif
-    if (json) printf("]\n");
+    if (json) fprintf(out, "]\n");
     return 0;
+}
+
+void qa_cancel(qwen_ctx_t *ctx) {
+    __atomic_store_n(&ctx->cancel, 1, __ATOMIC_RELAXED);
+}
+
+void qa_cancel_reset(qwen_ctx_t *ctx) {
+    __atomic_store_n(&ctx->cancel, 0, __ATOMIC_RELAXED);
+}
+
+int qa_cancelled(qwen_ctx_t *ctx) {
+    return __atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED);
+}
+
+int qa_gpu_failed(qwen_ctx_t *ctx) {
+    return ctx->gpu_failed || (ctx->cohere && cohere_gpu_failed(ctx->cohere));
+}
+
+int qa_should_stop(qwen_ctx_t *ctx) {
+    return qa_cancelled(ctx) || qa_gpu_failed(ctx);
 }
 
 void qwen_set_token_callback(qwen_ctx_t *ctx, qwen_token_cb cb, void *userdata) {
@@ -84,7 +104,7 @@ int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt) {
     if (!ctx) return -1;
     if (ctx->cohere) {
         if (!prompt || !prompt[0]) return 0;
-        fprintf(stderr, "Cohere models take no --prompt\n");
+        qa_log("Cohere models take no --prompt\n");
         return -1;
     }
 
@@ -193,7 +213,7 @@ static int detect_config(qwen_ctx_t *ctx) {
         cfg->dec_kv_heads = 8;
         cfg->dec_head_dim = 128;
         cfg->dec_intermediate = 6144;
-        if (qwen_verbose >= 1) fprintf(stderr, "Detected: Qwen3-ASR-1.7B\n");
+        if (qwen_verbose >= 1) qa_log("Detected: Qwen3-ASR-1.7B\n");
     } else {
         /* 0.6B model */
         cfg->enc_d_model = 896;
@@ -208,7 +228,7 @@ static int detect_config(qwen_ctx_t *ctx) {
         cfg->dec_kv_heads = 8;
         cfg->dec_head_dim = 128;
         cfg->dec_intermediate = 3072;
-        if (qwen_verbose >= 1) fprintf(stderr, "Detected: Qwen3-ASR-0.6B\n");
+        if (qwen_verbose >= 1) qa_log("Detected: Qwen3-ASR-0.6B\n");
     }
 
     /* Common parameters */
@@ -235,11 +255,11 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
 
     /* Open safetensors (multi-shard) */
     if (qwen_verbose >= 1)
-        fprintf(stderr, "Loading model from %s\n", model_dir);
+        qa_log("Loading model from %s\n", model_dir);
 
     multi_safetensors_t *ms = multi_safetensors_open(model_dir);
     if (!ms) {
-        fprintf(stderr, "qwen_load: cannot open safetensors in %s\n", model_dir);
+        qa_log("qwen_load: cannot open safetensors in %s\n", model_dir);
         free(ctx);
         return NULL;
     }
@@ -248,7 +268,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     if (cohere_is_model_dir(model_dir)) {
         ctx->cohere = cohere_load(model_dir, ms);
         if (!ctx->cohere) {
-            fprintf(stderr, "qwen_load: failed to load the Cohere model\n");
+            qa_log("qwen_load: failed to load the Cohere model\n");
             qwen_free(ctx);
             return NULL;
         }
@@ -258,7 +278,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
         ctx->stream_idle_flush_ms = 800;
         ctx->stream_pause_reset_ms = 3000;
         ctx->stream_max_new_tokens = 32;
-        if (qwen_verbose >= 1) fprintf(stderr, "Model loaded.\n");
+        if (qwen_verbose >= 1) qa_log("Model loaded.\n");
         return ctx;
     }
 
@@ -266,17 +286,17 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     detect_config(ctx);
 
     /* Load encoder weights */
-    if (qwen_verbose >= 1) fprintf(stderr, "Loading encoder weights...\n");
+    if (qwen_verbose >= 1) qa_log("Loading encoder weights...\n");
     if (qwen_encoder_load(&ctx->encoder, ms, &ctx->config) != 0) {
-        fprintf(stderr, "qwen_load: failed to load encoder\n");
+        qa_log("qwen_load: failed to load encoder\n");
         qwen_free(ctx);
         return NULL;
     }
 
     /* Load decoder weights */
-    if (qwen_verbose >= 1) fprintf(stderr, "Loading decoder weights...\n");
+    if (qwen_verbose >= 1) qa_log("Loading decoder weights...\n");
     if (qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
-        fprintf(stderr, "qwen_load: failed to load decoder\n");
+        qa_log("qwen_load: failed to load decoder\n");
         qwen_free(ctx);
         return NULL;
     }
@@ -292,14 +312,14 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
             qwen_free(ctx);
             return NULL;
         } else {
-            fprintf(stderr, "qwen_load: no usable GPU, running on the CPU\n");
+            qa_log("qwen_load: no usable GPU, running on the CPU\n");
         }
     }
 #else
     if (on_gpu && strcasecmp(qwen_device, "gpu") == 0) {
-        fprintf(stderr, "qwen_load: built without GPU support (make gpu), running on the CPU\n");
+        qa_log("qwen_load: built without GPU support (make gpu), running on the CPU\n");
     } else if (on_gpu) {
-        fprintf(stderr, "qwen_load: built without GPU support (make gpu), no device %s\n", qwen_device);
+        qa_log("qwen_load: built without GPU support (make gpu), no device %s\n", qwen_device);
         qwen_free(ctx);
         return NULL;
     }
@@ -320,7 +340,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     ctx->past_text_conditioning = 0;
     ctx->skip_silence = 0;
 
-    if (qwen_verbose >= 1) fprintf(stderr, "Model loaded.\n");
+    if (qwen_verbose >= 1) qa_log("Model loaded.\n");
     return ctx;
 }
 
@@ -596,7 +616,7 @@ static int prepare_prompt_tokens(qwen_ctx_t *ctx, qwen_tokenizer_t *tokenizer) {
     if (ctx->prompt && ctx->prompt[0] != '\0') {
         ctx->prompt_tokens = qwen_tokenizer_encode(tokenizer, ctx->prompt, &ctx->n_prompt_tokens);
         if (!ctx->prompt_tokens) {
-            fprintf(stderr, "qwen: failed to encode --prompt text\n");
+            qa_log("qwen: failed to encode --prompt text\n");
             return -1;
         }
     }
@@ -608,7 +628,7 @@ static int prepare_prompt_tokens(qwen_ctx_t *ctx, qwen_tokenizer_t *tokenizer) {
         int n_lang_txt = 0;
         int *lang_txt_tokens = qwen_tokenizer_encode(tokenizer, force_text, &n_lang_txt);
         if (!lang_txt_tokens) {
-            fprintf(stderr, "qwen: failed to encode --language text\n");
+            qa_log("qwen: failed to encode --language text\n");
             return -1;
         }
 
@@ -695,7 +715,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     double mel_ms = get_time_ms() - t0;
 
     if (qwen_verbose >= 2)
-        fprintf(stderr, "  Mel: %d frames (%.0f ms)\n", mel_frames, mel_ms);
+        qa_log("  Mel: %d frames (%.0f ms)\n", mel_frames, mel_ms);
 
     /* ---- Encoder ---- */
     t0 = get_time_ms();
@@ -706,7 +726,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     double enc_ms = get_time_ms() - t0;
 
     if (qwen_verbose >= 2)
-        fprintf(stderr, "  Encoder: %d tokens (%.0f ms)\n", enc_seq_len, enc_ms);
+        qa_log("  Encoder: %d tokens (%.0f ms)\n", enc_seq_len, enc_ms);
 
     if (prepare_prompt_tokens(ctx, tokenizer) != 0) {
         free(enc_output);
@@ -803,7 +823,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
 
     double prefill_ms = get_time_ms() - t0;
     if (qwen_verbose >= 2)
-        fprintf(stderr, "  Prefill: %d tokens (%.0f ms)\n", total_seq, prefill_ms);
+        qa_log("  Prefill: %d tokens (%.0f ms)\n", total_seq, prefill_ms);
 
     /* ---- Autoregressive decode ---- */
     t0 = get_time_ms();
@@ -827,6 +847,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     text[0] = '\0';
 
     while (n_generated < max_tokens) {
+        if (qa_should_stop(ctx)) break;
         n_generated++;
 
         /* Check EOS */
@@ -844,11 +865,11 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
                     if (n_gen - last_break > 64) loop_breaks = 0;
                     last_break = n_gen;
                     if (loop_breaks++ > 0) {
-                        if (qwen_verbose >= 2) fprintf(stderr, "  Loop: segment ended\n");
+                        if (qwen_verbose >= 2) qa_log("  Loop: segment ended\n");
                         break;
                     }
                     token = qwen_decoder_next_excluding(ctx, token);
-                    if (qwen_verbose >= 2) fprintf(stderr, "  Loop: runner-up token taken\n");
+                    if (qwen_verbose >= 2) qa_log("  Loop: runner-up token taken\n");
                     if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
                 }
             }
@@ -877,9 +898,9 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
 
     double decode_ms = get_time_ms() - t0;
     if (qwen_verbose >= 2)
-        fprintf(stderr, "  Decode: %d tokens (%.0f ms, %.1f ms/token)\n",
-                n_generated, decode_ms,
-                n_generated > 0 ? decode_ms / n_generated : 0);
+        qa_log("  Decode: %d tokens (%.0f ms, %.1f ms/token)\n",
+               n_generated, decode_ms,
+               n_generated > 0 ? decode_ms / n_generated : 0);
 
     free(tmp_embed);
     free(gen);
@@ -998,8 +1019,25 @@ static void segment_emit_cb(const char *piece, void *userdata) {
     st->downstream_cb(piece, st->downstream_userdata);
 }
 
+static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_samples);
+
+/* A cancelled transcription, or one the GPU failed, gives NULL: its text
+ * would be cut short or wrong. */
+static char *stopped_null(qwen_ctx_t *ctx, char *text) {
+    if (text && qa_should_stop(ctx)) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
 char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
-    if (ctx->cohere) return cohere_transcribe_audio(ctx, samples, n_samples);
+    char *text = ctx->cohere ? cohere_transcribe_audio(ctx, samples, n_samples)
+                             : transcribe_audio_impl(ctx, samples, n_samples);
+    return stopped_null(ctx, text);
+}
+
+static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_samples) {
     ctx->perf_total_ms = 0;
     ctx->perf_text_tokens = 0;
     ctx->perf_audio_ms = 1000.0 * (double)n_samples / (double)QWEN_SAMPLE_RATE;
@@ -1017,14 +1055,14 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
                              (float)(n_samples > 0 ? n_samples : 1);
             float skipped_pct = 100.0f - used_pct;
             if (skipped_pct < 0.0f) skipped_pct = 0.0f;
-            fprintf(stderr, "Silence skip: used %.1f%%, skipped %.1f%% (%d -> %d samples)\n",
-                    used_pct, skipped_pct, n_samples, audio_n_samples);
+            qa_log("Silence skip: used %.1f%%, skipped %.1f%% (%d -> %d samples)\n",
+                   used_pct, skipped_pct, n_samples, audio_n_samples);
         }
     }
 
     if (qwen_verbose >= 2)
-        fprintf(stderr, "Audio: %d samples (%.1f seconds)\n",
-                audio_n_samples, (float)audio_n_samples / QWEN_SAMPLE_RATE);
+        qa_log("Audio: %d samples (%.1f seconds)\n",
+               audio_n_samples, (float)audio_n_samples / QWEN_SAMPLE_RATE);
 
     /* Load tokenizer once for all segments */
     qwen_tokenizer_t *tokenizer = qwen_tokenizer_load(ctx->model_dir);
@@ -1070,7 +1108,7 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
     splits[n_splits] = audio_n_samples; /* end sentinel */
 
     if (qwen_verbose >= 2)
-        fprintf(stderr, "Splitting into %d segments\n", n_splits);
+        qa_log("Splitting into %d segments\n", n_splits);
 
     /* Transcribe each segment and concatenate */
     size_t result_cap = 4096;
@@ -1085,6 +1123,7 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
     void *saved_cb_userdata = ctx->token_cb_userdata;
 
     for (int s = 0; s < n_splits; s++) {
+        if (qa_should_stop(ctx)) break;
         int core_start = splits[s];
         int core_end = splits[s + 1];
         int seg_start = core_start;
@@ -1092,13 +1131,13 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
         int seg_samples = seg_end - seg_start;
 
         if (qwen_verbose >= 2)
-            fprintf(stderr, "Segment %d/%d: core %.1f-%.1fs, decode %.1f-%.1fs (%d samples)\n",
-                    s + 1, n_splits,
-                    (float)core_start / QWEN_SAMPLE_RATE,
-                    (float)core_end / QWEN_SAMPLE_RATE,
-                    (float)seg_start / QWEN_SAMPLE_RATE,
-                    (float)seg_end / QWEN_SAMPLE_RATE,
-                    seg_samples);
+            qa_log("Segment %d/%d: core %.1f-%.1fs, decode %.1f-%.1fs (%d samples)\n",
+                   s + 1, n_splits,
+                   (float)core_start / QWEN_SAMPLE_RATE,
+                   (float)core_end / QWEN_SAMPLE_RATE,
+                   (float)seg_start / QWEN_SAMPLE_RATE,
+                   (float)seg_end / QWEN_SAMPLE_RATE,
+                   seg_samples);
 
         /* Pad short segments to 0.5s with zeros (like official pipeline) */
         float *seg_buf = NULL;
@@ -1147,12 +1186,12 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
                                                seg_text_tokens)) {
             conditioning_collapses++;
             if (qwen_verbose >= 2) {
-                fprintf(stderr,
-                        "Segment mode: retrying segment %d/%d without past-text conditioning "
-                        "(core=%.1fs, tokens=%d)\n",
-                        s + 1, n_splits,
-                        (float)(core_end - core_start) / QWEN_SAMPLE_RATE,
-                        seg_text_tokens);
+                qa_log(
+                       "Segment mode: retrying segment %d/%d without past-text conditioning "
+                       "(core=%.1fs, tokens=%d)\n",
+                       s + 1, n_splits,
+                       (float)(core_end - core_start) / QWEN_SAMPLE_RATE,
+                       seg_text_tokens);
             }
             /* Guardrail: if conditioned decode collapses or drifts,
              * retry this segment without past-text conditioning. */
@@ -1162,8 +1201,8 @@ char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples
             if (conditioning_collapses >= 2) {
                 use_past_conditioning = 0;
                 if (qwen_verbose >= 2) {
-                    fprintf(stderr, "Segment mode: disabling past text conditioning after %d collapses\n",
-                            conditioning_collapses);
+                    qa_log("Segment mode: disabling past text conditioning after %d collapses\n",
+                           conditioning_collapses);
                 }
             }
         }
@@ -1474,8 +1513,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                              (float)(n_samples > 0 ? n_samples : 1);
             float skipped_pct = 100.0f - used_pct;
             if (skipped_pct < 0.0f) skipped_pct = 0.0f;
-            fprintf(stderr, "Silence skip: used %.1f%%, skipped %.1f%% (%d -> %lld samples)\n",
-                    used_pct, skipped_pct, n_samples, (long long)audio_n_samples);
+            qa_log("Silence skip: used %.1f%%, skipped %.1f%% (%d -> %lld samples)\n",
+                   used_pct, skipped_pct, n_samples, (long long)audio_n_samples);
         }
     }
 
@@ -1580,7 +1619,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     }
     if (live && !use_enc_cache) {
         if (qwen_verbose >= 1) {
-            fprintf(stderr, "Streaming (live): forcing encoder cache on (no-cache mode disabled)\n");
+            qa_log("Streaming (live): forcing encoder cache on (no-cache mode disabled)\n");
         }
         use_enc_cache = 1;
     }
@@ -1663,26 +1702,26 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     }
     if (qwen_verbose >= 2) {
         if (live)
-            fprintf(stderr,
-                    "Streaming (live): chunk=%.1f s, rollback=%d, "
-                    "unfixed=%d, max_new=%d, enc_window=%.1fs, enc_cache=%s, prefix=%s, "
-                    "max_enc_win=%d, max_prefix=%d\n",
-                    ctx->stream_chunk_sec, rollback,
-                    unfixed_chunks, max_new_tokens,
-                    (float)enc_window_frames / 100.0f,
-                    use_enc_cache ? "on" : "off",
-                    ctx->past_text_conditioning ? "on" : "off",
-                    QWEN_STREAM_MAX_ENC_WINDOWS, QWEN_STREAM_MAX_PREFIX_TOKENS);
+            qa_log(
+                   "Streaming (live): chunk=%.1f s, rollback=%d, "
+                   "unfixed=%d, max_new=%d, enc_window=%.1fs, enc_cache=%s, prefix=%s, "
+                   "max_enc_win=%d, max_prefix=%d\n",
+                   ctx->stream_chunk_sec, rollback,
+                   unfixed_chunks, max_new_tokens,
+                   (float)enc_window_frames / 100.0f,
+                   use_enc_cache ? "on" : "off",
+                   ctx->past_text_conditioning ? "on" : "off",
+                   QWEN_STREAM_MAX_ENC_WINDOWS, QWEN_STREAM_MAX_PREFIX_TOKENS);
         else
-            fprintf(stderr,
-                    "Streaming: %lld samples (%.1f s), chunk=%.1f s, rollback=%d, "
-                    "unfixed=%d, max_new=%d, enc_window=%.1fs, enc_cache=%s, prefix=%s\n",
-                    (long long)audio_n_samples, (float)audio_n_samples / QWEN_SAMPLE_RATE,
-                    ctx->stream_chunk_sec, rollback,
-                    unfixed_chunks, max_new_tokens,
-                    (float)enc_window_frames / 100.0f,
-                    use_enc_cache ? "on" : "off",
-                    ctx->past_text_conditioning ? "on" : "off");
+            qa_log(
+                   "Streaming: %lld samples (%.1f s), chunk=%.1f s, rollback=%d, "
+                   "unfixed=%d, max_new=%d, enc_window=%.1fs, enc_cache=%s, prefix=%s\n",
+                   (long long)audio_n_samples, (float)audio_n_samples / QWEN_SAMPLE_RATE,
+                   ctx->stream_chunk_sec, rollback,
+                   unfixed_chunks, max_new_tokens,
+                   (float)enc_window_frames / 100.0f,
+                   use_enc_cache ? "on" : "off",
+                   ctx->past_text_conditioning ? "on" : "off");
     }
 
     /* Load tokenizer */
@@ -1794,9 +1833,9 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
      * stamped with the stream position. */
 #define STREAM_EVENT(...) do { \
         if (ctx->stream_log) { \
-            fprintf(stderr, "[stream %.1fs] ", (double)audio_cursor / QWEN_SAMPLE_RATE); \
-            fprintf(stderr, __VA_ARGS__); \
-            fputc('\n', stderr); \
+            qa_log("[stream %.1fs] ", (double)audio_cursor / QWEN_SAMPLE_RATE); \
+            qa_log(__VA_ARGS__); \
+            qa_log_text("\n"); \
         } \
     } while (0)
     char logged_lang[64] = "";
@@ -1902,7 +1941,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         stitch_pending = realign_; \
         pause_reset_done = 1; \
         STREAM_RESET_DONE(); \
-        if (qwen_verbose >= 2) fprintf(stderr, "  Pause reset applied\n"); \
+        if (qwen_verbose >= 2) qa_log("  Pause reset applied\n"); \
         STREAM_EVENT("pause reset"); \
     } while (0)
 
@@ -1915,6 +1954,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     int last_trim_chunk = -1;
 
     while (audio_cursor < audio_n_samples || (live && !live_eof)) {
+        if (qa_should_stop(ctx)) break;
         int is_flush = 0;
         /* Live mode: wait until we have enough data for the next chunk. */
         if (live) {
@@ -2004,6 +2044,10 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 ts.tv_nsec = (long)(wake_us % 1000000) * 1000;
                 pthread_cond_timedwait(&live->cond, &live->mutex, &ts);
             }
+            if (live->abort) {
+                pthread_mutex_unlock(&live->mutex);
+                break;
+            }
 
             int64_t live_start = live->sample_offset;
             int64_t live_count = live->n_samples;
@@ -2013,10 +2057,10 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             int64_t local_end = local_base_sample + local_n_samples;
             if (local_end < live_start) {
                 if (qwen_verbose >= 1) {
-                    fprintf(stderr,
-                            "Streaming (live): local buffer overrun, resyncing "
-                            "(local_end=%lld, live_start=%lld)\n",
-                            (long long)local_end, (long long)live_start);
+                    qa_log(
+                           "Streaming (live): local buffer overrun, resyncing "
+                           "(local_end=%lld, live_start=%lld)\n",
+                           (long long)local_end, (long long)live_start);
                 }
                 local_base_sample = live_start;
                 local_n_samples = 0;
@@ -2179,8 +2223,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     if (had_speech) pause_reset_done = 0;
                     silent_run_sec = trail_sil_sec;
                     if (qwen_verbose >= 2 && sp_thr > 0)
-                        fprintf(stderr, "  Pause test: trailing %.2fs (speech > %.5f)\n",
-                                trail_sil_sec, sp_thr);
+                        qa_log("  Pause test: trailing %.2fs (speech > %.5f)\n",
+                               trail_sil_sec, sp_thr);
 
                     if (trail_sil_sec >= QWEN_STREAM_EP_SEC && held_text_tokens > 0 &&
                         ctx->stream_idle_flush_ms > 0) {
@@ -2191,8 +2235,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                         consecutive_silence_skips < QWEN_STREAM_MAX_SILENCE_SKIPS) {
                         consecutive_silence_skips++;
                         if (qwen_verbose >= 2) {
-                            fprintf(stderr, "  Silence skip: chunk %d, run=%d\n",
-                                    chunk_idx, consecutive_silence_skips);
+                            qa_log("  Silence skip: chunk %d, run=%d\n",
+                                   chunk_idx, consecutive_silence_skips);
                         }
                         if (!pause_reset_done && pause_reset_sec > 0 && held_text_tokens == 0 &&
                             silent_run_sec >= pause_reset_sec &&
@@ -2241,11 +2285,11 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             double enc_ms = get_time_ms() - t0;
             ctx->perf_encode_ms += enc_ms;
             if (qwen_verbose >= 2) {
-                fprintf(stderr,
-                        "  Encoder: %d tokens from 0.0-%.1f s (full recompute, %.0f ms)\n",
-                        enc_seq_len,
-                        (float)audio_cursor / QWEN_SAMPLE_RATE,
-                        enc_ms);
+                qa_log(
+                       "  Encoder: %d tokens from 0.0-%.1f s (full recompute, %.0f ms)\n",
+                       enc_seq_len,
+                       (float)audio_cursor / QWEN_SAMPLE_RATE,
+                       enc_ms);
             }
         } else {
             int enc_failed = 0;
@@ -2328,7 +2372,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                                                     &enc_cached_seq_total,
                                                     QWEN_STREAM_MAX_ENC_WINDOWS);
                 if (evicted && qwen_monitor) {
-                    fprintf(stderr, "\xe2\x9f\xb3");  /* ⟳ = window eviction */
+                    qa_log("\xe2\x9f\xb3");  /* ⟳ = window eviction */
                     fflush(stderr);
                 }
             }
@@ -2365,20 +2409,20 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             if (qwen_verbose >= 2) {
                 double enc_ms = get_time_ms() - t0;
                 ctx->perf_encode_ms += enc_ms;
-                fprintf(stderr,
-                        "  Encoder: %d tokens from 0.0-%.1f s (cached windows=%d, partial=%.1f s, %.0f ms)\n",
-                        enc_seq_len,
-                        (float)audio_cursor / QWEN_SAMPLE_RATE,
-                        n_enc_cache - enc_cache_start,
-                        (float)(audio_cursor - full_end) / QWEN_SAMPLE_RATE,
-                        enc_ms);
+                qa_log(
+                       "  Encoder: %d tokens from 0.0-%.1f s (cached windows=%d, partial=%.1f s, %.0f ms)\n",
+                       enc_seq_len,
+                       (float)audio_cursor / QWEN_SAMPLE_RATE,
+                       n_enc_cache - enc_cache_start,
+                       (float)(audio_cursor - full_end) / QWEN_SAMPLE_RATE,
+                       enc_ms);
             }
             if (qwen_verbose < 2) {
                 double enc_ms = get_time_ms() - t0;
                 ctx->perf_encode_ms += enc_ms;
             }
             if (qwen_monitor) {
-                fprintf(stderr, "\xe2\x96\xb6");  /* ▶ = encoder */
+                qa_log("\xe2\x96\xb6");  /* ▶ = encoder */
                 fflush(stderr);
             }
         }
@@ -2561,9 +2605,9 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 }
                 if (probe_log) {
                     const char *tp = qwen_tokenizer_decode(tokenizer, top);
-                    fprintf(stderr, "  Speech gate: P(None) %.4f, P(%s) %.4f, top '%s'%s\n",
-                            pr[0], qwen_tokenizer_decode(tokenizer, probe_lang_token), pr[1],
-                            tp ? tp : "?", gate_step ? ", skipped" : "");
+                    qa_log("  Speech gate: P(None) %.4f, P(%s) %.4f, top '%s'%s\n",
+                           pr[0], qwen_tokenizer_decode(tokenizer, probe_lang_token), pr[1],
+                           tp ? tp : "?", gate_step ? ", skipped" : "");
                 }
             }
         }
@@ -2595,10 +2639,10 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         double prefill_ms = get_time_ms() - t0;
         ctx->perf_decode_ms += prefill_ms;
         if (qwen_verbose >= 2)
-            fprintf(stderr, "  Prefill: %d tokens (%d prefix, reused %d) (%.0f ms)\n",
-                    total_seq, n_prefix_tokens, reused_prefill, prefill_ms);
+            qa_log("  Prefill: %d tokens (%d prefix, reused %d) (%.0f ms)\n",
+                   total_seq, n_prefix_tokens, reused_prefill, prefill_ms);
         if (qwen_monitor) {
-            fprintf(stderr, "\xc2\xb7");  /* · = prefill */
+            qa_log("\xc2\xb7");  /* · = prefill */
             fflush(stderr);
         }
 
@@ -2677,6 +2721,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         }
 
         while (n_generated < step_cap) {
+            if (qa_should_stop(ctx)) break;
             n_generated++;
             if (token == QWEN_TOKEN_ENDOFTEXT || token == QWEN_TOKEN_IM_END) break;
 
@@ -2717,9 +2762,9 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             }
         }
         if (n_draft >= 2 && qwen_verbose >= 2)
-            fprintf(stderr, "  Draft: %d of %d previous tokens reused\n", draft_used, n_draft);
+            qa_log("  Draft: %d of %d previous tokens reused\n", draft_used, n_draft);
         if (loop_breaks > 0 && qwen_verbose >= 2)
-            fprintf(stderr, "  Loop reset applied (%d)\n", loop_breaks);
+            qa_log("  Loop reset applied (%d)\n", loop_breaks);
         if (loop_breaks > 0 && !force_recovery)
             STREAM_EVENT("loop broken with the runner-up token");
         loop_break_prev_chunk = (loop_breaks > 0 && !force_recovery);
@@ -2727,16 +2772,16 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         double decode_ms = get_time_ms() - t0;
         ctx->perf_decode_ms += decode_ms;
         if (qwen_verbose >= 2)
-            fprintf(stderr, "  Decode: %d tokens (%.0f ms, %.1f ms/token%s)\n",
-                    n_generated, decode_ms,
-                    n_generated > 0 ? decode_ms / n_generated : 0,
-                    (n_generated >= step_cap &&
-                     token != QWEN_TOKEN_ENDOFTEXT &&
-                     token != QWEN_TOKEN_IM_END) ? ", hit max_new" : "");
+            qa_log("  Decode: %d tokens (%.0f ms, %.1f ms/token%s)\n",
+                   n_generated, decode_ms,
+                   n_generated > 0 ? decode_ms / n_generated : 0,
+                   (n_generated >= step_cap &&
+                   token != QWEN_TOKEN_ENDOFTEXT &&
+                   token != QWEN_TOKEN_IM_END) ? ", hit max_new" : "");
         if (qwen_monitor) {
             /* ▪ = normal decode, ▸ = slow (>30ms/token) */
             double ms_per_tok = n_generated > 0 ? decode_ms / n_generated : 0;
-            fprintf(stderr, "%s", ms_per_tok > 30 ? "\xe2\x96\xb8" : "\xe2\x96\xaa");
+            qa_log("%s", ms_per_tok > 30 ? "\xe2\x96\xb8" : "\xe2\x96\xaa");
             fflush(stderr);
         }
 
@@ -2816,7 +2861,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         agreed_raw = n_prefix_tokens_full + n_agree;
         free(chunk_tokens);
         if (dropped_repeat_tokens > 0 && qwen_verbose >= 2) {
-            fprintf(stderr, "  Decode: dropped %d repeated tokens\n", dropped_repeat_tokens);
+            qa_log("  Decode: dropped %d repeated tokens\n", dropped_repeat_tokens);
         }
 
         /* Parse text region from raw stream output:
@@ -2944,9 +2989,9 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 recovery_reset = 1;
             }
             if (recovery_reset && qwen_verbose >= 2) {
-                fprintf(stderr, "  Recovery cause: tail %dx%d stagnant %d dropped %d%s\n",
-                        tail_reps, tail_period, stagnant_chunks, dropped_repeat_tokens,
-                        force_recovery ? " loop break" : "");
+                qa_log("  Recovery cause: tail %dx%d stagnant %d dropped %d%s\n",
+                       tail_reps, tail_period, stagnant_chunks, dropped_repeat_tokens,
+                       force_recovery ? " loop break" : "");
             }
             char recovery_why[192] = "";
             if (recovery_reset && ctx->stream_log) {
@@ -3067,8 +3112,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     }
                     if (best >= QWEN_STREAM_STITCH_MIN_SCORE && best_y > emit_start) emit_start = best_y;
                     if (qwen_verbose >= 2)
-                        fprintf(stderr, "  Stitch: score %d, skip %d of %d%s\n",
-                                best, emit_start, candidate_len, undecided ? " (undecided)" : "");
+                        qa_log("  Stitch: score %d, skip %d of %d%s\n",
+                               best, emit_start, candidate_len, undecided ? " (undecided)" : "");
                     if (undecided) emit_start = candidate_len;
                     else stitch_pending = 0;
                 }
@@ -3263,7 +3308,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     quiet_chunks = 0;
                     STREAM_REALIGN(0);
                     STREAM_RESET_DONE();
-                    if (qwen_verbose >= 2) fprintf(stderr, "  Stall reset applied\n");
+                    if (qwen_verbose >= 2) qa_log("  Stall reset applied\n");
                     STREAM_EVENT("stall reset: %d steps without new text",
                                  quiet_reset_chunks);
                 }
@@ -3275,14 +3320,14 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     /* Second loop in a row on the same audio: drop it. */
                     STREAM_RESET_AUDIO(-1, full_end);
                     stitch_pending = 0;
-                    if (qwen_verbose >= 2) fprintf(stderr, "  Recovery mode: hard\n");
+                    if (qwen_verbose >= 2) qa_log("  Recovery mode: hard\n");
                     STREAM_EVENT("hard recovery (audio dropped): %s", recovery_why);
                 } else {
                     /* Keep the last window so the words around the loop
                      * are decoded again. */
                     STREAM_RESET_AUDIO(QWEN_STREAM_RESET_KEEP_ENC_WINDOWS, 0);
                     STREAM_REALIGN(1);
-                    if (qwen_verbose >= 2) fprintf(stderr, "  Recovery mode: soft\n");
+                    if (qwen_verbose >= 2) qa_log("  Recovery mode: soft\n");
                     STREAM_EVENT("recovery: %s", recovery_why);
                 }
                 last_recovery_chunk = chunk_idx;
@@ -3296,7 +3341,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     upd_last_tail.len = 0;
                 }
                 if (qwen_monitor) {
-                    fprintf(stderr, "!");
+                    qa_log("!");
                     fflush(stderr);
                 }
             }
@@ -3304,15 +3349,15 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 
         if (qwen_verbose >= 2) {
             if (prefix_offset > 0)
-                fprintf(stderr, "  Prefix window: %d/%d tokens (offset %d)\n",
-                        n_prefix_tokens, n_prefix_tokens_full, prefix_offset);
+                qa_log("  Prefix window: %d/%d tokens (offset %d)\n",
+                       n_prefix_tokens, n_prefix_tokens_full, prefix_offset);
             if (did_recovery_reset) {
-                fprintf(stderr, "  Recovery reset applied\n");
+                qa_log("  Recovery reset applied\n");
             } else if (did_periodic_reset) {
-                fprintf(stderr, "  Periodic reset applied\n");
+                qa_log("  Periodic reset applied\n");
             }
-            fprintf(stderr, "  Commit: candidate=%d tokens, emitted_total=%d\n",
-                    candidate_len, n_stable_text_tokens);
+            qa_log("  Commit: candidate=%d tokens, emitted_total=%d\n",
+                   candidate_len, n_stable_text_tokens);
         }
 
         if (live && use_enc_cache) {
@@ -3346,11 +3391,11 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     free(enc_cache);
     if (qwen_verbose >= 2 && prefill_total_tokens > 0) {
         double reuse_pct = 100.0 * (double)prefill_reused_tokens / (double)prefill_total_tokens;
-        fprintf(stderr, "  Prefill reuse: %d/%d tokens (%.1f%%)\n",
-                prefill_reused_tokens, prefill_total_tokens, reuse_pct);
+        qa_log("  Prefill reuse: %d/%d tokens (%.1f%%)\n",
+               prefill_reused_tokens, prefill_total_tokens, reuse_pct);
     }
     if (qwen_verbose >= 2 && gated_steps > 0)
-        fprintf(stderr, "  Speech gate: %d steps skipped, %d resets\n", gated_steps, gate_resets);
+        qa_log("  Speech gate: %d steps skipped, %d resets\n", gated_steps, gate_resets);
     free(prev_prefill_embeds);
     free(raw_tokens);
     free(stable_text_tokens);
@@ -3376,18 +3421,18 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 }
 
 char *qwen_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samples) {
-    return stream_impl(ctx, samples, n_samples, NULL);
+    return stopped_null(ctx, stream_impl(ctx, samples, n_samples, NULL));
 }
 
 char *qwen_transcribe_stream_live(qwen_ctx_t *ctx, qwen_live_audio_t *live) {
-    return stream_impl(ctx, NULL, 0, live);
+    return stopped_null(ctx, stream_impl(ctx, NULL, 0, live));
 }
 
 char *qwen_transcribe(qwen_ctx_t *ctx, const char *wav_path) {
     int n_samples = 0;
     float *samples = qwen_load_wav(wav_path, &n_samples);
     if (!samples) {
-        fprintf(stderr, "qwen_transcribe: cannot load %s\n", wav_path);
+        qa_log("qwen_transcribe: cannot load %s\n", wav_path);
         return NULL;
     }
     char *text = qwen_transcribe_audio(ctx, samples, n_samples);

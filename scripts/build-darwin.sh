@@ -24,6 +24,9 @@ esac
 
 export MACOSX_DEPLOYMENT_TARGET=13.3
 
+# The C library and its test program first (dist/); the CLI build below cleans their outputs
+scripts/build-sdk-test.sh "$key" "$([ "$target" = gpu ] && echo gpu-lib || echo lib)" ARCH_FLAGS="$arch_flags"
+
 make "$target" ARCH_FLAGS="$arch_flags"
 strip quickasr
 # strip breaks the ad-hoc signature arm64 requires

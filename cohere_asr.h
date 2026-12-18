@@ -22,6 +22,12 @@ void cohere_free(void *co);
 int cohere_set_language(void *co, const char *language);
 const char *cohere_supported_languages_csv(void);
 
+/* 1 if the model runs on a GPU (--device). */
+int cohere_on_gpu(void *co);
+
+/* 1 once a GPU computation failed (see qa_gpu_failed). */
+int cohere_gpu_failed(void *co);
+
 /* Offline transcription (audio longer than 30 s is split at quiet points). */
 char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples);
 

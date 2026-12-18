@@ -9,6 +9,7 @@
 
 #ifdef USE_GGML
 
+#define _GNU_SOURCE   /* dladdr */
 #include "qwen_asr_ggml.h"
 #include "qwen_asr_kernels.h"
 #include "ggml.h"
@@ -19,6 +20,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef GGML_BACKEND_DL
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
 
 #define GRAPH_MAX 8192
 
@@ -172,17 +180,57 @@ static void qwen_ggml_log(enum ggml_log_level level, const char *text, void *use
     (void)user;
     if (level != GGML_LOG_LEVEL_CONT) last = level;
     if (qwen_verbose >= 2 || (qwen_verbose >= 1 && last == GGML_LOG_LEVEL_ERROR))
-        fputs(text, stderr);
+        qa_log_text(text);
 }
 
-static void ggml_setup(void) {
+#ifdef GGML_BACKEND_DL
+/* Directory (UTF-8) of the file this code was linked into: the CLI, the
+ * shared library, or a program or addon that linked the static one. The
+ * ggml backend modules are installed next to it. */
+static int module_dir(char *out, size_t cap) {
+#ifdef _WIN32
+    HMODULE h = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(void *)&module_dir, &h))
+        return -1;
+    wchar_t w[4096];
+    DWORD n = GetModuleFileNameW(h, w, (DWORD)(sizeof(w) / sizeof(w[0])));
+    if (n == 0 || n >= sizeof(w) / sizeof(w[0])) return -1;
+    while (n > 0 && w[n - 1] != L'\\' && w[n - 1] != L'/') n--;
+    if (n == 0) return -1;
+    w[n - 1] = L'\0';
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL) > 0 ? 0 : -1;
+#else
+    Dl_info info;
+    if (!dladdr((void *)&module_dir, &info) || !info.dli_fname) return -1;
+    const char *slash = strrchr(info.dli_fname, '/');
+    if (!slash) return -1;
+    size_t n = slash == info.dli_fname ? 1 : (size_t)(slash - info.dli_fname);
+    if (n + 1 > cap) return -1;
+    memcpy(out, info.dli_fname, n);
+    out[n] = '\0';
+    return 0;
+#endif
+}
+#endif
+
+void qa_ggml_setup(void) {
     static int done = 0;
     if (done) return;
     done = 1;
     ggml_log_set(qwen_ggml_log, NULL);
 #ifdef GGML_BACKEND_DL
-    /* Backend modules next to the binary; without a driver only the CPU loads */
-    ggml_backend_load_all();
+    /* Backend modules next to this binary or library, else next to the
+     * executable or in the current directory (ggml's own search). Without a
+     * driver only the CPU backend loads. */
+    char dir[4096];
+    size_t before = ggml_backend_reg_count();
+    if (module_dir(dir, sizeof(dir)) == 0) {
+        if (qwen_verbose >= 2) qa_log("ggml: backends from %s\n", dir);
+        ggml_backend_load_all_from_path(dir);
+    }
+    if (ggml_backend_reg_count() == before) ggml_backend_load_all();
 #endif
 }
 
@@ -201,17 +249,17 @@ static void set_threads(ggml_backend_t b) {
     if (fn) fn(b, qwen_get_threads());
 }
 
-static void print_json_string(const char *s) {
-    putchar('"');
+static void print_json_string(FILE *out, const char *s) {
+    fputc('"', out);
     for (; *s; s++) {
-        if (*s == '"' || *s == '\\') putchar('\\');
-        if ((unsigned char)*s >= 0x20) putchar(*s);
+        if (*s == '"' || *s == '\\') fputc('\\', out);
+        if ((unsigned char)*s >= 0x20) fputc(*s, out);
     }
-    putchar('"');
+    fputc('"', out);
 }
 
-int qwen_ggml_list_devices(int json) {
-    ggml_setup();
+int qwen_ggml_list_devices(FILE *out, int json) {
+    qa_ggml_setup();
     ggml_backend_dev_t def = default_device();
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -221,14 +269,14 @@ int qwen_ggml_list_devices(int json) {
         ggml_backend_dev_memory(dev, &free_mem, &total);
         int igpu = type == GGML_BACKEND_DEVICE_TYPE_IGPU;
         if (json) {
-            printf(",{\"name\":");
-            print_json_string(ggml_backend_dev_name(dev));
-            printf(",\"description\":");
-            print_json_string(ggml_backend_dev_description(dev));
-            printf(",\"type\":\"%s\",\"free_mib\":%zu,\"total_mib\":%zu,\"default\":false,\"gpu_default\":%s}",
+            fprintf(out, ",{\"name\":");
+            print_json_string(out, ggml_backend_dev_name(dev));
+            fprintf(out, ",\"description\":");
+            print_json_string(out, ggml_backend_dev_description(dev));
+            fprintf(out, ",\"type\":\"%s\",\"free_mib\":%zu,\"total_mib\":%zu,\"default\":false,\"gpu_default\":%s}",
                    igpu ? "igpu" : "gpu", free_mem >> 20, total >> 20, dev == def ? "true" : "false");
         } else {
-            printf("%s: %s (%s, %zu MiB free of %zu MiB)%s\n", ggml_backend_dev_name(dev),
+            fprintf(out, "%s: %s (%s, %zu MiB free of %zu MiB)%s\n", ggml_backend_dev_name(dev),
                    ggml_backend_dev_description(dev), igpu ? "integrated gpu" : "gpu",
                    free_mem >> 20, total >> 20, dev == def ? " [gpu]" : "");
         }
@@ -240,7 +288,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     const qwen_config_t *cfg = &ctx->config;
     qwen_decoder_t *dec = &ctx->decoder;
 
-    ggml_setup();
+    qa_ggml_setup();
     ggml_backend_dev_t dev;
     if (strcasecmp(qwen_device, "gpu") == 0) {
         dev = default_device();
@@ -248,7 +296,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     } else {
         dev = ggml_backend_dev_by_name(qwen_device);
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            fprintf(stderr, "qwen_load: no device named %s (see --list-devices)\n", qwen_device);
+            qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
             return -2;
         }
     }
@@ -258,7 +306,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     g->dev = ggml_backend_dev_init(dev, NULL);
     g->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
     if (!g->dev || !g->cpu) {
-        fprintf(stderr, "ggml: cannot initialize %s\n", ggml_backend_dev_name(dev));
+        qa_log("ggml: cannot initialize %s\n", ggml_backend_dev_name(dev));
         if (g->dev) ggml_backend_free(g->dev);
         if (g->cpu) ggml_backend_free(g->cpu);
         free(g);
@@ -267,7 +315,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     set_threads(g->dev);
     set_threads(g->cpu);
     if (qwen_verbose >= 1)
-        fprintf(stderr, "GPU: %s\n", ggml_backend_name(g->dev));
+        qa_log("GPU: %s\n", ggml_backend_name(g->dev));
 
     int dim = cfg->dec_hidden;
     int q_dim = cfg->dec_heads * cfg->dec_head_dim;
@@ -298,7 +346,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
         L->post_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, dim);
     }
     g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
-    if (!g->wbuf) { fprintf(stderr, "ggml: weight allocation failed\n"); free(g); return -1; }
+    if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); free(g); return -1; }
 
     int bad = upload_bf16(g->tok_emb, dec->tok_embeddings_bf16);
     ggml_backend_tensor_set(g->norm, dec->norm, 0, (size_t)dim * sizeof(float));
@@ -320,7 +368,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
         ggml_backend_tensor_set(L->in_norm, l->input_norm, 0, (size_t)dim * sizeof(float));
         ggml_backend_tensor_set(L->post_norm, l->post_attn_norm, 0, (size_t)dim * sizeof(float));
     }
-    if (bad || kv_alloc(g, cfg, 2048) != 0) { fprintf(stderr, "ggml: upload failed\n"); free(g); return -1; }
+    if (bad || kv_alloc(g, cfg, 2048) != 0) { qa_log("ggml: upload failed\n"); free(g); return -1; }
 
     ggml_backend_t backends[2] = { g->dev, g->cpu };
     g->sched = ggml_backend_sched_new(backends, NULL, 2, GRAPH_MAX, false, true);
@@ -339,16 +387,24 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
  * of memory, say) only by putting the backend into an error state, which the
  * next graph sees. An empty graph after each one finds out at once. */
 static int compute(gdec_t *g, struct ggml_cgraph *gf) {
+    if (qa_ggml_fail_test()) return 0;
     return ggml_backend_sched_graph_compute(g->sched, gf) == GGML_STATUS_SUCCESS &&
            ggml_backend_graph_compute(g->dev, g->probe) == GGML_STATUS_SUCCESS;
 }
 
+int qa_ggml_fail_test(void) {
+    static int at = -1, count = 0;
+    if (at < 0) {
+        const char *e = getenv("QUICKASR_GPU_FAIL_AT");
+        at = e ? atoi(e) : 0;
+    }
+    return at > 0 && ++count == at;
+}
+
 void qwen_ggml_lost(qwen_ctx_t *ctx) {
-    (void)ctx;
-    fprintf(stderr, "GPU computation failed (out of GPU memory?); run with --device cpu\n");
-    /* _Exit: ggml's device destructors assert on the buffers still held */
-    fflush(NULL);
-    _Exit(1);
+    if (!ctx->gpu_failed)
+        qa_log("GPU computation failed (out of GPU memory?); run with --device cpu\n");
+    ctx->gpu_failed = 1;
 }
 
 void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
@@ -377,16 +433,16 @@ static void report_sched(gdec_t *g, struct ggml_cgraph *gf, const char *what) {
     int k = what[0] == 'e' ? 0 : what[0] == 'p' ? 1 : 2;
     if (qwen_verbose < 2 || seen[k]++) return;
     int n_dev = 0, n_cpu = 0, n_other = 0;
-    fprintf(stderr, "ggml %s: %d nodes, %d splits, %d copies\n", what, ggml_graph_n_nodes(gf),
-            ggml_backend_sched_get_n_splits(g->sched), ggml_backend_sched_get_n_copies(g->sched));
+    qa_log("ggml %s: %d nodes, %d splits, %d copies\n", what, ggml_graph_n_nodes(gf),
+           ggml_backend_sched_get_n_splits(g->sched), ggml_backend_sched_get_n_copies(g->sched));
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         struct ggml_tensor *t = ggml_graph_node(gf, i);
         ggml_backend_t b = ggml_backend_sched_get_tensor_backend(g->sched, t);
         if (b == g->dev) n_dev++;
-        else if (b == g->cpu) { n_cpu++; fprintf(stderr, "  on CPU: %s (%s)\n", ggml_op_desc(t), t->name); }
+        else if (b == g->cpu) { n_cpu++; qa_log("  on CPU: %s (%s)\n", ggml_op_desc(t), t->name); }
         else n_other++;
     }
-    fprintf(stderr, "  %s: %d nodes, CPU: %d, unassigned: %d\n", ggml_backend_name(g->dev), n_dev, n_cpu, n_other);
+    qa_log("  %s: %d nodes, CPU: %d, unassigned: %d\n", ggml_backend_name(g->dev), n_dev, n_cpu, n_other);
 }
 
 static struct ggml_tensor *norm_mul(struct ggml_context *c, struct ggml_tensor *x,
@@ -396,6 +452,7 @@ static struct ggml_tensor *norm_mul(struct ggml_context *c, struct ggml_tensor *
 
 int qwen_ggml_decode(qwen_ctx_t *ctx, const float *embeds, int n, int want_logits) {
     gdec_t *g = (gdec_t *)ctx->ggml_dec;
+    if (ctx->gpu_failed) return -1;
     const qwen_config_t *cfg = &ctx->config;
     int dim = cfg->dec_hidden;
     int n_heads = cfg->dec_heads, n_kv = cfg->dec_kv_heads, hd = cfg->dec_head_dim;
@@ -410,7 +467,7 @@ int qwen_ggml_decode(qwen_ctx_t *ctx, const float *embeds, int n, int want_logit
     if (kv_len > g->kv_max) {
         int m = g->kv_max;
         while (m < kv_len) m *= 2;
-        if (kv_alloc(g, cfg, m) != 0) return -1;
+        if (kv_alloc(g, cfg, m) != 0) { qwen_ggml_lost(ctx); return -1; }
     }
 
     struct ggml_init_params p = { g->meta_size, g->meta, true };
@@ -479,7 +536,7 @@ int qwen_ggml_decode(qwen_ctx_t *ctx, const float *embeds, int n, int want_logit
     }
 
     ggml_backend_sched_reset(g->sched);
-    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); return -1; }
+    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); qwen_ggml_lost(ctx); return -1; }
 
     ggml_backend_tensor_set(inp, embeds, 0, (size_t)n * dim * sizeof(float));
     int32_t *pv = (int32_t *)malloc((size_t)n * sizeof(int32_t));
@@ -491,7 +548,7 @@ int qwen_ggml_decode(qwen_ctx_t *ctx, const float *embeds, int n, int want_logit
         free(g->mask);
         g->mask = (ggml_fp16_t *)malloc(mn * sizeof(ggml_fp16_t));
         g->mask_cap = g->mask ? mn : 0;
-        if (!g->mask) { ggml_free(c); return -1; }
+        if (!g->mask) { ggml_free(c); qwen_ggml_lost(ctx); return -1; }
     }
     const uint16_t neg_inf = 0xFC00, zero = 0;   /* f16 -inf, 0 */
     for (int i = 0; i < n; i++)
@@ -508,7 +565,7 @@ int qwen_ggml_decode(qwen_ctx_t *ctx, const float *embeds, int n, int want_logit
             free(g->logits);
             g->logits = (float *)malloc(need * sizeof(float));
             g->logits_cap = g->logits ? need : 0;
-            if (!g->logits) { ggml_free(c); return -1; }
+            if (!g->logits) { ggml_free(c); qwen_ggml_lost(ctx); return -1; }
         }
         ggml_backend_tensor_get(logits, g->logits, 0, need * sizeof(float));
         if (probe >= 0) ctx->probe_ready = 1;
@@ -636,7 +693,7 @@ static float *encoder_forward_once(qwen_ctx_t *ctx, const float *mel, int mel_fr
     int tpc = ((((cs + 1) / 2) + 1) / 2 + 1) / 2;                      /* 13 tokens per full chunk */
     int w1 = (rem + 1) / 2, w2 = (w1 + 1) / 2, w3r = rem ? (w2 + 1) / 2 : 0;
     int T = n_full * tpc + w3r;
-    if (T <= 0) return NULL;
+    if (T <= 0 || ctx->gpu_failed) return NULL;
     int W = tpc * (cfg->enc_n_window_infer / cs);                      /* attention window, tokens */
     int n_win = (T + W - 1) / W, Tp = n_win * W;
 
@@ -692,14 +749,14 @@ static float *encoder_forward_once(qwen_ctx_t *ctx, const float *mel, int mel_fr
     ggml_build_forward_expand(gf, x);
 
     ggml_backend_sched_reset(g->sched);
-    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); return NULL; }
+    if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); qwen_ggml_lost(ctx); return NULL; }
 
     float *pe_host = (float *)malloc((size_t)tpc * d * sizeof(float));
     float *buf = (float *)malloc((size_t)(n_full > 0 ? n_full : 1) * cs * 128 * sizeof(float));
     ggml_fp16_t *m = (ggml_fp16_t *)malloc((size_t)W * W * n_win * sizeof(ggml_fp16_t));
     float *out = (float *)malloc((size_t)T * cfg->enc_output_dim * sizeof(float));
     if (!pe_host || !buf || !m || !out) {
-        free(pe_host); free(buf); free(m); free(out); ggml_free(c); return NULL;
+        free(pe_host); free(buf); free(m); free(out); ggml_free(c); qwen_ggml_lost(ctx); return NULL;
     }
     qwen_sinusoidal_pe(pe_host, tpc, d);
     ggml_backend_tensor_set(pe, pe_host, 0, (size_t)tpc * d * sizeof(float));
@@ -753,6 +810,7 @@ float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_fram
         int n = mel_frames - f0 < group ? mel_frames - f0 : group;
         for (int b = 0; b < 128; b++)
             memcpy(slice + (size_t)b * n, mel + (size_t)b * mel_frames + f0, (size_t)n * sizeof(float));
+        if (qa_cancelled(ctx)) { free(slice); free(out); return NULL; }
         int t = 0;
         float *part = encoder_forward_once(ctx, slice, n, &t);
         if (!part) { free(slice); free(out); return NULL; }

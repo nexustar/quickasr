@@ -56,6 +56,8 @@ typedef struct {
     float dec_theta;
     int enc_f32;
     void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
+    int gpu_failed;      /* a GPU computation failed: every later one fails at once */
+    const int *cancel;   /* the qwen ctx's cancel flag, during a call */
 
     /* encoder */
     float *c0_w, *c0_b, *c2_w, *c2_b, *c5_w, *c5_b;  /* conv0 [C,1,3,3]; depthwise [C,9] */

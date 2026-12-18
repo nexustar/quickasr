@@ -41,8 +41,9 @@ if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then
     tar -xzf "$work/openblas.tar.gz" -C "$work"
 
     # NUM_THREADS caps runtime threads; it defaults to the build machine's cores
+    # NEED_PIC: it is linked into libquickasr.so too (the C API checks)
     opts=("${openblas_target[@]}" USE_OPENMP=0 USE_THREAD=1 NUM_THREADS=256
-          NO_LAPACK=1 NO_LAPACKE=1 NO_FORTRAN=1 NO_SHARED=1)
+          NO_LAPACK=1 NO_LAPACKE=1 NO_FORTRAN=1 NO_SHARED=1 NEED_PIC=1)
     make -C "$work/OpenBLAS-$OPENBLAS_VERSION" -j"$JOBS" "${opts[@]}" libs >/dev/null
     make -C "$work/OpenBLAS-$OPENBLAS_VERSION" "${opts[@]}" PREFIX="$OPENBLAS_PREFIX" install >/dev/null
     cp "$work/OpenBLAS-$OPENBLAS_VERSION/LICENSE" "$OPENBLAS_PREFIX/LICENSE"
@@ -51,6 +52,11 @@ fi
 
 scripts/build-vulkan-tools.sh .vulkan
 export VULKAN_SDK=$PWD/.vulkan
+
+# The C library and its test program first (dist/); the CLI build below cleans their outputs
+scripts/build-sdk-test.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" \
+    OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
+    OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a"
 
 make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \

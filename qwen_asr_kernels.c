@@ -122,7 +122,7 @@ void qwen_set_threads(int n) {
     }
 
     if (qwen_verbose >= 2)
-        fprintf(stderr, "Thread pool: %d threads\n", n);
+        qa_log("Thread pool: %d threads\n", n);
 }
 
 int qwen_get_num_cpus(void) {
@@ -398,7 +398,7 @@ static void bf16_cache_init_limit(void) {
     bf16_cache_limit_bytes = (size_t)(mb * 1024ULL * 1024ULL);
 
     if (qwen_verbose >= 2) {
-        fprintf(stderr, "BF16 cache: limit=%llu MB\n", mb);
+        qa_log("BF16 cache: limit=%llu MB\n", mb);
     }
 }
 

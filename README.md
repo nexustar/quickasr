@@ -138,7 +138,8 @@ int8 copy of a model, smaller and lighter on memory, on the CPU and the GPU.
 - [docs/streaming.md](docs/streaming.md): how streaming works, defaults, `--stream-json` and its event log, picking `--stream-chunk-sec`, `--monitor`
 - [docs/usage.md](docs/usage.md): offline and segmented modes, `--past-text`, silence skipping, GPU devices, int8 models, language, prompt, stdin
 - [docs/performance.md](docs/performance.md): all benchmarks and memory use
-- [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests, C API
+- [docs/c-api.md](docs/c-api.md): the C library (`quickasr.h`, `make lib`) for embedding quickasr
+- [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests
 - [docs/cohere.md](docs/cohere.md): Cohere Transcribe 2 models, results, how their streaming works
 - [MODEL.md](MODEL.md): model architecture and weight format
 

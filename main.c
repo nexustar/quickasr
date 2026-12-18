@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
     if (list_devices) {
         qwen_verbose = verbosity;
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
-        return qwen_list_devices(list_devices == 2) == 0 ? 0 : 1;
+        return qwen_list_devices(stdout, list_devices == 2) == 0 ? 0 : 1;
     }
     if (!model_dir || (!input_wav && !use_stdin)) {
         usage(argv[0]);

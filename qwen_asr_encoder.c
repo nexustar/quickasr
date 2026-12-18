@@ -30,7 +30,7 @@ static float *load_f32(multi_safetensors_t *ms, const char *name) {
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
     if (!t) {
-        fprintf(stderr, "encoder: weight not found: %s\n", name);
+        qa_log("encoder: weight not found: %s\n", name);
         return NULL;
     }
     return safetensors_get_f32(sf, t);
@@ -43,7 +43,7 @@ static float *load_bf16_as_f32(multi_safetensors_t *ms, const char *name) {
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
     if (!t) {
-        fprintf(stderr, "encoder: weight not found: %s\n", name);
+        qa_log("encoder: weight not found: %s\n", name);
         return NULL;
     }
     uint16_t *bf16 = safetensors_get_bf16_direct(sf, t);
@@ -138,7 +138,7 @@ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
 
         if (!l->wq_weight || !l->wk_weight ||
             !l->wv_weight || !l->wo_weight) {
-            fprintf(stderr, "encoder: failed to load layer %d weights\n", i);
+            qa_log("encoder: failed to load layer %d weights\n", i);
             return -1;
         }
 
@@ -224,6 +224,10 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
 
     /* Process each chunk through Conv2D + reshape + project + sinusoidal PE */
     for (int c = 0; c < n_chunks; c++) {
+        if (qa_cancelled(ctx)) {
+            free(x);
+            return NULL;
+        }
         int start = c * chunk_size;
         int end = start + chunk_size;
         if (end > mel_frames) end = mel_frames;
@@ -315,6 +319,7 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
     float scale = 1.0f / sqrtf((float)head_dim);
 
     for (int layer = 0; layer < cfg->enc_layers; layer++) {
+        if (qa_cancelled(ctx)) break;
         qwen_enc_layer_t *l = &enc->layers[layer];
 
         /* ---- Self-attention ---- */
@@ -349,6 +354,13 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
                      total_tokens, ffn_dim, d_model);
         qwen_add_inplace(x, ffn_out, total_tokens * d_model);
 
+    }
+    if (qa_cancelled(ctx)) {
+        free(x); free(x_norm); free(q); free(k); free(v);
+        free(attn_out); free(proj_out);
+        free(ffn_mid); free(ffn_out);
+        free(window_starts);
+        return NULL;
     }
 
     /* Final LayerNorm */

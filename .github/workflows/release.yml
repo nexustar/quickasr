@@ -53,6 +53,13 @@ jobs:
           path: npm/platforms/
           if-no-files-found: error
 
+      # The C library's test program (scripts/build-sdk-test.sh)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdktest-${{ matrix.key }}
+          path: dist/sdktest-${{ matrix.key }}/
+          if-no-files-found: error
+
   build-darwin:
     strategy:
       matrix:
@@ -78,6 +85,13 @@ jobs:
         with:
           name: prebuild-${{ matrix.key }}
           path: npm/platforms/
+          if-no-files-found: error
+
+      # The C library's test program (scripts/build-sdk-test.sh)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdktest-${{ matrix.key }}
+          path: dist/sdktest-${{ matrix.key }}/
           if-no-files-found: error
 
   build-windows:
@@ -114,12 +128,23 @@ jobs:
           path: npm/platforms/
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdktest-win32-x64
+          path: dist/sdktest-win32-x64/
+          if-no-files-found: error
+
   test:
     needs: [build-linux, build-darwin, build-windows]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
+        include:
+          - { os: ubuntu-latest, key: linux-x64 }
+          - { os: ubuntu-24.04-arm, key: linux-arm64 }
+          - { os: macos-15, key: darwin-arm64 }
+          - { os: macos-15-intel, key: darwin-x64 }
+          - { os: windows-latest, key: win32-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -161,6 +186,19 @@ jobs:
           out=$(node npm/bin/quickasr.js -d qwen3-asr-0.6b -i samples/jfk.wav --device gpu)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdktest-${{ matrix.key }}
+          path: sdktest/
+
+      # The C library: API checks (errors, BUSY, cancel, log callback, ...)
+      # and the texts; with gpu its backend modules load from its directory
+      - name: C API checks
+        run: |
+          chmod +x sdktest/sdk_test* || true
+          ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav
+          ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav gpu
 
   publish:
     needs: test

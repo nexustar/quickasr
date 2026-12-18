@@ -36,7 +36,18 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
  * Returns NULL on error. Caller must call qwen_live_audio_free() when done. */
 qwen_live_audio_t *qwen_live_audio_start_stdin(void);
 
-/* Join reader thread and free all resources. */
+/* A live audio buffer filled by the caller with qa_live_audio_push()
+ * (the quickasr.h stream API) instead of a reader thread. */
+qwen_live_audio_t *qa_live_audio_new(void);
+
+/* Append mono 16 kHz float samples and wake the stream. 0, or -1 when out of memory. */
+int qa_live_audio_push(qwen_live_audio_t *la, const float *samples, int64_t n_samples);
+
+/* End of input: the stream decodes what is left and returns. With abort it
+ * returns after the step in progress, without decoding the rest. */
+void qa_live_audio_end(qwen_live_audio_t *la, int abort);
+
+/* Join reader thread (if any) and free all resources. */
 void qwen_live_audio_free(qwen_live_audio_t *la);
 
 #endif /* QWEN_ASR_AUDIO_H */

@@ -204,7 +204,7 @@ int cohere_is_model_dir(const char *model_dir) {
 
 static const safetensor_t *co_find(multi_safetensors_t *ms, const char *name, safetensors_file_t **sf) {
     const safetensor_t *t = multi_safetensors_find(ms, name, sf);
-    if (!t) fprintf(stderr, "cohere: weight not found: %s\n", name);
+    if (!t) qa_log("cohere: weight not found: %s\n", name);
     return t;
 }
 
@@ -227,7 +227,7 @@ static uint16_t *co_bf16(multi_safetensors_t *ms, const char *name) {
     const safetensor_t *t = co_find(ms, name, &sf);
     if (!t) return NULL;
     if (!safetensor_is_bf16(t)) {
-        fprintf(stderr, "cohere: %s is not bf16\n", name);
+        qa_log("cohere: %s is not bf16\n", name);
         return NULL;
     }
     return safetensors_get_bf16_direct(sf, t);
@@ -277,7 +277,7 @@ static int parse_config(co_model_t *m, const char *model_dir) {
     free(js);
     if (m->D <= 0 || m->n_layers <= 0 || m->n_layers > CO_MAX_ENC_LAYERS || m->Hd <= 0 ||
         m->n_dec <= 0 || m->n_dec > CO_MAX_DEC_LAYERS || m->vocab <= 0 || m->hd * m->n_heads != m->D) {
-        fprintf(stderr, "cohere: unexpected config.json\n");
+        qa_log("cohere: unexpected config.json\n");
         return -1;
     }
     return 0;
@@ -288,7 +288,7 @@ static int load_tokenizer(co_model_t *m, const char *model_dir) {
     snprintf(path, sizeof(path), "%s/tokenizer.json", model_dir);
     size_t n = 0;
     char *js = read_text_file(path, &n);
-    if (!js) { fprintf(stderr, "cohere: cannot read %s\n", path); return -1; }
+    if (!js) { qa_log("cohere: cannot read %s\n", path); return -1; }
     const char *end = js + n;
     const char *model = js_get(js, end, "model");
     const char *vocab = js_get(model, end, "vocab");
@@ -353,7 +353,7 @@ static int load_tokenizer(co_model_t *m, const char *model_dir) {
     free(raw);
     if (m->tok_eos < 0 || m->tok_space < 0 || m->tok_ctx < 0 || m->tok_sot < 0 || m->tok_pnc < 0 ||
         m->tok_verbatim < 0 || m->tok_unklang < 0) {
-        fprintf(stderr, "cohere: tokenizer.json lacks the prompt tokens\n");
+        qa_log("cohere: tokenizer.json lacks the prompt tokens\n");
         return -1;
     }
     return 0;
@@ -629,9 +629,9 @@ static void co_prof_print(void) {
     double tot = 0;
     for (int i = 0; i < P_DSETUP; i++) tot += co_prof[i];
     for (int i = 0; i < P_N; i++)
-        fprintf(stderr, "  %-14s %8.1f ms  %5.1f%%\n", co_prof_name[i], co_prof[i], tot > 0 ? 100 * co_prof[i] / tot : 0);
-    fprintf(stderr, "  decoder passes %ld (%ld without draft), rows %ld, tokens %ld\n", co_stat_pass,
-            co_stat_draftless, co_stat_rows, co_stat_tok);
+        qa_log("  %-14s %8.1f ms  %5.1f%%\n", co_prof_name[i], co_prof[i], tot > 0 ? 100 * co_prof[i] / tot : 0);
+    qa_log("  decoder passes %ld (%ld without draft), rows %ld, tokens %ld\n", co_stat_pass,
+           co_stat_draftless, co_stat_rows, co_stat_tok);
 }
 static double prof_t;
 #define PROF_START() do { if (co_prof_on) prof_t = now_ms(); } while (0)
@@ -1063,8 +1063,8 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     multi_safetensors_t *ms = (multi_safetensors_t *)safetensors;
     co_model_t *m = (co_model_t *)calloc(1, sizeof(co_model_t));
     if (!m) return NULL;
-    if (parse_config(m, model_dir) != 0) { fprintf(stderr, "cohere: bad config.json\n"); cohere_free(m); return NULL; }
-    if (load_tokenizer(m, model_dir) != 0) { fprintf(stderr, "cohere: bad tokenizer.json\n"); cohere_free(m); return NULL; }
+    if (parse_config(m, model_dir) != 0) { qa_log("cohere: bad config.json\n"); cohere_free(m); return NULL; }
+    if (load_tokenizer(m, model_dir) != 0) { qa_log("cohere: bad tokenizer.json\n"); cohere_free(m); return NULL; }
 
     /* f32 encoder weights unless they would take more than ~2.5 GB; QUICKASR_COHERE_ENC_F32 overrides */
     double enc_params = (double)m->n_layers * (3.0 * m->D * m->inter * 2 + 4.0 * m->D * m->D + 3.0 * m->D * m->D);
@@ -1076,7 +1076,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
 
     char n[256];
     int C = m->sub_ch, D = m->D, I = m->inter, K = m->ksize, ok = 1;
-#define FAIL() do { if (ok) fprintf(stderr, "cohere: cannot load %s\n", n); ok = 0; } while (0)
+#define FAIL() do { if (ok) qa_log("cohere: cannot load %s\n", n); ok = 0; } while (0)
 #define F32(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_f32(ms, n))) FAIL(); } while (0)
 #define W(dst, o, i, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (co_weight(m, ms, &(dst), n, o, i)) FAIL(); } while (0)
 #define BF(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_bf16(ms, n))) FAIL(); } while (0)
@@ -1199,7 +1199,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
                 m->has_ctc = m->ctc_b && load_align_vocab(m, model_dir) == 0;
             }
         }
-        if (!m->has_ctc && qwen_verbose >= 1) fprintf(stderr, "cohere: no CTC head, streaming trims at quiet points\n");
+        if (!m->has_ctc && qwen_verbose >= 1) qa_log("cohere: no CTC head, streaming trims at quiet points\n");
     }
     float **srcs[3] = {&m->c0_w, &m->c2_w, &m->c5_w}, **dsts[3] = {&m->c0_wt, &m->c2_wt, &m->c5_wt};
     for (int k = 0; k < 3; k++) {
@@ -1221,7 +1221,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
 #ifdef USE_GGML
         int rc = co_gpu_init(m);
         if (rc == -2) { cohere_free(m); return NULL; }
-        if (rc != 0) fprintf(stderr, "qwen_load: no usable GPU, running on the CPU\n");
+        if (rc != 0) qa_log("qwen_load: no usable GPU, running on the CPU\n");
         if (rc == 0 && m->enc_f32) {
             /* the encoder runs on the device: drop the host f32 copies of its matrices */
             co_w_t *top[3] = {&m->c3, &m->c6, &m->pre_out};
@@ -1234,12 +1234,12 @@ void *cohere_load(const char *model_dir, void *safetensors) {
             }
         }
 #else
-        fprintf(stderr, "qwen_load: built without GPU support (make gpu), running on the CPU\n");
+        qa_log("qwen_load: built without GPU support (make gpu), running on the CPU\n");
 #endif
     }
     if (qwen_verbose >= 1)
-        fprintf(stderr, "Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",
-                m->n_layers, m->D, m->enc_f32 ? "f32" : "bf16", m->n_dec, m->Hd, m->vocab);
+        qa_log("Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",
+               m->n_layers, m->D, m->enc_f32 ? "f32" : "bf16", m->n_dec, m->Hd, m->vocab);
     return m;
 }
 
@@ -1283,6 +1283,14 @@ void cohere_free(void *cv) {
 }
 
 /* ---- language ---- */
+
+int cohere_on_gpu(void *co) {
+    return co && ((co_model_t *)co)->gpu != NULL;
+}
+
+int cohere_gpu_failed(void *co) {
+    return co && ((co_model_t *)co)->gpu_failed;
+}
 
 const char *cohere_supported_languages_csv(void) {
     return "Arabic,German,Greek,English,Spanish,French,Italian,Japanese,Korean,Dutch,Polish,Portuguese,"
@@ -1411,6 +1419,7 @@ static int co_banned(const int *seq, int len, int ng, int cand) {
 static int co_pick(co_model_t *m, const float *xrow, int grow, int best, const int *seq, int len,
                    float *logits) {
     int ng = m->no_repeat_ngram;
+    if (m->gpu_failed) return m->tok_eos;
     if (!co_banned(seq, len, ng, best)) return best;
 #ifdef USE_GGML
     if (m->gpu) co_gpu_logits_row(m, grow, logits);
@@ -1430,7 +1439,8 @@ static int co_pick(co_model_t *m, const float *xrow, int grow, int best, const i
 static void co_batch(co_model_t *m, const int *toks, int n, int pos0, float *xo, int *best) {
 #ifdef USE_GGML
     if (m->gpu) {
-        co_gpu_decode(m, toks, n, pos0, best);
+        if (co_gpu_decode(m, toks, n, pos0, best) != 0)
+            for (int i = 0; i < n; i++) best[i] = m->tok_eos;   /* GPU failed: stop */
         return;
     }
 #endif
@@ -1457,6 +1467,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
     int n_out = 0, dp = 0;                      /* dp: draft index expected next */
     int nb_max = CO_MULTI;                      /* adapts to how much of the draft holds */
     while (pending != m->tok_eos && n_out < max_new && len < CO_MAX_LEN) {
+        if (m->cancel && __atomic_load_n(m->cancel, __ATOMIC_RELAXED)) break;
         /* accept the pending token */
         ids[n_out++] = pending;
         seq[len] = pending;
@@ -1641,6 +1652,7 @@ static int co_no_space_lang(const co_model_t *m, const char *joined) {
 
 char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
     co_model_t *m = (co_model_t *)ctx->cohere;
+    m->cancel = &ctx->cancel;
     double t0 = now_ms();
     ctx->perf_encode_ms = ctx->perf_decode_ms = 0;
     ctx->perf_text_tokens = 0;
@@ -1651,6 +1663,7 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
     size_t total = 1;
     for (int c = 0; c < nc; c++) {
         co_emit_t em = {ctx, 0};
+        if (qa_should_stop(ctx)) { texts[c] = strdup(""); continue; }
         if (c > 0 && ctx->token_cb && !(m->lang_code[0] && co_no_space_lang(m, "")))
             ctx->token_cb(" ", ctx->token_cb_userdata);
         float *dh = NULL;
@@ -1667,9 +1680,9 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
             for (int i = 0; i < ncp; i++) {
                 const char *s0 = q;
                 utf8_next(&q);
-                fprintf(stderr, "%.*s@%.2f ", (int)(q - s0), s0, tm[i]);
+                qa_log("%.*s@%.2f ", (int)(q - s0), s0, tm[i]);
             }
-            fprintf(stderr, "\n");
+            qa_log("\n");
             free(tm); free(dh);
         }
         total += strlen(texts[c]) + 1;
@@ -1890,7 +1903,7 @@ static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int fin
         int content = 0;
         for (const char *q = hyp; *q;) if (norm_cp(utf8_next(&q))) content++;
         if (qwen_verbose >= 2)
-            fprintf(stderr, "[cohere stream] density: %d chars, %.1fs speech in %.1fs\n", content, speech, (double)n / QWEN_SAMPLE_RATE);
+            qa_log("[cohere stream] density: %d chars, %.1fs speech in %.1fs\n", content, speech, (double)n / QWEN_SAMPLE_RATE);
         if (speech >= 4.0 && content < 3.0 * speech) {
             int split = quiet_point(x, (int)(0.4 * n), (int)(0.6 * n));
             if (split <= 0) split = n / 2;
@@ -1922,8 +1935,8 @@ static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int fin
             for (const char *r = t1; *r;) if (norm_cp(utf8_next(&r))) c_new++;
             for (const char *r = q; *r;) if (norm_cp(utf8_next(&r))) c_new++;
             if (qwen_verbose >= 2)
-                fprintf(stderr, "[cohere stream] sparse: %d chars for %.1fs speech; halves at %.1fs give %d\n", content,
-                        speech, cut_t, c_new);
+                qa_log("[cohere stream] sparse: %d chars for %.1fs speech; halves at %.1fs give %d\n", content,
+                       speech, cut_t, c_new);
             if (c_new > content * 1.3 + 4) {
                 size_t add = strlen(q);
                 char *nh = (char *)malloc(l1 + add + 1);
@@ -1984,7 +1997,7 @@ static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int fin
             if (l > 0 && l <= hl && memcmp(hyp + hl - l, q, l) == 0) { q = r2; i2 += j; break; }
         }
         if (qwen_verbose >= 2)
-            fprintf(stderr, "[cohere stream] early end at %.2fs of %.2fs: rest decoded \"%s\"\n", hend, nsec, q);
+            qa_log("[cohere stream] early end at %.2fs of %.2fs: rest decoded \"%s\"\n", hend, nsec, q);
         if (!*q) { free(t2); free(tm2); break; }
         size_t add = strlen(q);
         char *nh = (char *)malloc(hl + add + 1);
@@ -2038,8 +2051,8 @@ static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int fin
     if (tm) for (int i = 0; i < ci && i < ncp; i++) if (tm[i] > cap_t) tm[i] = (float)cap_t;
     if (k > 0 && tm && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) st->last_t = b_sec + tm[ci - 1];
     if (qwen_verbose >= 2)
-        fprintf(stderr, "[cohere stream] b=%.1fs n=%.1fs hyp=\"%s\" commit=%zu last_t=%.2f\n", b_sec, n / 16000.0, hyp,
-                k, st->last_t);
+        qa_log("[cohere stream] b=%.1fs n=%.1fs hyp=\"%s\" commit=%zu last_t=%.2f\n", b_sec, n / 16000.0, hyp,
+               k, st->last_t);
     int cut = 0;
     if (!final && tm && (double)n / QWEN_SAMPLE_RATE > CO_TRIM_SEC && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) {
         double e = tm[ci - 1], nb = e - CO_OVERLAP_SEC;
@@ -2057,8 +2070,8 @@ static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int fin
             cut = (int)(nb * QWEN_SAMPLE_RATE);
         }
         if (qwen_verbose >= 2)
-            fprintf(stderr, "[cohere stream] trim: committed ends %.2fs -> cut %.2fs, done=\"%s\"\n", e,
-                    cut / 16000.0, cut ? st->done.s : "");
+            qa_log("[cohere stream] trim: committed ends %.2fs -> cut %.2fs, done=\"%s\"\n", e,
+                   cut / 16000.0, cut ? st->done.s : "");
     }
     #undef CP_AT
     if (co_prof_on > 0) co_prof[P_NORM] += now_ms() - t0;
@@ -2084,8 +2097,8 @@ static int st_trim(co_stream_t *st, const float *x, int n) {
     int ok = head[0] && cost <= 2 + ncp / 5 && (size_t)p < st->done.n + 1;
     if (ok && (size_t)p == st->done.n && cost > 0) ok = 0;  /* may run past what is committed */
     if (qwen_verbose >= 2)
-        fprintf(stderr, "[cohere stream] trim at %.1fs head=\"%s\" cost=%d -> %s\n", c / 16000.0, head, cost,
-                ok ? "cut" : "keep");
+        qa_log("[cohere stream] trim at %.1fs head=\"%s\" cost=%d -> %s\n", c / 16000.0, head, cost,
+               ok ? "cut" : "keep");
     free(head);
     if (!ok) return 0;
     char *left = strdup(st->done.s + p);
@@ -2097,6 +2110,7 @@ static int st_trim(co_stream_t *st, const float *x, int n) {
 char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samples,
                                qwen_live_audio_t *live) {
     co_model_t *m = (co_model_t *)ctx->cohere;
+    m->cancel = &ctx->cancel;
     const char *ev;
     if ((ev = getenv("QUICKASR_COHERE_TRIM")) && *ev) CO_TRIM_SEC = atof(ev);
     if ((ev = getenv("QUICKASR_COHERE_OVERLAP")) && *ev) CO_OVERLAP_SEC = atof(ev);
@@ -2120,6 +2134,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
     int64_t idle_seen = -1;
 
     for (;;) {
+        if (qa_should_stop(ctx)) break;
         int flush = 0;
         if (live) {
             pthread_mutex_lock(&live->mutex);
@@ -2148,6 +2163,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
                 struct timespec ts = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000};
                 pthread_cond_timedwait(&live->cond, &live->mutex, &ts);
             }
+            if (live->abort) { pthread_mutex_unlock(&live->mutex); break; }
             /* mirror new samples */
             int64_t ls = live->sample_offset, ln = live->n_samples;
             if (ls + ln > base + have) {

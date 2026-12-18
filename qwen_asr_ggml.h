@@ -8,18 +8,27 @@
 #include "qwen_asr.h"
 
 #ifdef USE_GGML
-/* Print the ggml GPUs to stdout (--list-devices), marking the one
+/* Once per process: route ggml's log to qa_log, and with GGML_BACKEND_DL
+ * load the backend modules (from this binary's or library's directory). */
+void qa_ggml_setup(void);
+
+/* Print the ggml GPUs to out (--list-devices), marking the one
  * --device gpu picks; with json, as ",{...}" array elements. 0 on success. */
-int qwen_ggml_list_devices(int json);
+int qwen_ggml_list_devices(FILE *out, int json);
 
 /* Upload the loaded decoder weights to the qwen_device GPU. 0 on success,
  * -1 when "gpu" finds none, -2 when no GPU has that name. */
 int qwen_ggml_decoder_init(qwen_ctx_t *ctx);
 void qwen_ggml_decoder_free(qwen_ctx_t *ctx);
 
-/* A GPU computation failed (out of memory, say): print an error and exit(1),
- * rather than go on with a wrong result. */
+/* A GPU computation failed (out of memory, say): report it once and set
+ * ctx->gpu_failed. Every later GPU call then fails at once, and the
+ * transcription returns NULL rather than a wrong result. */
 void qwen_ggml_lost(qwen_ctx_t *ctx);
+
+/* QUICKASR_GPU_FAIL_AT=n (debug): the n-th GPU computation of the process
+ * fails, to test that path. 1 when this one should. */
+int qa_ggml_fail_test(void);
 
 /* Run n embeddings at positions kv_cache_len.. and append them to the device
  * KV cache. With want_logits, the logits of all n rows are kept for

@@ -31,3 +31,16 @@ bench/.venv/
 bench/data/
 bench/streams/
 bench/out/
+
+# make lib / examples / tests
+libquickasr.a
+libquickasr.dylib
+libquickasr.so
+libquickasr.dll.a
+quickasr.dll
+quickasr.pc
+examples/c/transcribe
+tests/sdk_test
+
+# scripts/build-sdk-test.sh output
+dist/

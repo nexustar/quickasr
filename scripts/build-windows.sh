@@ -41,6 +41,11 @@ if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then
     rm -rf "$work"
 fi
 
+# The C library and its test program first (dist/); the CLI build below cleans their outputs
+scripts/build-sdk-test.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" \
+    OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
+    OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a -static"
+
 make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a -static"

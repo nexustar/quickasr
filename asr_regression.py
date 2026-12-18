@@ -635,6 +635,62 @@ def run_regression(
     return 0
 
 
+def run_sdk_regression(
+    samples_root: Path,
+    binary: Path,
+    sdk_binary: Path,
+    model_dir: Path,
+    timeout_s: int,
+    extra_args: Sequence[str],
+) -> int:
+    """C API (quickasr.h): tests/sdk_test passes its checks, and its offline
+    and streaming texts equal the CLI's (-i, and --stdin --stream)."""
+    if not sdk_binary.exists():
+        print(f"{C_BYELLOW}[SKIP sdk-check]{C_RESET} missing {sdk_binary} (make lib && make tests/sdk_test)")
+        return 0
+    failures = 0
+    for name in ("jfk.wav", "test_speech.wav"):
+        wav = samples_root / name
+        if not wav.exists():
+            continue
+        print(f"{C_BCYAN}[.... sdk-check]{C_RESET} {name}...", flush=True)
+        t0 = time.monotonic()
+        cmd = [str(sdk_binary), str(model_dir), str(wav)]
+        device = [a for i, a in enumerate(extra_args) if i > 0 and extra_args[i - 1] == "--device"]
+        if device:
+            cmd.append(device[0])
+        rc, out, err = run_once(cmd, timeout_s)
+        lines = out.splitlines()
+        got = {}
+        for line in lines:
+            for key in ("offline", "stream"):
+                if line.startswith(key + ": "):
+                    got[key] = line[len(key) + 2:].strip()
+        failed_checks = [line for line in lines if line.startswith("FAIL")]
+        want = {
+            "offline": transcribe(binary, model_dir, wav, timeout_s, extra_args),
+            "stream": transcribe_stream_stdin(binary, model_dir, wav, timeout_s, extra_args),
+        }
+        problems = []
+        if rc != 0:
+            problems.append(f"sdk_test exit {rc}: " + "; ".join(failed_checks or [err[-200:]]))
+        for key in ("offline", "stream"):
+            if got.get(key) != want[key].strip():
+                problems.append(f"{key} text differs from the CLI")
+        elapsed = time.monotonic() - t0
+        if problems:
+            print(f"[DONE: {C_RED}FAIL{C_RESET}] sdk-check {name} | " + " | ".join(problems) +
+                  f" | {C_DIM}{fmt_time(elapsed)}{C_RESET}")
+            for key in ("offline", "stream"):
+                if got.get(key) != want[key].strip():
+                    show_text_diff("cli", want[key], "sdk", got.get(key, ""))
+            failures += 1
+        else:
+            print(f"[DONE: {C_GREEN}OK{C_RESET}] sdk-check {name} | checks passed, "
+                  f"offline and stream text equal the CLI | {C_DIM}{fmt_time(elapsed)}{C_RESET}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="quickasr regression suite (reference generation + quality checks)"
@@ -742,6 +798,16 @@ def parse_args() -> argparse.Namespace:
         help="WAV path for stream cache check (repeatable; default uses built-in samples)",
     )
     ap.add_argument(
+        "--sdk-check-only",
+        action="store_true",
+        help="Run only the C API check: tests/sdk_test against the CLI (needs make lib && make tests/sdk_test)",
+    )
+    ap.add_argument(
+        "--sdk-binary",
+        default="./tests/sdk_test",
+        help="Path to the C API test program (default: ./tests/sdk_test)",
+    )
+    ap.add_argument(
         "--segment-min-ratio",
         type=float,
         default=0.80,
@@ -771,6 +837,21 @@ def main() -> int:
     if args.stream_cache_enc_window_sec < 1.0 or args.stream_cache_enc_window_sec > 8.0:
         print("--stream-cache-enc-window-sec must be in [1, 8]", file=sys.stderr)
         return 2
+
+    if args.sdk_check_only:
+        model_dir = Path(args.model_dir).resolve()
+        if not model_dir.exists():
+            print(f"missing model dir: {model_dir}", file=sys.stderr)
+            return 2
+        failures = run_sdk_regression(
+            samples_root=samples_root,
+            binary=binary,
+            sdk_binary=Path(args.sdk_binary).resolve(),
+            model_dir=model_dir,
+            timeout_s=args.timeout_s,
+            extra_args=args.arg,
+        )
+        return 1 if failures else 0
 
     all_wavs = find_wavs(samples_root)
     if not all_wavs:

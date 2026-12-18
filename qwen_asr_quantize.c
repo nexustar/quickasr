@@ -95,12 +95,12 @@ static float *tensor_f32(multi_safetensors_t *ms, const char *name, const safete
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
     if (!t || t->ndim != 2) {
-        fprintf(stderr, "quantize: no 2-D tensor %s\n", name);
+        qa_log("quantize: no 2-D tensor %s\n", name);
         return NULL;
     }
     *out = t;
     float *f = safetensors_get_f32(sf, t);
-    if (!f) fprintf(stderr, "quantize: cannot read %s (only F32 and BF16 are supported)\n", name);
+    if (!f) qa_log("quantize: cannot read %s (only F32 and BF16 are supported)\n", name);
     return f;
 }
 
@@ -178,7 +178,7 @@ static int add_embedding(plan_t *p, multi_safetensors_t *ms, const char *name) {
         return add_item(p, t->name, "BF16", 2, t->ndim, t->shape, safetensors_data(sf, t),
                         t->data_size) ? 0 : -1;
     if (t->dtype != DTYPE_F32) {
-        fprintf(stderr, "quantize: embedding must be F32 or BF16\n");
+        qa_log("quantize: embedding must be F32 or BF16\n");
         return -1;
     }
     size_t n = (size_t)safetensor_numel(t);
@@ -219,7 +219,7 @@ static int build_plan(plan_t *p, multi_safetensors_t *ms, const char *pfx) {
             int elem = 0;
             const char *dt = dtype_name(t->dtype, &elem);
             if (!dt) {
-                fprintf(stderr, "quantize: unsupported dtype in %s\n", t->name);
+                qa_log("quantize: unsupported dtype in %s\n", t->name);
                 return -1;
             }
             if (!add_item(p, t->name, dt, elem, t->ndim, t->shape, safetensors_data(sf, t),
@@ -308,18 +308,18 @@ int qwen_quantize_model(const char *model_dir, const char *out_dir) {
     int mk = mkdir(out_dir, 0755);
 #endif
     if (mk != 0 && errno != EEXIST) {
-        fprintf(stderr, "quantize: cannot create %s\n", out_dir);
+        qa_log("quantize: cannot create %s\n", out_dir);
         return -1;
     }
     struct stat st;
     if (stat(path, &st) == 0) {
-        fprintf(stderr, "quantize: %s already exists\n", path);
+        qa_log("quantize: %s already exists\n", path);
         return -1;
     }
 
     multi_safetensors_t *ms = multi_safetensors_open(model_dir);
     if (!ms) {
-        fprintf(stderr, "quantize: cannot open safetensors in %s\n", model_dir);
+        qa_log("quantize: cannot open safetensors in %s\n", model_dir);
         return -1;
     }
     const char *pfx = multi_safetensors_find(ms, "model.audio_tower.conv2d1.weight", NULL)
@@ -330,16 +330,16 @@ int qwen_quantize_model(const char *model_dir, const char *out_dir) {
     plan_t *p = calloc(1, sizeof(plan_t));
     if (p) p->items = calloc(MAX_ITEMS, sizeof(item_t));
     if (multi_safetensors_find(ms, name, NULL)) {
-        fprintf(stderr, "quantize: %s is already int8\n", model_dir);
+        qa_log("quantize: %s is already int8\n", model_dir);
     } else if (p && p->items && build_plan(p, ms, pfx) == 0) {
         qsort(p->items, (size_t)p->n, sizeof(item_t), cmp_items);
         if (write_model(p, tmp) == 0 && rename(tmp, path) == 0 &&
             copy_side_files(model_dir, out_dir) == 0) {
             rc = 0;
             if (qwen_verbose >= 1)
-                fprintf(stderr, "Wrote %s (%s, %d tensors)\n", path, QWEN_Q8_FORMAT, p->n);
+                qa_log("Wrote %s (%s, %d tensors)\n", path, QWEN_Q8_FORMAT, p->n);
         } else {
-            fprintf(stderr, "quantize: cannot write %s\n", out_dir);
+            qa_log("quantize: cannot write %s\n", out_dir);
             remove(tmp);
         }
     }

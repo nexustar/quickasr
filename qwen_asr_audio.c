@@ -50,7 +50,7 @@ static uint32_t read_u32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] <
 
 float *qwen_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_samples) {
     if (file_size < 44 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) {
-        fprintf(stderr, "parse_wav_buffer: not a valid WAV file\n");
+        qa_log("parse_wav_buffer: not a valid WAV file\n");
         return NULL;
     }
 
@@ -80,8 +80,8 @@ float *qwen_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_s
     }
 
     if (audio_format != 1 || bits_per_sample != 16 || pcm_data == NULL || channels < 1) {
-        fprintf(stderr, "parse_wav_buffer: unsupported format (need 16-bit PCM, got fmt=%d bits=%d)\n",
-                audio_format, bits_per_sample);
+        qa_log("parse_wav_buffer: unsupported format (need 16-bit PCM, got fmt=%d bits=%d)\n",
+               audio_format, bits_per_sample);
         return NULL;
     }
 
@@ -181,7 +181,7 @@ float *qwen_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_s
 float *qwen_load_wav(const char *path, int *out_n_samples) {
     FILE *f = fopen(path, "rb");
     if (!f) {
-        fprintf(stderr, "qwen_load_wav: cannot open %s\n", path);
+        qa_log("qwen_load_wav: cannot open %s\n", path);
         return NULL;
     }
     fseek(f, 0, SEEK_END);
@@ -216,21 +216,21 @@ float *qwen_read_pcm_stdin(int *out_n_samples) {
         size += n;
     }
     if (size < 4) {
-        fprintf(stderr, "qwen_read_pcm_stdin: no data on stdin\n");
+        qa_log("qwen_read_pcm_stdin: no data on stdin\n");
         free(buf); return NULL;
     }
     if (qwen_verbose >= 2)
-        fprintf(stderr, "Read %zu bytes from stdin\n", size);
+        qa_log("Read %zu bytes from stdin\n", size);
     if (memcmp(buf, "RIFF", 4) == 0) {
         if (qwen_verbose >= 2)
-            fprintf(stderr, "Detected WAV format on stdin\n");
+            qa_log("Detected WAV format on stdin\n");
         float *samples = qwen_parse_wav_buffer(buf, size, out_n_samples);
         free(buf);
         return samples;
     }
     /* Raw s16le 16kHz mono */
     if (qwen_verbose >= 2)
-        fprintf(stderr, "Treating stdin as raw s16le 16kHz mono\n");
+        qa_log("Treating stdin as raw s16le 16kHz mono\n");
     int n_frames = (int)(size / 2);
     float *samples = (float *)malloc(n_frames * sizeof(float));
     if (!samples) { free(buf); return NULL; }
@@ -323,7 +323,7 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
     int n_frames_total = (padded_len - n_fft) / HOP_LENGTH + 1;
     int n_frames = n_frames_total - 1; /* drop last frame */
     if (n_frames <= 0) {
-        fprintf(stderr, "qwen_mel_spectrogram: audio too short (%d samples)\n", n_samples);
+        qa_log("qwen_mel_spectrogram: audio too short (%d samples)\n", n_samples);
         free(padded);
         return NULL;
     }
@@ -413,29 +413,52 @@ float *qwen_mel_spectrogram(const float *samples, int n_samples, int *out_frames
 #include <unistd.h>
 #include <errno.h>
 
-/* Append n_new float samples to la->samples under mutex + signal condvar. */
-static void live_audio_append(qwen_live_audio_t *la, const float *data, int n_new) {
-    if (!la || !data || n_new <= 0) return;
+/* Append n_new float samples to la->samples under mutex + signal condvar.
+ * 0 on success, -1 when out of memory. */
+static int live_audio_append(qwen_live_audio_t *la, const float *data, int64_t n_new) {
+    if (!la || !data || n_new <= 0) return 0;
 
     pthread_mutex_lock(&la->mutex);
-    int64_t need = la->n_samples + (int64_t)n_new;
+    int64_t need = la->n_samples + n_new;
     if (need > la->capacity) {
         int64_t new_cap = la->capacity > 0 ? la->capacity : 32000;
         while (new_cap < need) new_cap *= 2;
         if ((uint64_t)new_cap > (uint64_t)(SIZE_MAX / sizeof(float))) {
             pthread_mutex_unlock(&la->mutex);
-            return;
+            return -1;
         }
         float *tmp = (float *)realloc(la->samples, (size_t)new_cap * sizeof(float));
         if (!tmp) {
             pthread_mutex_unlock(&la->mutex);
-            return;
+            return -1;
         }
         la->samples = tmp;
         la->capacity = new_cap;
     }
     memcpy(la->samples + (size_t)la->n_samples, data, (size_t)n_new * sizeof(float));
     la->n_samples += n_new;
+    pthread_cond_signal(&la->cond);
+    pthread_mutex_unlock(&la->mutex);
+    return 0;
+}
+
+qwen_live_audio_t *qa_live_audio_new(void) {
+    qwen_live_audio_t *la = (qwen_live_audio_t *)calloc(1, sizeof(qwen_live_audio_t));
+    if (!la) return NULL;
+    pthread_mutex_init(&la->mutex, NULL);
+    pthread_cond_init(&la->cond, NULL);
+    return la;
+}
+
+int qa_live_audio_push(qwen_live_audio_t *la, const float *samples, int64_t n_samples) {
+    return live_audio_append(la, samples, n_samples);
+}
+
+void qa_live_audio_end(qwen_live_audio_t *la, int abort) {
+    if (!la) return;
+    pthread_mutex_lock(&la->mutex);
+    la->eof = 1;
+    if (abort) la->abort = 1;
     pthread_cond_signal(&la->cond);
     pthread_mutex_unlock(&la->mutex);
 }
@@ -515,7 +538,7 @@ qwen_live_audio_t *qwen_live_audio_start_stdin(void) {
     setvbuf(stdin, NULL, _IONBF, 0);
     size_t hdr_read = fread(header, 1, sizeof(header), stdin);
     if (hdr_read < 4) {
-        fprintf(stderr, "qwen_live_audio_start_stdin: no data on stdin\n");
+        qa_log("qwen_live_audio_start_stdin: no data on stdin\n");
         return NULL;
     }
 
@@ -553,43 +576,41 @@ qwen_live_audio_t *qwen_live_audio_start_stdin(void) {
         }
 
         if (wav_format != 1 || wav_bits != 16 || wav_channels < 1) {
-            fprintf(stderr, "qwen_live_audio_start_stdin: unsupported WAV format "
-                    "(need 16-bit PCM, got fmt=%d bits=%d)\n", wav_format, wav_bits);
+            qa_log("qwen_live_audio_start_stdin: unsupported WAV format "
+                   "(need 16-bit PCM, got fmt=%d bits=%d)\n", wav_format, wav_bits);
             return NULL;
         }
         if (wav_sample_rate != SAMPLE_RATE) {
-            fprintf(stderr, "qwen_live_audio_start_stdin: WAV sample rate is %d Hz, "
-                    "but live streaming requires 16000 Hz.\n"
-                    "  Hint: pipe through ffmpeg first:\n"
-                    "    ... | ffmpeg -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 | "
-                    "./qwen_asr --stdin --stream\n", wav_sample_rate);
+            qa_log("qwen_live_audio_start_stdin: WAV sample rate is %d Hz, "
+                   "but live streaming requires 16000 Hz.\n"
+                   "  Hint: pipe through ffmpeg first:\n"
+                   "    ... | ffmpeg -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 | "
+                   "./qwen_asr --stdin --stream\n", wav_sample_rate);
             return NULL;
         }
         if (wav_channels != 1) {
-            fprintf(stderr, "qwen_live_audio_start_stdin: WAV has %d channels, "
-                    "but live streaming requires mono.\n"
-                    "  Hint: pipe through ffmpeg first:\n"
-                    "    ... | ffmpeg -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 | "
-                    "./qwen_asr --stdin --stream\n", wav_channels);
+            qa_log("qwen_live_audio_start_stdin: WAV has %d channels, "
+                   "but live streaming requires mono.\n"
+                   "  Hint: pipe through ffmpeg first:\n"
+                   "    ... | ffmpeg -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 | "
+                   "./qwen_asr --stdin --stream\n", wav_channels);
             return NULL;
         }
         if (data_chunk_offset == 0) {
-            fprintf(stderr, "qwen_live_audio_start_stdin: WAV data chunk not found in header\n");
+            qa_log("qwen_live_audio_start_stdin: WAV data chunk not found in header\n");
             return NULL;
         }
         if (qwen_verbose >= 2)
-            fprintf(stderr, "Live stdin: WAV detected (%d Hz, %d-bit, %d ch, data=%d bytes)\n",
-                    wav_sample_rate, wav_bits, wav_channels, data_chunk_size);
+            qa_log("Live stdin: WAV detected (%d Hz, %d-bit, %d ch, data=%d bytes)\n",
+                   wav_sample_rate, wav_bits, wav_channels, data_chunk_size);
     } else {
         if (qwen_verbose >= 2)
-            fprintf(stderr, "Live stdin: treating as raw s16le 16kHz mono\n");
+            qa_log("Live stdin: treating as raw s16le 16kHz mono\n");
     }
 
     /* Allocate live audio context */
-    qwen_live_audio_t *la = (qwen_live_audio_t *)calloc(1, sizeof(qwen_live_audio_t));
+    qwen_live_audio_t *la = qa_live_audio_new();
     if (!la) return NULL;
-    pthread_mutex_init(&la->mutex, NULL);
-    pthread_cond_init(&la->cond, NULL);
 
     /* Convert and append any PCM data already read in the header buffer */
     if (is_wav && pcm_in_header > 0) {
@@ -610,7 +631,7 @@ qwen_live_audio_t *qwen_live_audio_start_stdin(void) {
     rctx->data_remaining = is_wav ? (data_chunk_size - (int)pcm_in_header) : -1;
 
     if (pthread_create(&la->thread, NULL, live_reader_thread, rctx) != 0) {
-        fprintf(stderr, "qwen_live_audio_start_stdin: failed to create reader thread\n");
+        qa_log("qwen_live_audio_start_stdin: failed to create reader thread\n");
         free(rctx);
         qwen_live_audio_free(la);
         return NULL;

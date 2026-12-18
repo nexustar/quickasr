@@ -144,44 +144,12 @@ Per sample, the tool reports two distances:
 
 ## C API
 
-The library exposes a simple callback-based API:
+`quickasr.h` (`make lib`) is the public, stable C API; see [c-api.md](c-api.md).
+The release workflow builds it on every platform (`scripts/build-sdk-test.sh`, called by
+`scripts/build-<os>.sh` before the CLI build) and runs `tests/sdk_test` against each
+shared library; the library itself is not published. The
+`qwen_*` functions of `qwen_asr.h` are internal and change without notice.
 
-**Offline transcription:**
-
-```c
-#include "qwen_asr.h"
-
-qwen_ctx_t *ctx = qwen_load("qwen3-asr-0.6b");
-
-/* Optional: set a callback to receive tokens as they are decoded */
-qwen_set_token_callback(ctx, my_token_handler, userdata);
-
-/* Optional: force language or set system prompt */
-qwen_set_force_language(ctx, "Italian");
-qwen_set_prompt(ctx, "Preserve spelling: PostgreSQL, Redis");
-
-/* Transcribe — returns malloc'd string */
-char *text = qwen_transcribe(ctx, "audio.wav");
-printf("%s\n", text);
-free(text);
-
-/* Or from raw samples */
-char *text2 = qwen_transcribe_audio(ctx, samples, n_samples);
-
-qwen_free(ctx);
-```
-
-**Streaming transcription:**
-
-```c
-/* Load audio first */
-float *samples = qwen_load_wav("long_audio.wav", &n_samples);
-
-/* Stream-transcribe with prefix rollback */
-qwen_set_token_callback(ctx, my_token_handler, userdata);
-char *text = qwen_transcribe_stream(ctx, samples, n_samples);
-free(text);
-free(samples);
-```
-
-Tokens are emitted via the callback as they become "fixed" (past the rollback window). The returned string contains the full concatenated text.
+`./asr_regression.py --sdk-check-only --model-dir <dir>` (after `make lib && make
+tests/sdk_test`) runs `tests/sdk_test` and checks that its offline and streaming texts
+equal the CLI's (`-i`, `--stdin --stream`).

@@ -4,6 +4,7 @@
  */
 
 #include "qwen_asr_safetensors.h"
+#include "quickasr_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -406,7 +407,7 @@ multi_safetensors_t *multi_safetensors_open(const char *model_dir) {
     closedir(dir);
 
     if (n_shards == 0) {
-        fprintf(stderr, "multi_safetensors_open: no safetensors files in %s\n", model_dir);
+        qa_log("multi_safetensors_open: no safetensors files in %s\n", model_dir);
         free(ms);
         return NULL;
     }
@@ -419,7 +420,7 @@ multi_safetensors_t *multi_safetensors_open(const char *model_dir) {
         snprintf(path, sizeof(path), "%s/%s", model_dir, shard_names[i]);
         ms->shards[i] = safetensors_open(path);
         if (!ms->shards[i]) {
-            fprintf(stderr, "multi_safetensors_open: failed to open %s\n", path);
+            qa_log("multi_safetensors_open: failed to open %s\n", path);
             multi_safetensors_close(ms);
             return NULL;
         }

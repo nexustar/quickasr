@@ -20,7 +20,8 @@ Primary target is CPU inference (BLAS + architecture-specific SIMD paths);
 
 When docs and code disagree, trust these files first:
 - CLI behavior and options: `main.c`
-- Public API and runtime state: `qwen_asr.h`
+- Public C API: `quickasr.h` (see `docs/c-api.md`)
+- Internal API and runtime state: `qwen_asr.h`
 - Offline + segmented + streaming orchestration: `qwen_asr.c`
 - Encoder math + load path: `qwen_asr_encoder.c`
 - Decoder math + KV cache path: `qwen_asr_decoder.c`
@@ -85,6 +86,10 @@ From `qwen_load()` and CLI:
 
 - `main.c`
   - CLI parsing, defaults, reporting, callback wiring
+- `quickasr.h` / `quickasr_api.c`
+  - public C API (`make lib`), checked by `tests/sdk_test.c`
+- `quickasr_log.c`
+  - `qa_log()`: use it instead of `fprintf(stderr, ...)` in the library
 - `qwen_asr.c`
   - high-level transcription flows
   - segmented logic + optional past-text cleanup path
@@ -165,6 +170,7 @@ Focused checks:
 ./asr_regression.py --segment-check-only --binary ./quickasr --model-dir qwen3-asr-1.7b
 ./asr_regression.py --stream-check-only --binary ./quickasr --model-dir qwen3-asr-1.7b
 ./asr_regression.py --stream-cache-check-only --binary ./quickasr --stream-cache-model-dir qwen3-asr-0.6b
+./asr_regression.py --sdk-check-only --binary ./quickasr --model-dir qwen3-asr-0.6b
 ```
 
 Notes:
@@ -209,6 +215,7 @@ Debug/env switch:
 - `QWEN_STREAM_NO_LANG_UPDATE=1` keeps the language header the model first wrote (debug/A-B only)
 - `QWEN_STREAM_NO_LONG_LOOP=1` leaves loops of 33-96 tokens to the other checks (debug/A-B only)
 - `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
+- `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a one-pass draft (debug/regression only; output is identical either way)
 
 ## Cohere Models
@@ -272,6 +279,11 @@ Audio: <audio_s> s processed in <infer_s> s (<x>x realtime)
 
 `encoding` = mel + encoder time
 `decoding` = decoder prefill + autoregressive decode
+
+## Naming
+
+`qwen_*` is the pre-fork name, kept in old code. New code: `quickasr_*` for the public
+API, `qa_*` internally, `quickasr_*.c` files, `QUICKASR_*` env vars.
 
 ## Kernel/Optimization Rules
 

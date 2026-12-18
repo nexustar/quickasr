@@ -262,6 +262,10 @@ typedef struct {
     int n_force_prompt_tokens;
     int prompt_tokens_ready;       /* cache valid flag */
 
+    /* Stop conditions, checked by the decode and stream loops */
+    int cancel;                    /* qa_cancel() from another thread: stop now */
+    int gpu_failed;                /* a GPU computation failed (qwen_ggml_lost) */
+
     /* Per-run performance stats (populated by last transcription call) */
     double perf_total_ms;          /* end-to-end inference time in milliseconds */
     int perf_text_tokens;          /* emitted text tokens (after <asr_text>) */
@@ -281,6 +285,7 @@ typedef struct {
     int64_t n_samples;          /* number of valid samples in buffer */
     int64_t capacity;           /* allocated capacity (in samples) */
     int eof;
+    int abort;                  /* stop streaming now, without decoding the rest */
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     pthread_t thread;
@@ -301,6 +306,20 @@ int qwen_quantize_model(const char *model_dir, const char *out_dir);
 
 /* Free all resources */
 void qwen_free(qwen_ctx_t *ctx);
+
+/* Stop the transcription or stream running on ctx (from another thread):
+ * it returns NULL soon, after the step in progress. qa_cancel_reset()
+ * before the next one. */
+void qa_cancel(qwen_ctx_t *ctx);
+void qa_cancel_reset(qwen_ctx_t *ctx);
+int qa_cancelled(qwen_ctx_t *ctx);
+
+/* A GPU computation failed: the model's GPU state is unusable, and every
+ * transcription returns NULL. Free the model and load it again. */
+int qa_gpu_failed(qwen_ctx_t *ctx);
+
+/* Either of the two: loops stop. */
+int qa_should_stop(qwen_ctx_t *ctx);
 
 /* Set a callback to receive each decoded token as it's generated.
  * Set cb=NULL to disable. The callback is invoked during transcription. */
@@ -375,9 +394,9 @@ extern int qwen_verbose;
  * --list-devices (e.g. "Vulkan1"); qwen_load() fails if none has it. */
 extern const char *qwen_device;
 
-/* --list-devices: print the devices --device accepts to stdout, as text or,
+/* --list-devices: print the devices --device accepts to out, as text or,
  * with json, one JSON array. */
-int qwen_list_devices(int json);
+int qwen_list_devices(FILE *out, int json);
 
 /* Monitor mode: show inline Unicode symbols on stderr for streaming diagnostics.
  * Symbols: ▶ encoder  · prefill  ▪ decode  ▸ slow decode  ⟳ window eviction */

@@ -698,8 +698,8 @@ static qwen_tokenizer_t *load_vocab_json(const char *model_dir) {
 
     snprintf(path, sizeof(path), "%s/merges.txt", model_dir);
     if (load_merges_map(tok, path) != 0 && qwen_verbose >= 2) {
-        fprintf(stderr, "Tokenizer: merges not loaded from %s (encoding falls back to byte-level)\n",
-                path);
+        qa_log("Tokenizer: merges not loaded from %s (encoding falls back to byte-level)\n",
+               path);
     }
     return tok;
 }
@@ -713,21 +713,21 @@ static qwen_tokenizer_t *load_tokenizer_json(const char *model_dir) {
 
     const char *model = json;
     if (find_json_key(&model, "model") != 0) {
-        fprintf(stderr, "qwen_tokenizer_load: no \"model\" in %s\n", path);
+        qa_log("qwen_tokenizer_load: no \"model\" in %s\n", path);
         free(json);
         return NULL;
     }
     const char *vocab = model, *merges = model;
     if (find_json_key(&vocab, "vocab") != 0) {
-        fprintf(stderr, "qwen_tokenizer_load: no \"model.vocab\" in %s\n", path);
+        qa_log("qwen_tokenizer_load: no \"model.vocab\" in %s\n", path);
         free(json);
         return NULL;
     }
     qwen_tokenizer_t *tok = tokenizer_from_vocab(vocab);
     if (tok && (find_json_key(&merges, "merges") != 0 ||
                 load_merges_array(tok, merges) != 0) && qwen_verbose >= 2) {
-        fprintf(stderr, "Tokenizer: merges not loaded from %s (encoding falls back to byte-level)\n",
-                path);
+        qa_log("Tokenizer: merges not loaded from %s (encoding falls back to byte-level)\n",
+               path);
     }
     free(json);
     return tok;
@@ -751,7 +751,7 @@ qwen_tokenizer_t *qwen_tokenizer_load(const char *model_dir) {
         fclose(f);
         return load_tokenizer_json(model_dir);
     }
-    fprintf(stderr, "qwen_tokenizer_load: no vocab.json or tokenizer.json in %s\n", model_dir);
+    qa_log("qwen_tokenizer_load: no vocab.json or tokenizer.json in %s\n", model_dir);
     return NULL;
 }
 

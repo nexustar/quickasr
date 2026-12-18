@@ -1,0 +1,137 @@
+# C API (libquickasr)
+
+`quickasr.h` is the public C API: load a model, transcribe audio offline, or stream
+it live. It is the base for the language bindings (Node, Go, Rust). Handles are
+opaque and option structs carry their size, so programs keep working with newer
+libraries of the same `QUICKASR_API_VERSION`.
+
+The `qwen_*` functions in `qwen_asr.h` are internal; they change without notice.
+
+## Building
+
+```bash
+make lib          # libquickasr.a + libquickasr.dylib/.so/quickasr.dll (and the CLI), BLAS backend
+make gpu-lib      # the same with --device gpu (Metal on macOS, Vulkan elsewhere)
+make install PREFIX=/usr/local   # quickasr.h, the libraries, lib/pkgconfig/quickasr.pc
+```
+
+On Linux and Windows a `gpu-lib` build loads its GPU backend from the libggml files
+`make` copies next to it, looking in the library's own directory: ship them together.
+
+The shared library exports only the `quickasr_*` functions. A static link also needs
+the backend libraries, listed in `quickasr.pc` (`Libs.private`):
+
+```bash
+cc app.c $(pkg-config --cflags quickasr) -lquickasr                  # shared
+cc app.c $(pkg-config --cflags --static --libs quickasr) -static ... # static
+```
+
+On Windows, define `QUICKASR_STATIC` when linking the static library (the header
+otherwise declares the functions `dllimport`). On macOS, name `libquickasr.a` by path
+for a static link: with the dylib in the same directory, `-lquickasr` takes the dylib.
+
+`make examples` builds `examples/c/transcribe.c`; `make sdk-test MODEL=<dir>` runs the
+API checks in `tests/sdk_test.c`.
+
+## Offline
+
+```c
+#include "quickasr.h"
+
+float *audio; size_t n;
+quickasr_read_wav("audio.wav", &audio, &n);           /* any rate/channels -> 16 kHz mono */
+
+quickasr_model *model;
+if (quickasr_model_load("qwen3-asr-0.6b", NULL, &model) != QUICKASR_OK) {
+    fprintf(stderr, "%s\n", quickasr_last_error());
+    return 1;
+}
+
+quickasr_transcribe_params p;
+quickasr_transcribe_params_init(&p, sizeof p);
+p.language = "English";                                /* optional */
+
+char *text;
+quickasr_transcribe(model, audio, n, &p, &text);
+puts(text);
+quickasr_free(text);
+quickasr_free(audio);
+quickasr_model_free(model);
+```
+
+## Streaming
+
+Push audio (16 kHz mono, float or int16) as it arrives; read updates with
+`quickasr_stream_next`. Decoding runs on a thread of the stream, so pushing never
+waits, and no callback crosses into the caller: a binding reads updates from
+whatever thread suits it.
+
+```c
+quickasr_stream *s;
+quickasr_stream_start(model, NULL, &s);                /* NULL: default options */
+
+/* audio thread */
+quickasr_stream_push_s16(s, pcm, n_samples);
+...
+quickasr_stream_finish(s);                             /* end of input */
+
+/* reader thread */
+const char *commit, *tail;
+int rc;
+while ((rc = quickasr_stream_next(s, -1, &commit, &tail)) == QUICKASR_OK) {
+    append_final(commit);     /* new final text, never revised */
+    show_provisional(tail);   /* replaces the previous tail */
+}
+/* rc == QUICKASR_END, or QUICKASR_ERR_FAILED (quickasr_last_error says why) */
+quickasr_stream_free(s);
+```
+
+An update is the same pair as a `--stream-json` line. Updates not read yet are merged
+(commits joined, latest tail), so a slow reader loses nothing. `timeout_ms` 0 polls,
+a positive value waits at most that long (`QUICKASR_TIMEOUT`).
+
+The stream behaves like `--stdin --stream`: silence skipping on, idle flush after
+800 ms without audio, pause reset after 3 s, speech gate 0.5 with a language. Each
+is an option in `quickasr_stream_params`. `quickasr_stream_cancel` stops after the
+step in progress, dropping text not committed yet.
+
+## Cancelling
+
+`quickasr_model_cancel(model)`, from any thread, stops what runs on the model:
+`quickasr_transcribe` returns `QUICKASR_ERR_CANCELLED`, a stream ends as with
+`quickasr_stream_cancel`. It takes effect within one encoder layer, decoder layer
+or decoder step: 0.3 s at most for 3 min of audio on the CPU (the mel spectrogram,
+done first, cannot be stopped). It does nothing when nothing runs.
+
+## Logging
+
+The library reports to stderr: errors, and with `quickasr_set_log_level(1)` or `(2)`
+info and debug detail. `quickasr_set_log_callback(fn, userdata)` sends it to `fn`
+instead, one line at a time without the newline. Calls come from library threads,
+never two at once; `fn` must not call into the library. A failing call's
+`quickasr_last_error()` includes the last line the library logged about it
+(`cannot load a model from x: qwen_load: cannot open safetensors in x`).
+
+## GPU failures
+
+If a GPU computation fails (out of GPU memory, usually), the call fails with
+`QUICKASR_ERR_FAILED`, and so does every later call on that model, at once: its GPU
+state cannot be trusted. Free the model and load it again, or load it on the CPU. The
+process goes on; other models are not affected. `QUICKASR_GPU_FAIL_AT=n` (debug) makes
+the n-th GPU computation of the process fail, to test this path.
+
+## Rules
+
+- **One inference at a time per process.** The runtime's thread pool and scratch
+  buffers are process-wide, so a transcription or stream started while another runs
+  (on any model) fails with `QUICKASR_ERR_BUSY`. A stream holds the process until
+  it ends (finish and the last update, or cancel). Load models while idle too.
+- **Threads.** All functions on one stream may be called from different threads,
+  except `quickasr_stream_free`; `next` has one reader at a time.
+  `quickasr_transcribe` blocks; bindings call it off their main thread.
+- **Options.** Call `*_params_init(&p, sizeof p)` first; it sets the defaults and
+  `struct_size`. `NULL` options mean the defaults.
+- **Memory.** Free what the library returns with `quickasr_free`; strings from
+  `stream_next` and `stream_text` belong to the stream.
+- **Errors.** Negative `quickasr_status`; `quickasr_last_error()` has the message
+  (per thread).

@@ -27,7 +27,7 @@ static float *load_f32(multi_safetensors_t *ms, const char *name) {
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
     if (!t) {
-        fprintf(stderr, "decoder: weight not found: %s\n", name);
+        qa_log("decoder: weight not found: %s\n", name);
         return NULL;
     }
     return safetensors_get_f32(sf, t);
@@ -37,7 +37,7 @@ static uint16_t *load_bf16_direct(multi_safetensors_t *ms, const char *name) {
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
     if (!t) {
-        fprintf(stderr, "decoder: weight not found: %s\n", name);
+        qa_log("decoder: weight not found: %s\n", name);
         return NULL;
     }
     return safetensors_get_bf16_direct(sf, t);
@@ -48,29 +48,29 @@ static int load_q8(multi_safetensors_t *ms, const char *base, int rows, int cols
     char name[512];
     safetensors_file_t *sf = NULL;
     if (snprintf(name, sizeof(name), "%s.q8", base) >= (int)sizeof(name)) {
-        fprintf(stderr, "decoder: weight name too long: %s\n", base);
+        qa_log("decoder: weight name too long: %s\n", base);
         return -1;
     }
     const safetensor_t *qs = multi_safetensors_find(ms, name, &sf);
     if (!qs || qs->dtype != DTYPE_I8 || qs->ndim != 2 ||
         qs->shape[0] != rows || qs->shape[1] != cols) {
-        fprintf(stderr, "decoder: bad int8 weight %s\n", name);
+        qa_log("decoder: bad int8 weight %s\n", name);
         return -1;
     }
     w->qs = (const int8_t *)safetensors_data(sf, qs);
     if (snprintf(name, sizeof(name), "%s.q8d", base) >= (int)sizeof(name)) {
-        fprintf(stderr, "decoder: weight name too long: %s\n", base);
+        qa_log("decoder: weight name too long: %s\n", base);
         return -1;
     }
     const safetensor_t *d = multi_safetensors_find(ms, name, &sf);
     if (!d || d->dtype != DTYPE_F32 || d->ndim != 2 || d->shape[0] != rows ||
         d->shape[1] != cols / QWEN_Q8_BLOCK) {
-        fprintf(stderr, "decoder: bad int8 scales %s\n", name);
+        qa_log("decoder: bad int8 scales %s\n", name);
         return -1;
     }
     w->d = (const float *)safetensors_data(sf, d);
     if ((uintptr_t)w->d % sizeof(float)) {
-        fprintf(stderr, "decoder: unaligned int8 scales %s\n", name);
+        qa_log("decoder: unaligned int8 scales %s\n", name);
         return -1;
     }
     w->rows = rows;
@@ -112,7 +112,7 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
     int q8 = multi_safetensors_find(ms, name, &q8_sf) != NULL;
     if (q8) {
         if (!strstr(q8_sf->header_json, "\"quickasr_format\":\"" QWEN_Q8_FORMAT "\"")) {
-            fprintf(stderr, "decoder: unsupported int8 model format, need %s\n", QWEN_Q8_FORMAT);
+            qa_log("decoder: unsupported int8 model format, need %s\n", QWEN_Q8_FORMAT);
             return -1;
         }
     }
@@ -169,7 +169,7 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
         if (!l->wq_weight_bf16 || !l->wk_weight_bf16 ||
             !l->wv_weight_bf16 || !l->wo_weight_bf16 ||
             !l->gate_weight_bf16 || !l->up_weight_bf16 || !l->down_weight_bf16) {
-            fprintf(stderr, "decoder: failed to load layer %d\n", i);
+            qa_log("decoder: failed to load layer %d\n", i);
             return -1;
         }
 
@@ -401,6 +401,9 @@ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_le
     float scale = 1.0f / sqrtf((float)head_dim);
 
     for (int layer = 0; layer < cfg->dec_layers; layer++) {
+        /* A long prefill takes seconds: give up between layers on a cancel
+         * (the cache length stays as it was; the caller stops too) */
+        if (qa_cancelled(ctx)) return;
         qwen_dec_layer_t *l = &dec->layers[layer];
 
         /* Input RMSNorm */
@@ -735,8 +738,10 @@ void qwen_decoder_select_batch_row(int i) {
 /* The most likely next token other than `excl`, for the step just run. */
 int qwen_decoder_next_excluding(qwen_ctx_t *ctx, int excl) {
 #ifdef USE_GGML
-    if (ctx->ggml_dec)
+    if (ctx->ggml_dec) {
+        if (ctx->gpu_failed) return QWEN_TOKEN_IM_END;
         return argmax_excl(qwen_ggml_logits(ctx, ggml_row), ctx->config.vocab_size, excl);
+    }
 #endif
     if (!decoder_last_x) return excl;
     return qwen_argmax_matvec_bf16_excl(decoder_last_x, ctx->decoder.tok_embeddings_bf16,
