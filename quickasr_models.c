@@ -1,0 +1,337 @@
+/*
+ * quickasr_models.c - model names, the model cache, and downloading (CLI)
+ */
+
+#include "quickasr_models.h"
+#include "quickasr_log.h"
+#include "quickasr_proc.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#define SEP "\\"
+#define mkdir_one(p) _mkdir(p)
+#define getpid_ _getpid
+#else
+#include <signal.h>
+#include <unistd.h>
+#define SEP "/"
+#define mkdir_one(p) mkdir((p), 0755)
+#define getpid_ getpid
+#endif
+
+typedef struct {
+    const char *name, *alias;   /* -m names */
+    const char *repo;           /* Hugging Face repository */
+    const char *dir;            /* directory in the cache */
+    const char *desc, *note;
+    double gb;
+    const char *const *files;
+} model_t;
+
+static const char *const FILES_ONE[] = {
+    "config.json", "generation_config.json", "vocab.json", "merges.txt", "model.safetensors", NULL};
+static const char *const FILES_TWO[] = {
+    "config.json", "generation_config.json", "vocab.json", "merges.txt",
+    "model.safetensors.index.json", "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors", NULL};
+static const char *const FILES_COHERE[] = {
+    "config.json", "generation_config.json", "processor_config.json", "special_tokens_map.json",
+    "tokenizer.json", "tokenizer_config.json", "alignment_tokenizer/tokenizer.json",
+    "alignment_tokenizer/tokenizer_config.json", "model.safetensors", NULL};
+
+static const model_t MODELS[] = {
+    {"0.6b", "small", "quickasr/Qwen3-ASR-0.6B-q8", "qwen3-asr-0.6b-q8", "Qwen3-ASR-0.6B int8", "", 1.2, FILES_ONE},
+    {"1.7b", "large", "quickasr/Qwen3-ASR-1.7B-q8", "qwen3-asr-1.7b-q8", "Qwen3-ASR-1.7B int8",
+     "more accurate, about half as fast", 2.8, FILES_ONE},
+    {"0.6b-bf16", NULL, "Qwen/Qwen3-ASR-0.6B", "qwen3-asr-0.6b", "Qwen3-ASR-0.6B", "original bf16 weights", 1.9, FILES_ONE},
+    {"1.7b-bf16", NULL, "Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "Qwen3-ASR-1.7B", "original bf16 weights", 4.7, FILES_TWO},
+    {"cohere-nano", NULL, "CohereLabs/cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano",
+     "Cohere Transcribe 2 Nano", "14 languages, fast, splits long audio itself", 0.9, FILES_COHERE},
+    {"cohere", "cohere-2b", "CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0",
+     "Cohere Transcribe 2 (2B)", "for a GPU: slow on the CPU", 4.3, FILES_COHERE},
+};
+#define N_MODELS ((int)(sizeof(MODELS) / sizeof(MODELS[0])))
+
+const char *qa_model_names(void) {
+    return "0.6b (default), 1.7b, 0.6b-bf16, 1.7b-bf16, cohere-nano, cohere (small = 0.6b, large = 1.7b)";
+}
+
+static const model_t *find_model(const char *name) {
+    for (int i = 0; i < N_MODELS; i++)
+        if (strcasecmp(name, MODELS[i].name) == 0 || (MODELS[i].alias && strcasecmp(name, MODELS[i].alias) == 0))
+            return &MODELS[i];
+    return NULL;
+}
+
+static int is_dir(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int is_file(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* <cache>/models */
+static int models_root(char *out, size_t cap) {
+    const char *e = getenv("QUICKASR_CACHE");
+    int n;
+    if (e && *e) {
+        n = snprintf(out, cap, "%s" SEP "models", e);
+    } else {
+#ifdef _WIN32
+        e = getenv("LOCALAPPDATA");
+        if (!e || !*e) return -1;
+        n = snprintf(out, cap, "%s\\quickasr\\models", e);
+#else
+        const char *x = getenv("XDG_CACHE_HOME");
+        if (x && *x) {
+            n = snprintf(out, cap, "%s/quickasr/models", x);
+        } else {
+            e = getenv("HOME");
+            if (!e || !*e) return -1;
+            n = snprintf(out, cap, "%s/.cache/quickasr/models", e);
+        }
+#endif
+    }
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+static int mkdirs(const char *path) {
+    char p[4096];
+    if (snprintf(p, sizeof(p), "%s", path) >= (int)sizeof(p)) return -1;
+    for (char *s = p + 1; *s; s++) {
+        if ((*s == '/' || *s == '\\') && s[-1] != ':') {
+            char c = *s;
+            *s = '\0';
+            if (!is_dir(p) && mkdir_one(p) != 0 && errno != EEXIST) return -1;
+            *s = c;
+        }
+    }
+    return is_dir(p) || mkdir_one(p) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static int complete(const model_t *m, const char *dir) {
+    char p[4096];
+    for (int i = 0; m->files[i]; i++) {
+        snprintf(p, sizeof(p), "%s" SEP "%s", dir, m->files[i]);
+        if (!is_file(p)) return 0;
+    }
+    return 1;
+}
+
+static void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static int pid_alive(long pid) {
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    int alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
+/* One download of a model at a time: the lock file holds the pid. A lock
+ * whose process is gone (killed mid-download) is taken over. */
+static int lock_take(const char *path, int verbose) {
+    int told = 0;
+    for (;;) {
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd >= 0) {
+            char b[32];
+            int n = snprintf(b, sizeof(b), "%ld\n", (long)getpid_());
+            if (write(fd, b, (unsigned)n) != n) { /* the pid is only a hint */ }
+            close(fd);
+            return 0;
+        }
+        if (errno != EEXIST) {
+            qa_log("cannot create %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+        long pid = 0;
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%ld", &pid) != 1) pid = 0;
+            fclose(f);
+        }
+        struct stat st;
+        int fresh = stat(path, &st) == 0 && time(NULL) - st.st_mtime < 10;
+        if (pid > 0 ? !pid_alive(pid) : !fresh) {
+            remove(path);
+            continue;
+        }
+        if (verbose && !told) {
+            qa_log("Waiting for another quickasr (process %ld) that is downloading this model...\n", pid);
+            told = 1;
+        }
+        sleep_ms(1000);
+    }
+}
+
+/* curl url -> dest, through dest.part (resumed when a run was cut short). */
+static int fetch(const char *url, const char *dest, int verbose) {
+    char part[4400];
+    snprintf(part, sizeof(part), "%s.part", dest);
+#ifdef _WIN32
+    int tty = verbose && _isatty(_fileno(stderr));
+#else
+    int tty = verbose && isatty(fileno(stderr));
+#endif
+    for (int attempt = 0; attempt < 2; attempt++) {
+        const char *argv[16];
+        int k = 0;
+        argv[k++] = "curl";
+        argv[k++] = "-fL";
+        argv[k++] = "--retry";
+        argv[k++] = "3";
+        argv[k++] = "--retry-delay";
+        argv[k++] = "2";
+        if (attempt == 0) { argv[k++] = "-C"; argv[k++] = "-"; }
+        argv[k++] = tty ? "--progress-bar" : "-sS";
+        argv[k++] = "-o";
+        argv[k++] = part;
+        argv[k++] = url;
+        argv[k] = NULL;
+        int rc = qa_run(argv, NULL, NULL, 0);
+        if (rc == QA_RUN_NOT_FOUND || rc == 127) return QA_RUN_NOT_FOUND;
+        if (rc == 0) {
+            remove(dest);
+            if (rename(part, dest) != 0) {
+                qa_log("cannot rename %s: %s\n", part, strerror(errno));
+                return -1;
+            }
+            return 0;
+        }
+        /* 22: HTTP error (416 when the part is already whole), 33: range not
+         * served: start over once */
+        if ((rc == 22 || rc == 33) && attempt == 0 && is_file(part)) {
+            remove(part);
+            continue;
+        }
+        qa_log("downloading %s failed (curl exit status %d). Check the connection; to use a "
+               "Hugging Face mirror, set HF_ENDPOINT (e.g. https://hf-mirror.com).\n", url, rc);
+        return -1;
+    }
+    return -1;
+}
+
+static int download(const model_t *m, const char *dir, int verbose) {
+    if (mkdirs(dir) != 0) {
+        qa_log("cannot create %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    char lock[4200];
+    snprintf(lock, sizeof(lock), "%s" SEP ".download.lock", dir);
+    if (lock_take(lock, verbose) != 0) return -1;
+
+    const char *ep = getenv("HF_ENDPOINT");
+    char endpoint[512];
+    snprintf(endpoint, sizeof(endpoint), "%s", ep && *ep ? ep : "https://huggingface.co");
+    size_t el = strlen(endpoint);
+    while (el > 0 && endpoint[el - 1] == '/') endpoint[--el] = '\0';
+
+    int rc = 0, announced = 0;
+    for (int i = 0; m->files[i] && rc == 0; i++) {
+        char dest[4200], url[1024];
+        snprintf(dest, sizeof(dest), "%s" SEP "%s", dir, m->files[i]);
+        if (is_file(dest)) continue;   /* earlier run, or the process we waited for */
+        if (verbose && !announced) {
+            qa_log("Downloading model %s (%s, %.1f GB) to %s - first use only\n", m->name, m->desc, m->gb, dir);
+            announced = 1;
+        }
+        if (verbose) qa_log("  %s\n", m->files[i]);
+        /* files in a subdirectory (alignment_tokenizer/...) */
+        const char *slash = strrchr(m->files[i], '/');
+        if (slash) {
+            char sub[4200];
+            snprintf(sub, sizeof(sub), "%s" SEP "%.*s", dir, (int)(slash - m->files[i]), m->files[i]);
+            if (mkdirs(sub) != 0) {
+                qa_log("cannot create %s: %s\n", sub, strerror(errno));
+                rc = -1;
+                break;
+            }
+        }
+        snprintf(url, sizeof(url), "%s/%s/resolve/main/%s", endpoint, m->repo, m->files[i]);
+        rc = fetch(url, dest, verbose);
+        if (rc == QA_RUN_NOT_FOUND) {
+            qa_log("Downloading the model needs curl, which was not found. Install curl, or download "
+                   "the files of %s/%s into %s yourself, or give a model directory with -d.\n",
+                   endpoint, m->repo, dir);
+            rc = -1;
+        }
+    }
+    remove(lock);
+    if (rc == 0 && announced && verbose) qa_log("Model %s is ready.\n", m->name);
+    return rc;
+}
+
+int qa_model_dir(const char *spec, int dl, int verbose, char *out, size_t cap) {
+    if (!spec || !*spec) spec = getenv("QUICKASR_MODEL");
+    if (!spec || !*spec) spec = QA_DEFAULT_MODEL;
+    if (is_dir(spec)) {
+        if (snprintf(out, cap, "%s", spec) >= (int)cap) return -1;
+        return 0;
+    }
+    const model_t *m = find_model(spec);
+    if (!m) {
+        qa_log("Unknown model \"%s\": not a directory, nor one of %s\n", spec, qa_model_names());
+        return -1;
+    }
+    char root[4096];
+    if (models_root(root, sizeof(root)) != 0) {
+        qa_log("No directory for downloaded models: set QUICKASR_CACHE\n");
+        return -1;
+    }
+    if (snprintf(out, cap, "%s" SEP "%s", root, m->dir) >= (int)cap) return -1;
+    if (complete(m, out)) return 0;
+    if (!dl) {
+        qa_log("Model %s is not downloaded (quickasr download %s)\n", m->name, m->name);
+        return -1;
+    }
+    return download(m, out, verbose);
+}
+
+void qa_models_print(FILE *out) {
+    char root[4096] = "(no cache directory: set QUICKASR_CACHE)";
+    int have_root = models_root(root, sizeof(root)) == 0;
+    const char *def = getenv("QUICKASR_MODEL");
+    if (!def || !*def) def = QA_DEFAULT_MODEL;
+    fprintf(out, "Models for -m (downloaded on first use to %s):\n", root);
+    for (int i = 0; i < N_MODELS; i++) {
+        const model_t *m = &MODELS[i];
+        char dir[4200], name[32];
+        snprintf(dir, sizeof(dir), "%s" SEP "%s", root, m->dir);
+        if (m->alias) snprintf(name, sizeof(name), "%s (%s)", m->name, m->alias);
+        else snprintf(name, sizeof(name), "%s", m->name);
+        int is_def = find_model(def) == m;
+        fprintf(out, "  %-19s %4.1f GB  %-10s %s%s%s%s\n", name, m->gb,
+                have_root && complete(m, dir) ? "downloaded" : "-", m->desc,
+                m->note[0] ? ", " : "", m->note, is_def ? " [default]" : "");
+    }
+    fprintf(out, "-m also takes a model directory: any Qwen3-ASR or Cohere Transcribe 2 download.\n"
+                 "Cohere models: Arabic, Chinese, Dutch, English, French, German, Greek, Italian,\n"
+                 "Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no --prompt.\n");
+}

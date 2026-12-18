@@ -3,6 +3,37 @@
 Offline transcription, segmented mode, GPU, language and prompt options, stdin input.
 Streaming has its own page: [streaming.md](streaming.md).
 
+## Models and Input
+
+```bash
+quickasr recording.m4a              # the default model, downloaded on first use
+quickasr recording.m4a -m 1.7b      # another model by name
+quickasr recording.wav -d my-model  # a model directory
+```
+
+| `-m` | Model | Download |
+|---|---|---|
+| `0.6b` (`small`, default) | Qwen3-ASR-0.6B, int8 | 1.2 GB |
+| `1.7b` (`large`) | Qwen3-ASR-1.7B, int8: more accurate, about half as fast | 2.8 GB |
+| `0.6b-bf16`, `1.7b-bf16` | the original Qwen weights | 1.9 GB, 4.7 GB |
+| `cohere-nano` | Cohere Transcribe 2 Nano: 14 languages, fast, splits long audio itself ([cohere.md](cohere.md)) | 0.9 GB |
+| `cohere` (`cohere-2b`) | Cohere Transcribe 2 (2B): for a GPU, slow on the CPU | 4.3 GB |
+
+Named models are fetched from Hugging Face with `curl` the first time they are used
+(an interrupted download resumes; two processes wait for one another) into
+`~/.cache/quickasr/models` (`$XDG_CACHE_HOME/quickasr`; Windows:
+`%LOCALAPPDATA%\quickasr`). `quickasr models` lists them and what is downloaded,
+`quickasr download <model>` fetches one ahead of time and prints its directory.
+`-m` also takes a directory, like `-d`: any Qwen3-ASR or Cohere Transcribe 2 download.
+
+Environment: `QUICKASR_MODEL` sets the default for `-m`, `QUICKASR_CACHE` the cache
+directory, `HF_ENDPOINT` a Hugging Face mirror (e.g. `https://hf-mirror.com`).
+
+Input: WAV files are read directly (PCM 8/16/24/32-bit or float, any sample rate and
+channel count). Other audio and video formats (mp3, m4a, mp4, ogg, flac, ...) are
+decoded with `ffmpeg`, which must then be installed. `--stdin` (or `-`) reads a WAV
+or raw s16le 16 kHz mono stream.
+
 ## Normal Mode (Default)
 
 ```bash
@@ -166,7 +197,7 @@ E così, miei amici americani, chiedete non ciò che il vostro paese può
 fare per voi, chiedete ciò che voi possiate fare per il vostro paese.
 ```
 
-Supported languages: Chinese, English, Cantonese, Arabic, German, French, Spanish, Portuguese, Indonesian, Italian, Korean, Russian, Thai, Vietnamese, Japanese, Turkish, Hindi, Malay, Dutch, Swedish, Danish, Finnish, Polish, Czech, Filipino, Persian, Greek, Romanian, Hungarian, Macedonian.
+Supported languages: Chinese, English, Cantonese, Arabic, German, French, Spanish, Portuguese, Indonesian, Italian, Korean, Russian, Thai, Vietnamese, Japanese, Turkish, Hindi, Malay, Dutch, Swedish, Danish, Finnish, Polish, Czech, Filipino, Persian, Greek, Romanian, Hungarian, Macedonian. Each can also be given by its code: `zh`, `en`, `yue`, `ar`, `de`, `fr`, `es`, `pt`, `id`, `it`, `ko`, `ru`, `th`, `vi`, `ja`, `tr`, `hi`, `ms`, `nl`, `sv`, `da`, `fi`, `pl`, `cs`, `fil`, `fa`, `el`, `ro`, `hu`, `mk`.
 
 ## System Prompt (`--prompt`)
 

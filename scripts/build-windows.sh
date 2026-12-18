@@ -57,6 +57,7 @@ cp LICENSE "$dir/LICENSE"
 cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
 cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
 cp LICENSE npm/LICENSE
+scripts/package-cli.sh "$key"
 
 for f in quickasr.exe ggml*.dll; do echo "$f imports: $(objdump -p "$f" | awk '/DLL Name/{print $3}' | tr '\n' ' ')"; done
 ls -l "$dir"

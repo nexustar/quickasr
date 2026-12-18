@@ -68,36 +68,40 @@ Prebuilt binaries via npm (Linux x86-64/arm64, macOS 13.3+, Windows x86-64):
 npm install -g quickasr
 ```
 
+Or without Node: download `quickasr-<version>-<platform>.tar.gz` (Windows: `.zip`) from
+[GitHub Releases](https://github.com/nexustar/quickasr/releases), extract it, and put the
+folder on `PATH` (keep its files together: on Linux and Windows the GPU libraries sit
+next to the binary). A macOS browser download is quarantined; clear it with
+`xattr -d com.apple.quarantine quickasr`.
+
 Or build from source:
 ```bash
 make blas       # CPU (Accelerate on macOS; on Linux first: apt install libopenblas-dev)
 make gpu        # CPU plus --device gpu (Metal on macOS, Vulkan elsewhere; needs CMake)
 ```
 
-Then download a model (interactive: small = 0.6B, large = 1.7B):
-```bash
-./download_model.sh
-```
+The model is downloaded on first use (the int8 copy of
+[0.6B](https://huggingface.co/quickasr/Qwen3-ASR-0.6B-q8), 1.2 GB) into
+`~/.cache/quickasr`; `-m 1.7b` picks the [1.7B](https://huggingface.co/quickasr/Qwen3-ASR-1.7B-q8)
+one, more accurate and about half as fast. `quickasr models` lists them, and
+`quickasr download 1.7b` fetches one ahead of time. `-d <dir>` takes a model directory
+instead, e.g. from `./download_model.sh` (interactive, original bf16 weights too).
 
-The 1.7B model is more accurate and about twice as slow as 0.6B. Int8 copies
-([0.6B](https://huggingface.co/quickasr/Qwen3-ASR-0.6B-q8),
-[1.7B](https://huggingface.co/quickasr/Qwen3-ASR-1.7B-q8); `--q8` or choices 3/4) use less
-memory.
-
-quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages) from its
-Hugging Face download, on the CPU or the GPU; see [docs/cohere.md](docs/cohere.md).
+quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages), on the CPU or
+the GPU: `-m cohere-nano` (0.9 GB) or `-m cohere` (4.3 GB); see [docs/cohere.md](docs/cohere.md).
 ```bash
-hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir cohere-nano
-./quickasr -d cohere-nano --stdin --stream --language ja
+quickasr --stdin --stream -m cohere-nano --language ja
 ```
 
 ## Usage
 
 ```bash
-# Transcribe a file (text streams to stdout as it is decoded)
-./quickasr -d qwen3-asr-0.6b -i audio.wav
+# Transcribe a file (text streams to stdout as it is decoded); WAV directly,
+# other audio and video formats through ffmpeg
+quickasr audio.m4a
+quickasr meeting.mp4 -m 1.7b --language zh
 
-# Any format through ffmpeg
+# A WAV or raw 16 kHz s16le stream on stdin
 ffmpeg -i audio.mp3 -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
     ./quickasr -d qwen3-asr-0.6b --stdin
 
@@ -130,8 +134,19 @@ Common options:
 | `--speech-gate <p>` | With `--stream` and `--language`: skip steps the model itself calls speech-free, so noise is not written as text (default `0.5`, `0` turns it off) |
 | `--silent` / `--debug` | Only the text on stdout / verbose diagnostics on stderr |
 
-`./quickasr -h` lists every option. `./quickasr quantize <model_dir> <out_dir>` writes an
+`quickasr -h` shows the common options, `quickasr --help-all` every one. `./quickasr quantize <model_dir> <out_dir>` writes an
 int8 copy of a model, smaller and lighter on memory, on the CPU and the GPU.
+
+## From AI Agents
+
+Models without audio input (Claude, ...) can transcribe with quickasr. For Claude Code,
+install the [skill](skills/quickasr/SKILL.md), which tells it when and how:
+```bash
+mkdir -p ~/.claude/skills/quickasr
+curl -fsSL https://raw.githubusercontent.com/nexustar/quickasr/main/skills/quickasr/SKILL.md \
+    -o ~/.claude/skills/quickasr/SKILL.md
+```
+Other agents: tell them to run `npx -y quickasr <file> --silent` and read stdout.
 
 ## Documentation
 

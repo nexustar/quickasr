@@ -8,6 +8,8 @@
 #include "cohere_asr.h"
 #include "qwen_asr_audio.h"
 #include "qwen_asr_kernels.h"
+#include "quickasr_models.h"
+#include "quickasr_proc.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,59 +79,130 @@ static int parse_past_text_mode(const char *s, int *out_mode) {
     return -1;
 }
 
+/* -h: what most uses need */
+static void usage_short(FILE *out, const char *prog) {
+    fprintf(out,
+        "quickasr - speech to text on this machine (Qwen3-ASR, Cohere Transcribe 2)\n"
+        "\n"
+        "Usage:\n"
+        "  %s <audio file> [options]   transcribe it; the text goes to stdout\n"
+        "  %s --stdin [options]        audio from stdin (WAV, or raw s16le 16 kHz mono)\n"
+        "  %s download [model]         download a model now (otherwise on first use)\n"
+        "  %s models                   list the models and where they are kept\n"
+        "\n"
+        "Any audio or video format: WAV directly, others through ffmpeg (if installed).\n"
+        "The first run downloads the default model (0.6b, 1.2 GB) once.\n"
+        "\n"
+        "Options:\n"
+        "  -m <model>         0.6b (default), 1.7b (more accurate, slower), cohere-nano\n"
+        "                     (14 languages, fast), or a model directory (quickasr models)\n"
+        "  --language <lang>  zh, en, ja, ... or Chinese, English, ... (default: detected)\n"
+        "  --device gpu       run on the GPU (Metal, Vulkan) when there is one\n"
+        "  -S <secs>          long recordings (over ~10 min): decode in segments of about this\n"
+        "                     many seconds, e.g. -S 30\n"
+        "  --stream           streaming mode for live audio (with --stdin)\n"
+        "  --prompt <text>    context that biases spelling, e.g. \"Names: Tanaka, PostgreSQL\"\n"
+        "  --silent           the transcription only, nothing on stderr\n"
+        "\n"
+        "%s --help-all lists every option.\n", prog, prog, prog, prog, prog);
+}
+
+/* --help-all */
 static void usage(const char *prog) {
-    fprintf(stderr, "quickasr — Qwen3-ASR speech-to-text (pure C)\n\n");
-    fprintf(stderr, "Usage: %s -d <model_dir> (-i <input.wav> | --stdin) [options]\n", prog);
-    fprintf(stderr, "       %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
-    fprintf(stderr, "         Write an int8 copy of a model to out_dir: smaller, uses less\n");
-    fprintf(stderr, "         memory. Use it with -d like any model.\n\n");
-    fprintf(stderr, "Required:\n");
-    fprintf(stderr, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json)\n");
-    fprintf(stderr, "  -i <file>     Input WAV file (16-bit PCM, any sample rate)\n");
-    fprintf(stderr, "  --stdin       Read audio from stdin (auto-detect WAV or raw s16le 16kHz mono)\n");
-    fprintf(stderr, "\nOptions:\n");
-    fprintf(stderr, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
-    fprintf(stderr, "                build), or a GPU name from --list-devices, e.g. Vulkan1. The first\n");
-    fprintf(stderr, "                GPU run compiles shaders, which can take ~10 s on macOS\n");
-    fprintf(stderr, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
-    fprintf(stderr, "                array of {name, description, type, threads | free_mib, total_mib,\n");
-    fprintf(stderr, "                default, gpu_default}\n");
-    fprintf(stderr, "  -t <n>        Number of threads (default: all CPUs; performance cores on Apple Silicon)\n");
-    fprintf(stderr, "  -S <secs>     Segment target seconds (default: 0 = full-audio decode)\n");
-    fprintf(stderr, "  -W <secs>     Segment-cutting silence search window ± seconds (default: 3.0)\n");
-    fprintf(stderr, "  --stream      Streaming mode: process in chunks with prefix rollback\n");
-    fprintf(stderr, "  --stream-max-new-tokens <n>  Max generated tokens per stream step (default: 32);\n");
-    fprintf(stderr, "                             a step covering more audio may write 10 per second\n");
-    fprintf(stderr, "  --stream-chunk-sec <secs>  Streaming chunk size in seconds (1..8, default 2)\n");
-    fprintf(stderr, "                             Raise on larger models / slower hardware if per-chunk\n");
-    fprintf(stderr, "                             processing > chunk_sec (display latency grows over time)\n");
-    fprintf(stderr, "  --stream-idle-flush-ms <ms>  With --stdin --stream: when no audio arrives for this\n");
-    fprintf(stderr, "                             long, emit the text still held back (default 800, 0=off)\n");
-    fprintf(stderr, "  --stream-pause-reset-ms <ms>  With --stdin --stream: after a pause this long, start\n");
-    fprintf(stderr, "                             the next speech without the earlier text as context\n");
-    fprintf(stderr, "                             (default 3000, 0=off). A pause is a stall of the input,\n");
-    fprintf(stderr, "                             or with --skip-silence quiet audio\n");
-    fprintf(stderr, "  --speech-gate <p>          With --stream and --language: skip a step when the model\n");
-    fprintf(stderr, "                             would have called its audio no speech with probability\n");
-    fprintf(stderr, "                             >= p, so noise is not written as text (default 0.5, 0=off)\n");
-    fprintf(stderr, "  --stream-json              With --stream: print one JSON object per line,\n");
-    fprintf(stderr, "                             {\"commit\":..., \"tail\":...}: commit is final text to\n");
-    fprintf(stderr, "                             append, tail is the provisional rest and replaces the\n");
-    fprintf(stderr, "                             last one. Resets and recoveries are logged to stderr\n");
-    fprintf(stderr, "  --enc-window-sec <secs>    Encoder attention window in seconds (1..8, default 8)\n");
-    fprintf(stderr, "  --past-text <yes|no|auto>  Reuse previously decoded text as context for the next\n");
-    fprintf(stderr, "                             segment/chunk (continuity bias; auto=yes for --stream)\n");
-    fprintf(stderr, "  --skip-silence             Drop silent spans (offline) / skip silent chunks (stream);\n");
-    fprintf(stderr, "                             on by default with --stdin --stream, off otherwise\n");
-    fprintf(stderr, "  --no-skip-silence          Turn it off for --stdin --stream\n");
-    fprintf(stderr, "  --prompt <text>            System prompt for biasing (example: \"Preserve spelling: CPU, CUDA, PostgreSQL, Redis\")\n");
-    fprintf(stderr, "  --language <lang>          Force output language via token conditioning\n");
-    fprintf(stderr, "                             (usually auto-detected if omitted)\n");
-    fprintf(stderr, "  --monitor     Show inline Unicode symbols on stderr (streaming diagnostics)\n");
-    fprintf(stderr, "  --debug       Debug output (per-layer details)\n");
-    fprintf(stderr, "  --silent      No status output (only final transcription on stdout)\n");
-    fprintf(stderr, "                 with -i + --stream, uses non-interactive final refinement\n");
-    fprintf(stderr, "  -h            Show this help\n");
+    FILE *o = stdout;
+    fprintf(o, "quickasr - speech to text on this machine (Qwen3-ASR, Cohere Transcribe 2)\n\n");
+    fprintf(o, "Usage: %s <audio file> [options]\n", prog);
+    fprintf(o, "       %s --stdin [options]\n", prog);
+    fprintf(o, "       %s download [model...] [--silent]\n", prog);
+    fprintf(o, "         Download models (default: 0.6b) and print their directories\n");
+    fprintf(o, "       %s models\n", prog);
+    fprintf(o, "         List the model names, their sizes, and which are downloaded\n");
+    fprintf(o, "       %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
+    fprintf(o, "         Write an int8 copy of a model to out_dir: smaller, uses less\n");
+    fprintf(o, "         memory. Use it with -d like any model.\n\n");
+    fprintf(o, "Input:\n");
+    fprintf(o, "  <file>, -i <file>  Audio or video file: WAV (PCM or float, any rate and channels),\n");
+    fprintf(o, "                anything else through ffmpeg, which must then be installed\n");
+    fprintf(o, "  --stdin, -    Read audio from stdin (auto-detect WAV or raw s16le 16kHz mono)\n");
+    fprintf(o, "\nModel:\n");
+    fprintf(o, "  -m <model>    A model name, downloaded on first use: 0.6b (default), 1.7b\n");
+    fprintf(o, "                (int8 copies), 0.6b-bf16, 1.7b-bf16 (original weights), cohere-nano,\n");
+    fprintf(o, "                cohere (Cohere Transcribe 2); small = 0.6b, large = 1.7b. Or a model\n");
+    fprintf(o, "                directory. Default: $QUICKASR_MODEL, else 0.6b (quickasr models)\n");
+    fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json)\n");
+    fprintf(o, "\nOptions:\n");
+    fprintf(o, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
+    fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1. The first\n");
+    fprintf(o, "                GPU run compiles shaders, which can take ~10 s on macOS\n");
+    fprintf(o, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
+    fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
+    fprintf(o, "                default, gpu_default}\n");
+    fprintf(o, "  -t <n>        Number of threads (default: all CPUs; performance cores on Apple Silicon)\n");
+    fprintf(o, "  -S <secs>     Segment target seconds (default: 0 = full-audio decode)\n");
+    fprintf(o, "  -W <secs>     Segment-cutting silence search window ± seconds (default: 3.0)\n");
+    fprintf(o, "  --stream      Streaming mode: process in chunks with prefix rollback\n");
+    fprintf(o, "  --stream-max-new-tokens <n>  Max generated tokens per stream step (default: 32);\n");
+    fprintf(o, "                             a step covering more audio may write 10 per second\n");
+    fprintf(o, "  --stream-chunk-sec <secs>  Streaming chunk size in seconds (1..8, default 2)\n");
+    fprintf(o, "                             Raise on larger models / slower hardware if per-chunk\n");
+    fprintf(o, "                             processing > chunk_sec (display latency grows over time)\n");
+    fprintf(o, "  --stream-idle-flush-ms <ms>  With --stdin --stream: when no audio arrives for this\n");
+    fprintf(o, "                             long, emit the text still held back (default 800, 0=off)\n");
+    fprintf(o, "  --stream-pause-reset-ms <ms>  With --stdin --stream: after a pause this long, start\n");
+    fprintf(o, "                             the next speech without the earlier text as context\n");
+    fprintf(o, "                             (default 3000, 0=off). A pause is a stall of the input,\n");
+    fprintf(o, "                             or with --skip-silence quiet audio\n");
+    fprintf(o, "  --speech-gate <p>          With --stream and --language: skip a step when the model\n");
+    fprintf(o, "                             would have called its audio no speech with probability\n");
+    fprintf(o, "                             >= p, so noise is not written as text (default 0.5, 0=off)\n");
+    fprintf(o, "  --stream-json              With --stream: print one JSON object per line,\n");
+    fprintf(o, "                             {\"commit\":..., \"tail\":...}: commit is final text to\n");
+    fprintf(o, "                             append, tail is the provisional rest and replaces the\n");
+    fprintf(o, "                             last one. Resets and recoveries are logged to stderr\n");
+    fprintf(o, "  --enc-window-sec <secs>    Encoder attention window in seconds (1..8, default 8)\n");
+    fprintf(o, "  --past-text <yes|no|auto>  Reuse previously decoded text as context for the next\n");
+    fprintf(o, "                             segment/chunk (continuity bias; auto=yes for --stream)\n");
+    fprintf(o, "  --skip-silence             Drop silent spans (offline) / skip silent chunks (stream);\n");
+    fprintf(o, "                             on by default with --stdin --stream, off otherwise\n");
+    fprintf(o, "  --no-skip-silence          Turn it off for --stdin --stream\n");
+    fprintf(o, "  --prompt <text>            System prompt for biasing (example: \"Preserve spelling: CPU, CUDA, PostgreSQL, Redis\")\n");
+    fprintf(o, "  --language <lang>          Force the language: a name (Chinese) or code (zh);\n");
+    fprintf(o, "                             detected if omitted\n");
+    fprintf(o, "  --monitor     Show inline Unicode symbols on stderr (streaming diagnostics)\n");
+    fprintf(o, "  --debug       Debug output (per-layer details)\n");
+    fprintf(o, "  --silent      No status output (only final transcription on stdout)\n");
+    fprintf(o, "                 with -i + --stream, uses non-interactive final refinement\n");
+    fprintf(o, "  -h            Short help; --help-all: this list\n");
+    fprintf(o, "\nEnvironment: QUICKASR_MODEL (default -m), QUICKASR_CACHE (where models are\n");
+    fprintf(o, "downloaded), HF_ENDPOINT (a Hugging Face mirror, e.g. https://hf-mirror.com)\n");
+}
+
+/* quickasr download [model...] [--silent] */
+static int download_main(int argc, char **argv, const char *prog) {
+    const char *names[32];
+    int n = 0, verbose = 1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--silent") == 0) {
+            verbose = 0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: %s download [model...] [--silent]\n"
+                   "Download models (default: 0.6b) and print their directories.\n"
+                   "Models: %s\n", prog, qa_model_names());
+            return 0;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s (%s download -h)\n", argv[i], prog);
+            return 1;
+        } else if (n < 32) {
+            names[n++] = argv[i];
+        }
+    }
+    if (n == 0) names[n++] = NULL;
+    for (int i = 0; i < n; i++) {
+        char dir[4096];
+        if (qa_model_dir(names[i], 1, verbose, dir, sizeof(dir)) != 0) return 1;
+        printf("%s\n", dir);
+    }
+    return 0;
 }
 
 /* quickasr quantize <model_dir> <out_dir> [-t <n>] [--silent] */
@@ -142,7 +215,7 @@ static int quantize_main(int argc, char **argv, const char *prog) {
         } else if (strcmp(argv[i], "--silent") == 0) {
             verbosity = 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            usage(prog);
+            printf("Usage: %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
             return 0;
         } else if (argv[i][0] != '-') {
             if (n_dirs == 2) {
@@ -152,12 +225,11 @@ static int quantize_main(int argc, char **argv, const char *prog) {
             dirs[n_dirs++] = argv[i];
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            usage(prog);
             return 1;
         }
     }
     if (n_dirs != 2) {
-        usage(prog);
+        fprintf(stderr, "Usage: %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
         return 1;
     }
     qwen_verbose = verbosity;
@@ -172,8 +244,19 @@ int main(int argc, char **argv) {
 #endif
     if (argc > 1 && strcmp(argv[1], "quantize") == 0)
         return quantize_main(argc - 1, argv + 1, argv[0]);
+    if (argc > 1 && strcmp(argv[1], "download") == 0)
+        return download_main(argc - 1, argv + 1, argv[0]);
+    if (argc > 1 && strcmp(argv[1], "models") == 0) {
+        qa_models_print(stdout);
+        return 0;
+    }
+    if (argc == 1) {
+        usage_short(stderr, argv[0]);
+        return 1;
+    }
 
     const char *model_dir = NULL;
+    const char *model_spec = NULL;
     const char *input_wav = NULL;
     int verbosity = 1;
     int use_stdin = 0;
@@ -198,7 +281,13 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             model_dir = argv[++i];
+        } else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) {
+            model_spec = argv[++i];
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            if (input_wav) {
+                fprintf(stderr, "Error: one input file at a time (got %s and %s)\n", input_wav, argv[i + 1]);
+                return 1;
+            }
             input_wav = argv[++i];
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             n_threads = atoi(argv[++i]);
@@ -259,7 +348,7 @@ int main(int argc, char **argv) {
             prompt_text = argv[++i];
         } else if (strcmp(argv[i], "--language") == 0 && i + 1 < argc) {
             force_language = argv[++i];
-        } else if (strcmp(argv[i], "--stdin") == 0) {
+        } else if (strcmp(argv[i], "--stdin") == 0 || strcmp(argv[i], "-") == 0) {
             use_stdin = 1;
         } else if (strcmp(argv[i], "--monitor") == 0) {
             qwen_monitor = 1;
@@ -268,11 +357,21 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--silent") == 0) {
             verbosity = 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage_short(stdout, argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--help-all") == 0) {
             usage(argv[0]);
             return 0;
+        } else if (argv[i][0] != '-') {
+            if (input_wav) {
+                fprintf(stderr, "Error: one input file at a time (got %s and %s)\n", input_wav, argv[i]);
+                return 1;
+            }
+            input_wav = argv[i];
         } else {
-            fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            usage(argv[0]);
+            int takes_value = i + 1 >= argc;
+            fprintf(stderr, "Error: %s %s (%s -h for help)\n", argv[i],
+                    takes_value ? "needs a value, or is unknown" : "is not an option", argv[0]);
             return 1;
         }
     }
@@ -282,8 +381,13 @@ int main(int argc, char **argv) {
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
         return qwen_list_devices(stdout, list_devices == 2) == 0 ? 0 : 1;
     }
-    if (!model_dir || (!input_wav && !use_stdin)) {
-        usage(argv[0]);
+    if (!input_wav && !use_stdin) {
+        fprintf(stderr, "Error: no audio: give a file (%s <file>) or --stdin (%s -h for help)\n",
+                argv[0], argv[0]);
+        return 1;
+    }
+    if (model_dir && model_spec) {
+        fprintf(stderr, "Error: -d and -m both name the model; give one\n");
         return 1;
     }
     if (enc_window_sec >= 0 && (enc_window_sec < 1.0f || enc_window_sec > 8.0f)) {
@@ -303,12 +407,30 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (input_wav && use_stdin) {
-        fprintf(stderr, "Error: -i and --stdin are mutually exclusive\n");
+        fprintf(stderr, "Error: a file and --stdin are mutually exclusive\n");
         return 1;
     }
 
     qwen_verbose = verbosity;
     emit_tokens = (verbosity > 0);
+
+    /* The audio first: a file we cannot read should not cost a model download */
+    float *file_samples = NULL;
+    int file_n = 0;
+    if (input_wav) {
+        file_samples = qa_load_audio(input_wav, &file_n);
+        if (!file_samples) return 1;
+    }
+
+    /* -d, else -m / $QUICKASR_MODEL / the default, downloaded on first use */
+    char model_path[4096];
+    if (!model_dir) {
+        if (qa_model_dir(model_spec, 1, verbosity >= 1, model_path, sizeof(model_path)) != 0) {
+            free(file_samples);
+            return 1;
+        }
+        model_dir = model_path;
+    }
 
     /* Initialize thread pool */
     if (n_threads <= 0) n_threads = qwen_get_num_cpus();
@@ -379,21 +501,21 @@ int main(int argc, char **argv) {
         }
     } else if (stream_mode) {
         /* File-based streaming: load audio fully, then stream-transcribe */
-        int ns = 0;
-        float *samps = qwen_load_wav(input_wav, &ns);
-        if (samps) {
-            text = qwen_transcribe_stream(ctx, samps, ns);
-            free(samps);
-        }
+        text = qwen_transcribe_stream(ctx, file_samples, file_n);
     } else if (use_stdin) {
         text = qwen_transcribe_stdin(ctx);
     } else {
-        text = qwen_transcribe(ctx, input_wav);
+        text = qwen_transcribe_audio(ctx, file_samples, file_n);
     }
+    free(file_samples);
+    file_samples = NULL;
 
     if (text) {
         if (stream_json) { /* everything was already reported line by line */ }
-        else if (emit_tokens) printf("\n");
+        else if (emit_tokens) {
+            printf("\n");
+            fflush(stdout);   /* before the summary on stderr */
+        }
         else printf("%s\n", text);
         free(text);
     } else {

@@ -45,7 +45,7 @@ Linux x86-64 with AVX2/FMA (Haswell or newer) or Linux arm64 with ARMv8.2
 13.3+ (Apple Silicon or Intel), or Windows x86-64 with AVX2/FMA:
 ```bash
 npm install -g quickasr
-quickasr -d qwen3-asr-0.6b -i samples/jfk.wav
+quickasr samples/jfk.wav
 ```
 
 Each platform's binary is in its own package (`@quickasr/darwin-arm64`,
@@ -68,7 +68,10 @@ make blas ARCH_FLAGS=-march=x86-64-v3 OPENBLAS_CFLAGS=-I/opt/openblas/include \
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds all
 platforms into `npm/platforms/<platform>/`, runs a transcription smoke test on
-each, and publishes the platform packages and then `quickasr` to npm.
+each, and publishes the platform packages and then `quickasr` to npm. The same
+binaries go to the tag's GitHub release as `quickasr-<version>-<platform>.tar.gz`
+(`.zip` on Windows, `scripts/package-cli.sh`); the test job runs that archive's
+binary, which downloads its default model like a first use.
 
 
 ## Publishing An Int8 Model
@@ -153,3 +156,38 @@ shared library; the library itself is not published. The
 `./asr_regression.py --sdk-check-only --model-dir <dir>` (after `make lib && make
 tests/sdk_test`) runs `tests/sdk_test` and checks that its offline and streaming texts
 equal the CLI's (`-i`, `--stdin --stream`).
+
+## Stream loop internals
+
+What each mechanism of the Qwen stream loop (`stream_impl` in `qwen_asr.c`) does, and
+the switches that turn one off for A/B runs. Read this before changing the loop.
+
+Current streaming behavior in `qwen_transcribe_stream()`:
+- Chunk-by-chunk audio growth (default 2s)
+- Encoder cache for completed local-attention windows
+- Re-encode only current partial tail window
+- Decoder prefill reuse by longest unchanged embedding prefix
+- Rolled-back tokens from the previous step checked in one decoder pass (draft reuse)
+- Prefix rollback policy for token stability
+- Text is committed, and fed back as prefix, only once two consecutive steps decoded it the same
+- Held text (after the last agreed point) is decoded again each step: the step token limit includes it, and a periodic reset waits for it to be committed
+- A stall reset (steps with speech but no new text) drops the text prefix and decodes the stalled audio again from the cached encoder windows
+- Chunks over 2 s: a stall is declared after 8 s instead of 4 chunks, and the first 4 s instead of 2 chunks are left unfixed (2 s and shorter chunks are unchanged)
+- Without `--language`, while the model's `language X<asr_text>` header is still at the start of the prefix, each step sets its language to the one the model reads from the audio at that position; once the prefix is capped the header is dropped on purpose
+- With `--language`, a step whose prediction at the forced `language` position is None with P >= `--speech-gate` is skipped like a silent chunk; two in a row with no held text are a pause reset
+- Loop recovery: a block of up to 32 tokens repeated 4+ times in a step at its token limit, or one of 33-96 tokens written twice in a row, is cut back to one copy
+- Monotonic commit frontier (no retracting already-emitted text)
+
+Debug/env switch:
+- `QWEN_STREAM_NO_ENC_CACHE=1` disables encoder window cache (debug/regression only)
+- `QWEN_GPU_ENC=0` with a GPU `--device` keeps the encoder on the CPU (debug/A-B only)
+- `QWEN_STREAM_NO_AGREE=1` commits without waiting for two steps to agree (debug/A-B only)
+- `QWEN_STREAM_NO_BACKLOG=1` limits a step's tokens by its new audio only, not by the held text it decodes again (debug/A-B only)
+- `QWEN_STREAM_NO_HELD_WAIT=1` lets a periodic reset drop held text instead of waiting for it to be committed (debug/A-B only)
+- `QWEN_STREAM_NO_STALL_KEEP=1` lets a stall reset drop the audio of the stall instead of decoding it again (debug/A-B only)
+- `QWEN_STREAM_NO_FLOOR_CAP=1` lets the pause test's noise floor come within 10 dB of the loud end again (live music then reads as silence; debug/A-B only)
+- `QWEN_STREAM_NO_LANG_UPDATE=1` keeps the language header the model first wrote (debug/A-B only)
+- `QWEN_STREAM_NO_LONG_LOOP=1` leaves loops of 33-96 tokens to the other checks (debug/A-B only)
+- `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
+- `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
+- `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a one-pass draft (debug/regression only; output is identical either way)

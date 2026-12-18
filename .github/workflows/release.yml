@@ -53,7 +53,14 @@ jobs:
           path: npm/platforms/
           if-no-files-found: error
 
-      # The C library's test program (scripts/build-sdk-test.sh)
+      # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
+      # C library's test program (scripts/build-sdk-test.sh)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.key }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v7
         with:
           name: sdktest-${{ matrix.key }}
@@ -87,7 +94,14 @@ jobs:
           path: npm/platforms/
           if-no-files-found: error
 
-      # The C library's test program (scripts/build-sdk-test.sh)
+      # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
+      # C library's test program (scripts/build-sdk-test.sh)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.key }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v7
         with:
           name: sdktest-${{ matrix.key }}
@@ -126,6 +140,12 @@ jobs:
         with:
           name: prebuild-win32-x64
           path: npm/platforms/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-win32-x64
+          path: dist/*.zip
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
@@ -199,6 +219,54 @@ jobs:
           chmod +x sdktest/sdk_test* || true
           ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav
           ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav gpu
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ matrix.key }}
+          path: release/
+
+      # The CLI as downloaded from the release, fetching its default model by
+      # name (curl, run from the binary) like a first use
+      - name: CLI from the release archive
+        run: |
+          cd release
+          case "${{ matrix.key }}" in
+            win32-*) powershell -NoProfile -Command "Expand-Archive -Path $(ls quickasr-*.zip) -DestinationPath ." ;;
+            *) tar -xzf quickasr-*.tar.gz ;;
+          esac
+          dir=$(ls -d quickasr-*/ | head -1)
+          out=$(QUICKASR_CACHE=cache "./${dir}quickasr" ../samples/jfk.wav -m 0.6b --silent)
+          echo "$out"
+          echo "$out" | grep -qi "ask not what your country can do for you"
+
+  # The CLI archives as assets of the tag's GitHub release
+  release-assets:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist/
+          merge-multiple: true
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            pre=""
+            case "$tag" in *-*) pre=--prerelease ;; esac
+            gh release create "$tag" dist/* --title "$tag" --generate-notes $pre
+          fi
 
   publish:
     needs: test

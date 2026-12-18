@@ -57,51 +57,71 @@ float *qwen_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_s
     int channels = 0, sample_rate = 0, bits_per_sample = 0;
     int audio_format = 0;
     const uint8_t *pcm_data = NULL;
-    int pcm_size = 0;
+    size_t pcm_size = 0;
 
     const uint8_t *p = data + 12;
     const uint8_t *end = data + file_size;
 
     while (p + 8 <= end) {
         uint32_t chunk_size = read_u32(p + 4);
-        if (p + 8 + chunk_size > end) break;
+        if (memcmp(p, "data", 4) == 0) {
+            /* A WAV written to a pipe has no size yet (0xFFFFFFFF): take what is there */
+            pcm_data = p + 8;
+            pcm_size = (size_t)(end - pcm_data) < chunk_size ? (size_t)(end - pcm_data) : chunk_size;
+            break;
+        }
+        if ((size_t)(end - p - 8) < chunk_size) break;
         if (memcmp(p, "fmt ", 4) == 0 && chunk_size >= 16) {
             audio_format = read_u16(p + 8);
             channels = read_u16(p + 10);
             sample_rate = read_u32(p + 12);
             bits_per_sample = read_u16(p + 22);
-        } else if (memcmp(p, "data", 4) == 0) {
-            pcm_data = p + 8;
-            pcm_size = chunk_size;
-            if (pcm_data + pcm_size > end) pcm_size = (int)(end - pcm_data);
+            /* WAVE_FORMAT_EXTENSIBLE: the real format leads the SubFormat GUID */
+            if (audio_format == 0xFFFE && chunk_size >= 40) audio_format = read_u16(p + 8 + 24);
         }
         p += 8 + chunk_size;
         if (chunk_size & 1) p++;
     }
 
-    if (audio_format != 1 || bits_per_sample != 16 || pcm_data == NULL || channels < 1) {
-        qa_log("parse_wav_buffer: unsupported format (need 16-bit PCM, got fmt=%d bits=%d)\n",
-               audio_format, bits_per_sample);
+    int int_ok = audio_format == 1 && (bits_per_sample == 8 || bits_per_sample == 16 ||
+                                       bits_per_sample == 24 || bits_per_sample == 32);
+    int float_ok = audio_format == 3 && (bits_per_sample == 32 || bits_per_sample == 64);
+    if (!(int_ok || float_ok) || pcm_data == NULL || channels < 1 || sample_rate <= 0) {
+        qa_log("parse_wav_buffer: unsupported format (PCM 8/16/24/32-bit or float 32/64-bit "
+               "only, got fmt=%d bits=%d)\n", audio_format, bits_per_sample);
         return NULL;
     }
 
-    int n_frames = pcm_size / (channels * 2);
-    float *samples = (float *)malloc(n_frames * sizeof(float));
+    int bps = bits_per_sample / 8;
+    size_t frame_bytes = (size_t)channels * bps;
+    size_t n_frames64 = pcm_size / frame_bytes;
+    if (n_frames64 > INT_MAX) n_frames64 = INT_MAX;
+    int n_frames = (int)n_frames64;
+    float *samples = (float *)malloc((n_frames > 0 ? n_frames : 1) * sizeof(float));
     if (!samples) return NULL;
 
-    const int16_t *src = (const int16_t *)pcm_data;
     for (int i = 0; i < n_frames; i++) {
-        if (channels == 1) {
-            samples[i] = src[i] / 32768.0f;
-        } else {
-            float sum = 0;
-            for (int c = 0; c < channels; c++) {
-                int16_t val;
-                memcpy(&val, &src[i * channels + c], sizeof(int16_t));
-                sum += val;
+        const uint8_t *f = pcm_data + (size_t)i * frame_bytes;
+        float sum = 0;
+        for (int c = 0; c < channels; c++) {
+            const uint8_t *q = f + (size_t)c * bps;
+            float v;
+            if (audio_format == 3) {
+                if (bps == 4) { float x; memcpy(&x, q, 4); v = x; }
+                else { double x; memcpy(&x, q, 8); v = (float)x; }
+            } else if (bps == 1) {
+                v = (q[0] - 128) / 128.0f;
+            } else if (bps == 2) {
+                v = (int16_t)(q[0] | (q[1] << 8)) / 32768.0f;
+            } else if (bps == 3) {
+                int32_t x = (int32_t)((uint32_t)q[0] << 8 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 24) >> 8;
+                v = x / 8388608.0f;
+            } else {
+                v = (int32_t)read_u32(q) / 2147483648.0f;
             }
-            samples[i] = (sum / channels) / 32768.0f;
+            sum += v;
         }
+        samples[i] = channels == 1 ? sum : sum / channels;
     }
 
     /* Resample to 16kHz if needed — windowed-sinc interpolation with

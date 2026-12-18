@@ -8,10 +8,12 @@ quickasr also runs Cohere's open-weight speech models, as downloaded from Huggin
 | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 2B | same |
 
 ```bash
-hf download CohereLabs/cohere-transcribe-2.0-nano --local-dir cohere-nano
-./quickasr -d cohere-nano -i audio.wav --language Japanese
-./quickasr -d cohere-nano --stdin --stream --stream-json --language ja
+quickasr audio.m4a -m cohere-nano --language ja     # downloaded on first use (0.9 GB)
+quickasr audio.m4a -m cohere --device gpu           # 2B (4.3 GB)
+quickasr -m cohere-nano --stdin --stream --stream-json --language ja
 ```
+
+`-d <dir>` takes a copy downloaded otherwise (`hf download ... --local-dir <dir>`).
 
 The model type is detected from `config.json`; the options are the same as for Qwen3-ASR,
 with these differences:
@@ -109,3 +111,6 @@ Environment variables (for experiments, not needed in normal use):
 | `QUICKASR_COHERE_TIMES=1` | offline: print the CTC end time of each character |
 
 `--debug` prints every streaming step (window, hypothesis, committed bytes, cuts).
+
+Reference checks: the mel spectrogram and encoder output match transformers (fp32)
+within 1e-4, and the offline text matches token for token on the test clips.

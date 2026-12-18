@@ -1,6 +1,6 @@
 *.o
-quickasr
-quickasr.exe
+/quickasr
+/quickasr.exe
 # Outputs from before the rename to quickasr and the npm split
 /qwen_asr
 /qwen_asr.exe
@@ -42,5 +42,5 @@ quickasr.pc
 examples/c/transcribe
 tests/sdk_test
 
-# scripts/build-sdk-test.sh output
+# release build outputs (scripts/package-cli.sh, scripts/build-sdk-test.sh)
 dist/

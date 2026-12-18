@@ -69,6 +69,7 @@ cp LICENSE "$dir/LICENSE"
 cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
 cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
 cp LICENSE npm/LICENSE
+scripts/package-cli.sh "$key"
 
 echo "glibc requirement: $(objdump -T quickasr libggml*.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
 for f in quickasr libggml*.so; do echo "$f needs: $(objdump -p "$f" | awk '/NEEDED/{print $2}' | tr '\n' ' ')"; done

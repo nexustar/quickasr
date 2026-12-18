@@ -78,11 +78,24 @@ static const char *QWEN_SUPPORTED_LANGUAGES[] = {
     "Persian", "Greek", "Romanian", "Hungarian", "Macedonian"
 };
 
+/* --language also takes the ISO 639 code of each */
+static const char *const QA_LANGUAGE_CODES[][2] = {
+    {"zh", "Chinese"}, {"en", "English"}, {"yue", "Cantonese"}, {"ar", "Arabic"},
+    {"de", "German"}, {"fr", "French"}, {"es", "Spanish"}, {"pt", "Portuguese"},
+    {"id", "Indonesian"}, {"it", "Italian"}, {"ko", "Korean"}, {"ru", "Russian"},
+    {"th", "Thai"}, {"vi", "Vietnamese"}, {"ja", "Japanese"}, {"tr", "Turkish"},
+    {"hi", "Hindi"}, {"ms", "Malay"}, {"nl", "Dutch"}, {"sv", "Swedish"},
+    {"da", "Danish"}, {"fi", "Finnish"}, {"pl", "Polish"}, {"cs", "Czech"},
+    {"fil", "Filipino"}, {"tl", "Filipino"}, {"fa", "Persian"}, {"el", "Greek"},
+    {"ro", "Romanian"}, {"hu", "Hungarian"}, {"mk", "Macedonian"},
+};
+
 static const char *QWEN_SUPPORTED_LANGUAGES_CSV =
     "Chinese,English,Cantonese,Arabic,German,French,Spanish,Portuguese,"
     "Indonesian,Italian,Korean,Russian,Thai,Vietnamese,Japanese,Turkish,"
     "Hindi,Malay,Dutch,Swedish,Danish,Finnish,Polish,Czech,Filipino,"
-    "Persian,Greek,Romanian,Hungarian,Macedonian";
+    "Persian,Greek,Romanian,Hungarian,Macedonian (or codes zh,en,yue,ar,de,fr,es,pt,id,it,"
+    "ko,ru,th,vi,ja,tr,hi,ms,nl,sv,da,fi,pl,cs,fil,fa,el,ro,hu,mk)";
 
 const char *qwen_supported_languages_csv(void) {
     return QWEN_SUPPORTED_LANGUAGES_CSV;
@@ -156,6 +169,11 @@ int qwen_set_force_language(qwen_ctx_t *ctx, const char *language) {
 
     char normalized[64];
     if (normalize_language_name(language, normalized, sizeof(normalized)) != 0) return -1;
+    for (size_t i = 0; i < sizeof(QA_LANGUAGE_CODES) / sizeof(QA_LANGUAGE_CODES[0]); i++)
+        if (strcasecmp(normalized, QA_LANGUAGE_CODES[i][0]) == 0) {
+            snprintf(normalized, sizeof(normalized), "%s", QA_LANGUAGE_CODES[i][1]);
+            break;
+        }
     if (!is_supported_language(normalized)) return -1;
 
     char *dup = strdup(normalized);

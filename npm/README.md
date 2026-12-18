@@ -37,15 +37,16 @@ installs only the one for the machine.
 
 ## Usage
 
-Model weights are not included. Download them from Hugging Face
-(`Qwen/Qwen3-ASR-0.6B` or `Qwen/Qwen3-ASR-1.7B`), e.g. with the repository's
-`download_model.sh`, then:
-
 ```bash
-quickasr -d qwen3-asr-0.6b -i audio.wav
-cat audio.wav | quickasr -d qwen3-asr-0.6b --stdin
+quickasr audio.m4a                    # WAV directly, other formats through ffmpeg
+quickasr meeting.mp4 -m 1.7b --language zh
+cat audio.wav | quickasr --stdin
 quickasr -h
 ```
+
+The model is downloaded on first use (0.6b, 1.2 GB; `-m 1.7b`: 2.8 GB) into
+`~/.cache/quickasr` (Windows: `%LOCALAPPDATA%\quickasr`; `QUICKASR_CACHE` moves it).
+`quickasr models` lists the models, `-d <dir>` takes a model directory instead.
 
 See the [repository README](https://github.com/nexustar/quickasr#readme) for
 all options (segmented mode, streaming, language forcing, ...).

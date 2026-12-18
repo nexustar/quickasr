@@ -37,6 +37,7 @@ cp quickasr "$dir/quickasr"
 cp LICENSE npm/LICENSE
 cp LICENSE "$dir/LICENSE"
 if [ "$target" = gpu ]; then cp .ggml/src/LICENSE "$dir/LICENSE-ggml"; fi
+scripts/package-cli.sh "$key"
 
 echo "minimum macOS: $(otool -l quickasr | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
 ls -l "$dir"
