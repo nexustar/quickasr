@@ -254,3 +254,5 @@ qwen_asr_decoder.o: qwen_asr_decoder.c qwen_asr.h qwen_asr_kernels.h qwen_asr_sa
 qwen_asr_tokenizer.o: qwen_asr_tokenizer.c qwen_asr_tokenizer.h
 qwen_asr_safetensors.o: qwen_asr_safetensors.c qwen_asr_safetensors.h
 main.o: main.c qwen_asr.h qwen_asr_kernels.h
+cohere_asr.o: cohere_asr.c cohere_asr.h cohere_asr_impl.h qwen_asr.h qwen_asr_kernels.h qwen_asr_safetensors.h
+cohere_ggml.o: cohere_ggml.c cohere_asr_impl.h qwen_asr.h qwen_asr_kernels.h qwen_asr_ggml.h

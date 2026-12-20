@@ -887,6 +887,7 @@ static int load_align_vocab(co_model_t *m, const char *model_dir) {
     if (!vocab || *vocab != '{') { free(js); return -1; }
     m->apieces = (char **)calloc((size_t)m->ctc_V, sizeof(char *));
     m->ablank = -1;
+    for (int i = 0; i < 256; i++) m->abyte[i] = -1;
     const char *vend = js_skip_value(vocab, end), *p = vocab + 1;
     while (p < vend) {
         p = js_ws(p, vend);
@@ -898,6 +899,11 @@ static int load_align_vocab(co_model_t *m, const char *model_dir) {
         long id = strtol(p, (char **)&p, 10);
         if (id >= 0 && id < m->ctc_V) {
             if (!strcmp(key, "\xE2\x96\x81")) m->ablank = (int)id;
+            if (strlen(key) == 6 && !strncmp(key, "<0x", 3) && key[5] == '>') {
+                char *he = NULL;
+                long b = strtol(key + 3, &he, 16);
+                if (he == key + 5 && b >= 0 && b < 256) m->abyte[b] = (int)id;
+            }
             /* drop "▁" and byte/special pieces; ASCII lowercase */
             char *o = key, *q = key;
             if (key[0] == '<' && strlen(key) > 2 && key[strlen(key) - 1] == '>') *o = '\0';
@@ -976,22 +982,52 @@ static int co_char_label(const co_model_t *m, unsigned c) {
     return -1;
 }
 
+/* CTC labels of a content character (norm_cp'd): its own piece, or, as the alignment
+ * tokenizer writes a character without one, the pieces of its UTF-8 bytes. Returns
+ * how many (0: none), in out[4]. */
+static int co_char_labels(const co_model_t *m, unsigned c, int *out) {
+    int id = co_char_label(m, c);
+    if (id >= 0) { out[0] = id; return 1; }
+    if (c < 0x80) return 0;
+    unsigned char b[4];
+    int n = 0;
+    if (c < 0x800) { b[n++] = (unsigned char)(0xC0 | (c >> 6)); }
+    else if (c < 0x10000) { b[n++] = (unsigned char)(0xE0 | (c >> 12)); b[n++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); }
+    else {
+        b[n++] = (unsigned char)(0xF0 | (c >> 18)); b[n++] = (unsigned char)(0x80 | ((c >> 12) & 0x3F));
+        b[n++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
+    }
+    b[n++] = (unsigned char)(0x80 | (c & 0x3F));
+    for (int i = 0; i < n; i++) {
+        if (m->abyte[b[i]] < 0) return 0;
+        out[i] = m->abyte[b[i]];
+    }
+    return n;
+}
+
+#define CO_NO_SCORE (-1e30f)
+
 /* End time (s from the window start) of each code point of text, by Viterbi forced
- * alignment of its characters on the CTC head; returns the code point count. */
-static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, float *times, int cap) {
+ * alignment of its characters' labels on the CTC head; returns the code point count.
+ * A character the head has no label for gets the time of the one before. *score: the
+ * log-probability of the best path (CO_NO_SCORE: not aligned), comparable between
+ * texts aligned to the same states. */
+static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, float *times, int cap,
+                        float *score) {
     int nh = 0, L = 0;
     int *lab = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));
     int *lcp = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));  /* label -> code point index */
     for (const char *q = text; *q && nh < cap;) {
         unsigned c = norm_cp(utf8_next(&q));
         times[nh] = -1.0f;
-        int id = c ? co_char_label(m, c) : -1;
-        if (id >= 0) { lab[L] = id; lcp[L] = nh; L++; }
+        int ids[4], nl = c ? co_char_labels(m, c, ids) : 0;
+        for (int i = 0; i < nl; i++) { lab[L] = ids[i]; lcp[L] = nh; L++; }
         nh++;
     }
     int reps = 0;
     for (int i = 1; i < L; i++) reps += lab[i] == lab[i - 1];
     int split = S >= L + reps ? 1 : 2 * S >= L + reps ? 2 : 0;
+    if (score) *score = CO_NO_SCORE;
     if (L == 0 || split == 0) { free(lab); free(lcp); return nh; }
 
     /* log-softmax over the vocabulary, kept only for the labels used and the blank */
@@ -1037,6 +1073,7 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
     int s2 = NS - 1;
     if (NS >= 2 && dp[NS - 2] > dp[NS - 1]) s2 = NS - 2;
     if (dp[s2] > NEG / 2) {
+        if (score) *score = dp[s2] / split;
         /* walk back; the last frame of each label's state gives its end */
         for (int t = T - 1; t >= 0; t--) {
             if ((s2 & 1) && times[lcp[s2 / 2]] < 0) times[lcp[s2 / 2]] = (float)(t + 1) * 0.08f / split;
@@ -1450,8 +1487,64 @@ static void co_batch(co_model_t *m, const int *toks, int n, int pos0, float *xo,
 
 /* Greedy decode; ids gets the tokens (no prompt, no EOS), returns their count. A
  * draft (e.g. the previous stream step's tokens) is checked up to CO_MULTI tokens
- * per pass; the result is the same as decoding token by token. */
-static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, const int *draft, int n_draft) {
+ * per pass; the result is the same as decoding token by token. The output starts
+ * with the draft's first n_force tokens whatever the model would pick there. */
+/* 1 if token id writes a letter or a digit (or a byte of a character). */
+static int tok_writes(const co_model_t *m, int id) {
+    if (id < 0 || id >= m->vocab) return 0;
+    if (m->byte_of[id] >= 0) return 1;
+    const char *p = m->pieces[id];
+    if (!p) return 0;
+    while (*p) if (norm_cp(utf8_next(&p))) return 1;
+    return 0;
+}
+
+/* co_pick among the tokens that write something: the text has to go on here. */
+static int co_pick_writing(co_model_t *m, const float *xrow, int grow, const int *seq, int len, float *logits) {
+    int ng = m->no_repeat_ngram;
+    if (m->gpu_failed) return m->tok_eos;
+#ifdef USE_GGML
+    if (m->gpu) co_gpu_logits_row(m, grow, logits);
+    else
+#endif
+    qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
+    (void)grow;
+    if (ng > 0 && len + 1 >= ng)
+        for (int j = 0; j + ng <= len; j++)
+            if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    int b = -1;
+    for (int i = 0; i < m->vocab; i++)
+        if (logits[i] > -1e29f && (b < 0 || logits[i] > logits[b]) && tok_writes(m, i)) b = i;
+    return b < 0 ? m->tok_eos : b;
+}
+
+/* co_pick without the token no: the next best way on from here. */
+static int co_pick_not(co_model_t *m, const float *xrow, int grow, const int *seq, int len, float *logits, int no) {
+    int ng = m->no_repeat_ngram;
+    if (m->gpu_failed) return m->tok_eos;
+#ifdef USE_GGML
+    if (m->gpu) co_gpu_logits_row(m, grow, logits);
+    else
+#endif
+    qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
+    (void)grow;
+    if (ng > 0 && len + 1 >= ng)
+        for (int j = 0; j + ng <= len; j++)
+            if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    if (no >= 0 && no < m->vocab) logits[no] = -1e30f;
+    int b = 0;
+    for (int i = 1; i < m->vocab; i++) if (logits[i] > logits[b]) b = i;
+    return b;
+}
+
+static int gen_loop(const co_model_t *m, const int *ids, int n, int nf, int *from, int *to);
+#define CO_LOOP_EVERY 8          /* tokens between two looks for a loop while decoding */
+
+/* Greedy decoding for the audio the decoder is set up with. draft: tokens expected
+ * (verified in batches); its first n_force are forced. go_on: the token after the
+ * forced ones writes something (the decoder may not end or only punctuate there). */
+static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, const int *draft, int n_draft,
+                       int n_force, int go_on) {
     int seq[CO_MAX_LEN + CO_MULTI];
     int nrow = CO_MULTI > CO_PROMPT_LEN ? CO_MULTI : CO_PROMPT_LEN;
     float *xo = (float *)malloc((size_t)nrow * m->Hd * sizeof(float));
@@ -1464,7 +1557,10 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
     int lr = CO_PROMPT_LEN - 1;
     int len = CO_PROMPT_LEN;                    /* tokens in the KV cache */
     int pending = co_pick(m, xo + (size_t)lr * m->Hd, lr, best[lr], seq, len, logits);
+    if (n_force > n_draft) n_force = n_draft;
+    if (n_force > 0) pending = draft[0];
     int n_out = 0, dp = 0;                      /* dp: draft index expected next */
+    int checked = n_force, looped = 0;          /* tokens at the last look for a loop; one was met */
     int nb_max = CO_MULTI;                      /* adapts to how much of the draft holds */
     while (pending != m->tok_eos && n_out < max_new && len < CO_MAX_LEN) {
         if (m->cancel && __atomic_load_n(m->cancel, __ATOMIC_RELAXED)) break;
@@ -1504,7 +1600,10 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
         for (;;) {
             /* row r predicts the token after toks[r]; context is seq[0..len+r] */
             seq[len + r] = toks[r];
-            int pred = co_pick(m, xo + (size_t)r * m->Hd, r, best[r], seq, len + r + 1, logits);
+            int pred = n_out < n_force ? draft[n_out]
+                       : go_on && n_force > 0 && n_out == n_force
+                             ? co_pick_writing(m, xo + (size_t)r * m->Hd, r, seq, len + r + 1, logits)
+                             : co_pick(m, xo + (size_t)r * m->Hd, r, best[r], seq, len + r + 1, logits);
             if (r + 1 < nb && pred == toks[r + 1] && pred != m->tok_eos && n_out < max_new) {
                 ids[n_out++] = pred;
                 dp++;
@@ -1522,6 +1621,26 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
             if (nb_max > CO_MULTI) nb_max = CO_MULTI;
             if (nb_max < 4) nb_max = 4;
         }
+        /* In a stream a loop is stopped as it starts: the decoder goes back to the end of
+         * its first round and on with the best token that does not go round again (what
+         * follows the loop then comes from a clean context); a second loop ends the text. */
+        if (m->loop_guard && n_out - checked >= CO_LOOP_EVERY) {
+            checked = n_out;
+            int from = 0, to = 0;
+            if (gen_loop(m, ids, n_out, n_force, &from, &to)) {
+                int was = ids[from];
+                if (qwen_verbose >= 2)
+                    qa_log("[cohere stream] loop met at token %d of %d: %s\n", from, n_out,
+                           looped ? "the text ends there" : "another way is taken");
+                n_out = from;
+                len = CO_PROMPT_LEN + from;
+                checked = n_out;
+                if (looped) { pending = m->tok_eos; break; }
+                looped = 1;
+                co_batch(m, seq + len - 1, 1, len - 1, xo, best);
+                pending = co_pick_not(m, xo, 0, seq, len, logits, was);
+            }
+        }
     }
     if (em) co_emit_progress(m, em, ids, n_out, 1);
     co_stat_tok += n_out;
@@ -1531,7 +1650,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
 
 /* Transcribe one clip (<= 35 s). Returns text; perf in *enc_ms, *dec_ms, *ntok. */
 static char *co_clip(co_model_t *m, const float *x, int n, co_emit_t *em,
-                     const int *draft, int n_draft, int *out_ids, int *out_n,
+                     const int *draft, int n_draft, int n_force, int *out_ids, int *out_n,
                      float **ctc_hid, int *ctc_S,
                      double *enc_ms, double *dec_ms, int *ntok) {
     co_prof_init();
@@ -1552,7 +1671,7 @@ static char *co_clip(co_model_t *m, const float *x, int n, co_emit_t *em,
         if (ctc_hid) { *ctc_hid = hid; *ctc_S = S; }
         else free(hid);
         int ids[CO_MAX_LEN];
-        int k = S > 0 ? co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft) : 0;
+        int k = S > 0 ? co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft, n_force, 0) : 0;
         if (out_ids) memcpy(out_ids, ids, (size_t)k * sizeof(int));
         if (out_n) *out_n = k;
         double t2g = now_ms();
@@ -1587,7 +1706,7 @@ static char *co_clip(co_model_t *m, const float *x, int n, co_emit_t *em,
     if (co_prof_on > 0) co_prof[P_DSETUP] += now_ms() - t1;
     free(enc);
     int ids[CO_MAX_LEN];
-    int k = co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft);
+    int k = co_generate(m, ids, CO_MAX_LEN, em, draft, n_draft, n_force, 0);
     if (out_ids) memcpy(out_ids, ids, (size_t)k * sizeof(int));
     if (out_n) *out_n = k;
     double t2 = now_ms();
@@ -1668,14 +1787,14 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
             ctx->token_cb(" ", ctx->token_cb_userdata);
         float *dh = NULL;
         int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") && m->has_ctc;
-        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, NULL, NULL,
+        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, 0, NULL, NULL,
                            dbg ? &dh : NULL, dbg ? &dS : NULL,
                            &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
         if (dh) {
             /* debug: CTC end time of each character */
             int cap = (int)strlen(texts[c]) + 1;
             float *tm = (float *)malloc((size_t)cap * sizeof(float));
-            int ncp = co_ctc_times(m, dh, dS, texts[c], tm, cap);
+            int ncp = co_ctc_times(m, dh, dS, texts[c], tm, cap, NULL);
             const char *q = texts[c];
             for (int i = 0; i < ncp; i++) {
                 const char *s0 = q;
@@ -1707,20 +1826,39 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
 }
 
 /* ========================================================================
- * Streaming: sliding window re-decoded every chunk, LocalAgreement-2 on text
+ * Streaming: sliding window decoded again every chunk, LocalAgreement-2
  *
- * The committed text inside the window (`done`) is taken off the hypothesis,
- * the rest is compared with the previous step's and the common prefix is
- * committed. CTC forced alignment times the characters: past CO_TRIM_SEC the
- * window starts again CO_OVERLAP_SEC before the end of the committed text
+ * The committed tokens inside the window are forced on the decoder, which
+ * goes on after them, so committed text is never decoded a second time and
+ * nothing has to be matched against it. What follows is compared with the
+ * previous steps' and the common prefix is committed, in whole tokens; text
+ * CO_HOLD_SEC old that two steps agree on but for a word here and there is
+ * committed too, or a stretch of crosstalk stalls the window until it is
+ * dropped. A decoder loop is stopped as it starts (the decoder takes another
+ * way on from its first round); one that gets through is taken out. CTC
+ * forced alignment times the characters: past CO_TRIM_SEC the window starts
+ * again where a committed token ends, CO_OVERLAP_SEC before the end of the
+ * committed text, and the tokens before the cut leave the forced prefix
  * (without a CTC head: at a quiet point, checked by decoding the head). Past
  * CO_FORCE_SEC without a cut, everything is committed and the window restarts.
  * docs/cohere.md describes the details.
  * ======================================================================== */
 
 static double CO_TRIM_SEC = 15.0;   /* QUICKASR_COHERE_TRIM */
+static double CO_OVERLAP_SEC = 3.0; /* QUICKASR_COHERE_OVERLAP */
 #define CO_KEEP_SEC 4.0
 #define CO_FORCE_SEC 25.0
+#define CO_RESUME_TOKENS 4       /* context tokens forced when decoding resumes inside a window */
+#define CO_GAP_SEC 3.0           /* time without text, with speech in it, that is decoded again */
+#define CO_GAP_MARGIN 2.0        /* CTC score the new text may lose for each character it adds */
+#define CO_HIST 4                /* earlier steps' continuations the new one is compared with */
+#define CO_HOLD_SEC 6.0          /* text this old and still uncommitted: loose agreement commits it */
+#define CO_GO_MIN 3              /* characters the decoder has to add when it is made to go on */
+#define CO_LOOSE_RUN 3           /* characters in a row that count as agreeing */
+#define CO_LOOSE_MAX 400         /* characters compared */
+#define CO_LOOP_WIN 64           /* a loop: this many characters, half of them the same as */
+#define CO_LOOP_LAG 20           /* the one a fixed distance, up to this, before */
+#define CO_LOOP_TAIL 24          /* characters that tell whether the loop goes on */
 
 typedef struct { char *s; size_t n, cap; } co_str_t;
 
@@ -1736,61 +1874,17 @@ static void cs_append(co_str_t *b, const char *p, size_t n) {
 
 static void cs_set(co_str_t *b, const char *p, size_t n) { b->n = 0; cs_append(b, p ? p : "", p ? n : 0); }
 
-/* Byte offsets of the code points of s (plus the end): returns their count. */
-static int cp_offsets(const char *s, int *off, int cap) {
-    int k = 0;
-    size_t i = 0, n = strlen(s);
-    while (i < n && k < cap - 1) {
-        off[k++] = (int)i;
-        unsigned char c = (unsigned char)s[i];
-        i += c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-        if (i > n) i = n;
-    }
-    off[k] = (int)n;
-    return k;
-}
-
-static int cp_eq(const char *a, int ai, int al, const char *b, int bi, int bl) {
-    return al == bl && memcmp(a + ai, b + bi, (size_t)al) == 0;
-}
-
-/* Semi-global alignment: the prefix of `hay` that best matches all of `pat`
- * (edit distance over code points). Returns its length in bytes; *cost gets
- * the distance and *pat_cp the code points of pat. */
-static int align_prefix(const char *pat, const char *hay, int *cost, int *pat_cp) {
-    static int po[4096], ho[4096];
-    int np = cp_offsets(pat, po, 4096), nh = cp_offsets(hay, ho, 4096);
-    if (pat_cp) *pat_cp = np;
-    int *prev = (int *)malloc((size_t)(nh + 1) * sizeof(int));
-    int *cur = (int *)malloc((size_t)(nh + 1) * sizeof(int));
-    for (int j = 0; j <= nh; j++) prev[j] = j;
-    for (int i = 1; i <= np; i++) {
-        cur[0] = i;
-        for (int j = 1; j <= nh; j++) {
-            int sub = prev[j - 1] + !cp_eq(pat, po[i - 1], po[i] - po[i - 1], hay, ho[j - 1], ho[j] - ho[j - 1]);
-            int del = prev[j] + 1, ins = cur[j - 1] + 1;
-            cur[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
-        }
-        int *t = prev; prev = cur; cur = t;
-    }
-    int best = 0;
-    for (int j = 1; j <= nh; j++) if (prev[j] <= prev[best]) best = j;
-    if (cost) *cost = prev[best];
-    int r = ho[best];
-    free(prev); free(cur);
-    return r;
-}
-
-
 typedef struct {
     qwen_ctx_t *ctx;
     co_model_t *m;
     co_str_t total;      /* all committed text */
-    co_str_t done;       /* committed text inside the window */
     co_str_t prev;       /* previous step's uncommitted continuation */
+    co_str_t old[CO_HIST - 1]; /* other continuations seen since the last commit, newest first */
     double last_t;       /* stream time (s) where the last committed character ends, -1: unknown */
     int hyp[CO_MAX_LEN]; /* previous step's tokens for the window: the next step's draft */
     int n_hyp;
+    int nf;              /* the first nf of them are committed: the next step starts with them */
+    int open_punct;      /* a flush committed the punctuation after them; the decoder may write it again */
     int spaced;          /* language writes spaces between words (-1: undecided) */
 } co_stream_t;
 
@@ -1800,7 +1894,7 @@ static int st_spaced(co_stream_t *st, const char *sample) {
     return st->spaced != 0;
 }
 
-/* Commit text (append to total/done, adding a seam space when needed) and report the tail. */
+/* Commit text (append to total, adding a seam space when needed) and report the tail. */
 static void st_emit(co_stream_t *st, const char *commit, size_t n, const char *tail) {
     co_str_t c = {0};
     if (n > 0) {
@@ -1813,7 +1907,6 @@ static void st_emit(co_stream_t *st, const char *commit, size_t n, const char *t
         if (st->total.n == 0) while (a < n && isspace((unsigned char)commit[a])) a++;
         cs_append(&c, commit + a, n - a);
         cs_append(&st->total, c.s, c.n);
-        cs_append(&st->done, commit, n);
     }
     qwen_ctx_t *ctx = st->ctx;
     const char *cm = c.s ? c.s : "";
@@ -1821,8 +1914,6 @@ static void st_emit(co_stream_t *st, const char *commit, size_t n, const char *t
     else if (ctx->token_cb && c.n > 0) ctx->token_cb(cm, ctx->token_cb_userdata);
     free(c.s);
 }
-
-static double CO_OVERLAP_SEC = 3.0; /* QUICKASR_COHERE_OVERLAP */
 
 /* Longest common prefix of a and b on content characters (punctuation and
  * spaces ignored): byte offset in a just after the last matching content char. */
@@ -1839,20 +1930,65 @@ static size_t lcp_content(const char *a, const char *b) {
     }
 }
 
-/* If the content characters of pre are a prefix of those of s, the byte offset
- * in s after them (and after punctuation right behind); else -1. */
-static long content_prefix(const char *s, const char *pre) {
-    const char *ps = s, *pp = pre;
-    for (;;) {
-        unsigned cp = 0, cs = 0;
-        while (*pp) { const char *q = pp; cp = norm_cp(utf8_next(&q)); if (cp) break; pp = q; }
-        if (!*pp) break;
-        while (*ps) { const char *q = ps; cs = norm_cp(utf8_next(&q)); if (cs) break; ps = q; }
-        if (!*ps || cs != cp) return -1;
-        utf8_next(&pp); utf8_next(&ps);
+/* Content characters (letters and digits) in s[0..n). */
+static int content_count(const char *s, size_t n) {
+    int c = 0;
+    for (const char *q = s; *q && (size_t)(q - s) < n;) if (norm_cp(utf8_next(&q))) c++;
+    return c;
+}
+
+/* Content characters of s[0..n) into cp (and where each ends, as byte offsets), at most cap. */
+static int content_chars(const char *s, size_t n, unsigned *cp, size_t *end, int cap) {
+    int c = 0;
+    for (const char *q = s; *q && (size_t)(q - s) < n && c < cap;) {
+        unsigned u = norm_cp(utf8_next(&q));
+        if (u) { cp[c] = u; end[c] = (size_t)(q - s); c++; }
     }
-    while (*ps) { const char *q = ps; if (norm_cp(utf8_next(&q))) break; ps = q; }
-    return (long)(ps - s);
+    return c;
+}
+
+/* Loose agreement of a[0..lim) with b, an earlier continuation: the longest prefix of a
+ * that ends in CO_LOOSE_RUN or more characters b has in a row too, and of which, like
+ * of b up to there, three fifths are such runs in the same order. Two steps that differ
+ * in a word and meet again agree on what surrounds it. Returns the prefix's bytes. */
+static size_t agree_loose(const char *a, size_t lim, const char *b) {
+    unsigned *ca = (unsigned *)malloc(CO_LOOSE_MAX * sizeof(unsigned)), *cb = (unsigned *)malloc(CO_LOOSE_MAX * sizeof(unsigned));
+    size_t *ea = (size_t *)malloc(CO_LOOSE_MAX * sizeof(size_t)), *eb = (size_t *)malloc(CO_LOOSE_MAX * sizeof(size_t));
+    int na = content_chars(a, lim, ca, ea, CO_LOOSE_MAX), nb = content_chars(b, strlen(b), cb, eb, CO_LOOSE_MAX);
+    size_t best = 0;
+    if (na >= 2 * CO_LOOSE_RUN && nb >= CO_LOOSE_RUN) {
+        /* longest common subsequence, then its pairs from the start */
+        int W = nb + 1;
+        unsigned short *d = (unsigned short *)calloc((size_t)(na + 1) * W, sizeof(unsigned short));
+        for (int i = na - 1; i >= 0; i--)
+            for (int j = nb - 1; j >= 0; j--) {
+                unsigned short v = ca[i] == cb[j] ? (unsigned short)(d[(i + 1) * W + j + 1] + 1) : d[(i + 1) * W + j];
+                if (d[i * W + j + 1] > v) v = d[i * W + j + 1];
+                d[i * W + j] = v;
+            }
+        int *mt = (int *)malloc((size_t)na * sizeof(int));
+        for (int i = 0; i < na; i++) mt[i] = -1;
+        for (int i = 0, j = 0; i < na && j < nb;) {
+            if (ca[i] == cb[j] && d[i * W + j] == d[(i + 1) * W + j + 1] + 1) { mt[i] = j; i++; j++; }
+            else if (d[(i + 1) * W + j] >= d[i * W + j + 1]) i++;
+            else j++;
+        }
+        free(d);
+        int in_run = 0;   /* characters of a so far that are in runs */
+        for (int i = 0; i < na;) {
+            if (mt[i] < 0) { i++; continue; }
+            int e = i + 1;
+            while (e < na && mt[e] == mt[e - 1] + 1) e++;
+            if (e - i >= CO_LOOSE_RUN) {
+                in_run += e - i;
+                if (e >= 2 * CO_LOOSE_RUN && 5 * in_run >= 3 * e && 5 * in_run >= 3 * (mt[e - 1] + 1)) best = ea[e - 1];
+            }
+            i = e;
+        }
+        free(mt);
+    }
+    free(ca); free(cb); free(ea); free(eb);
+    return best;
 }
 
 /* Quietest 100 ms of x[lo, hi) (RMS over 1600 samples, step 400); -1 if none. */
@@ -1867,243 +2003,428 @@ static int quiet_point(const float *x, int lo, int hi) {
     return best;
 }
 
+/* off[j], j = 0..n: bytes of text (that of ids[0..n)) which the first j tokens give,
+ * -1 where they end inside a character (one written as several byte tokens) or their
+ * text is not a prefix of it: the tokens can only be split where off is not -1. */
+static long *tok_offsets(const co_model_t *m, const int *ids, int n, const char *text) {
+    long *off = (long *)malloc((size_t)(n + 1) * sizeof(long));
+    long last = 0;
+    off[0] = 0;
+    for (int j = 1; j <= n; j++) {
+        char *t = co_text(m, ids, j);
+        long l = (long)strlen(t);
+        int id = ids[j - 1];
+        int byte = id >= 0 && id < m->vocab && m->byte_of[id] >= 0;
+        if (strncmp(t, text, (size_t)l) != 0 || (byte && l == last)) off[j] = -1;
+        else off[j] = last = l;
+        free(t);
+    }
+    return off;
+}
+
+/* The decoder can fall into a loop ("you talk to people, you talk about it, you talk ...")
+ * that the n-gram ban does not stop when a word in it varies. A loop is CO_LOOP_WIN
+ * characters of which half repeat the one a fixed distance before (digits aside:
+ * counting repeats them). Finds the first in the text after the first nf of the tokens
+ * ids[0..n) and returns the tokens [*from, *to) that hold its repeats, the first round
+ * left in place; 0 if there is none. */
+static int loop_find(int n, int nf, const char *text, const long *off, int *from, int *to) {
+    enum { CAP = 1024 };
+    unsigned *c = (unsigned *)malloc(CAP * sizeof(unsigned));
+    size_t *e = (size_t *)malloc(CAP * sizeof(size_t));
+    int nc = content_chars(text, strlen(text), c, e, CAP);
+    int c0 = 0;   /* characters of the first nf tokens */
+    while (c0 < nc && e[c0] <= (size_t)off[nf]) c0++;
+    int cut = -1, end = -1;
+    for (int p = 1; p <= CO_LOOP_LAG && nc >= CO_LOOP_WIN; p++) {
+        int run = 0;   /* repeats in the window that ends at i */
+        for (int i = 0; i < nc; i++) {
+            run += i >= p && c[i] == c[i - p] && !(c[i] >= '0' && c[i] <= '9');
+            if (i >= CO_LOOP_WIN) { int j = i - CO_LOOP_WIN; run -= j >= p && c[j] == c[j - p] && !(c[j] >= '0' && c[j] <= '9'); }
+            if (i + 1 < CO_LOOP_WIN || 2 * run < CO_LOOP_WIN || i < c0) continue;
+            /* where in the window the repeats set in: three quarters of the next 2p characters */
+            int w = i + 1 - CO_LOOP_WIN, at = -1;
+            for (int a = w > p ? w : p; a + 2 * p <= i + 1 && at < 0; a++) {
+                int k = 0;
+                for (int b = a; b < a + 2 * p; b++) k += c[b] == c[b - p];
+                if (c[a] == c[a - p] && 4 * k >= 6 * p) at = a;
+            }
+            if (at < 0) at = w + CO_LOOP_WIN / 2;
+            if (at < c0) at = c0;
+            if (cut < 0 || at < cut) {
+                /* and where they stop. The period of a loop drifts as its words vary, so
+                 * it goes on for as long as half of the last CO_LOOP_TAIL characters
+                 * repeat at some distance; it ends with the last one that does. */
+                cut = at; end = i + 1;
+                for (int b = i + 2, q0 = p; b <= nc; b++) {
+                    int bq = 0, bk = 0;
+                    for (int q = 1; q <= CO_LOOP_LAG; q++) {
+                        int k = 0;
+                        for (int x = b - CO_LOOP_TAIL; x < b; x++) k += x >= q && c[x] == c[x - q];
+                        if (k > bk) { bk = k; bq = q; }
+                    }
+                    if (2 * bk < CO_LOOP_TAIL) break;
+                    q0 = bq;
+                    for (int x = b - 1; x >= end; x--) if (x >= q0 && c[x] == c[x - q0]) { end = x + 1; break; }
+                }
+            }
+            break;
+        }
+    }
+    int found = 0;
+    if (cut >= 0 && end > cut) {
+        size_t lo = cut > 0 ? e[cut - 1] : 0, hi = e[end - 1];
+        int j1 = n, j2 = n;
+        while (j1 > nf && (off[j1] < 0 || (size_t)off[j1] > lo)) j1--;
+        while (j2 > j1 && (off[j2] < 0 || (size_t)off[j2] > hi)) j2--;
+        if (j2 > j1) { *from = j1; *to = j2; found = 1; }
+    }
+    free(c); free(e);
+    return found;
+}
+
+/* loop_find on the tokens ids[0..n) while they are being decoded. */
+static int gen_loop(const co_model_t *m, const int *ids, int n, int nf, int *from, int *to) {
+    if (nf < 0) nf = 0;
+    if (n <= nf) return 0;
+    char *text = co_text(m, ids, n);
+    long *off = tok_offsets(m, ids, n, text);
+    int f = off[nf] >= 0 && loop_find(n, nf, text, off, from, to);
+    free(off); free(text);
+    return f;
+}
+
+/* Take the loops out of ids[0..n) after its first nf tokens; returns the tokens left. */
+static int loop_cut(const co_model_t *m, int *ids, int n, int nf) {
+    for (int round = 0; round < 6; round++) {
+        char *text = co_text(m, ids, n);
+        long *off = tok_offsets(m, ids, n, text);
+        int from = 0, to = 0, f = off[nf] >= 0 && loop_find(n, nf, text, off, &from, &to);
+        if (f && qwen_verbose >= 2)
+            qa_log("[cohere stream] loop: tokens %d-%d of %d taken out of \"%s\"\n", from, to, n, text + off[nf]);
+        free(off); free(text);
+        if (!f) break;
+        memmove(ids + from, ids + to, (size_t)(n - to) * sizeof(int));
+        n -= to - from;
+    }
+    return n;
+}
+
+/* The tokens of hyp[0..n) up to the last one with a content character: text committed
+ * at a flush is forced up to there, and its final punctuation, which the decoder puts
+ * at the end of any audio, is left for it to write again or not. */
+static int content_tokens(const char *text, const long *off, int n, int floor) {
+    int j = n;
+    while (j > floor && off[j - 1] >= 0 && off[j] >= 0 &&
+           content_count(text + off[j - 1], (size_t)(off[j] - off[j - 1])) == 0)
+        j--;
+    return j;
+}
+
+/* Drop the first j tokens of the window (its start moved past their audio). */
+static void st_shift(co_stream_t *st, int j) {
+    memmove(st->hyp, st->hyp + j, (size_t)(st->n_hyp - j) * sizeof(int));
+    st->n_hyp -= j;
+    st->nf -= j;
+}
+
+/* No continuation is left to compare the next step's with. */
+static void st_forget(co_stream_t *st) {
+    cs_set(&st->prev, "", 0);
+    for (int i = 0; i < CO_HIST - 1; i++) cs_set(&st->old[i], "", 0);
+}
+
+/* The uncommitted tail is final (a flush with no new audio): all tokens are committed. */
+static void st_commit_tail(co_stream_t *st) {
+    if (st->prev.n > 0) st_emit(st, st->prev.s, st->prev.n, "");
+    st_forget(st);
+    char *text = co_text(st->m, st->hyp, st->n_hyp);
+    long *off = tok_offsets(st->m, st->hyp, st->n_hyp, text);
+    st->nf = content_tokens(text, off, st->n_hyp, st->nf);
+    st->open_punct = st->nf < st->n_hyp;
+    free(off);
+    free(text);
+}
+
 /* Decode the window [b_sec, b_sec + n) and commit what two steps agree on (all of
  * it when final). Returns where to move the window start (samples, 0: keep). */
-static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int final) {
+static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec, int final) {
     qwen_ctx_t *ctx = st->ctx;
     co_model_t *m = st->m;
     int use_ctc = m->has_ctc;
     float *hid = NULL;
     int hS = 0;
-    char *hyp = co_clip(m, x, n, NULL, st->hyp, st->n_hyp, st->hyp, &st->n_hyp,
+    char *hyp = co_clip(m, x, n, NULL, st->hyp, st->n_hyp, st->nf, st->hyp, &st->n_hyp,
                         use_ctc ? &hid : NULL, use_ctc ? &hS : NULL,
                         &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
     double t0 = co_prof_on > 0 ? now_ms() : 0;
+    if (st->nf > st->n_hyp) st->nf = st->n_hyp;   /* decoding was cut short */
+    int keep = loop_cut(m, st->hyp, st->n_hyp, st->nf);
+    if (keep < st->n_hyp) {
+        st->n_hyp = keep;
+        free(hyp);
+        hyp = co_text(m, st->hyp, keep);
+    }
     int cap = (int)strlen(hyp) + 1, ncp = 0;
     float *tm = NULL;
+    float sc = CO_NO_SCORE;   /* CTC score of hyp */
     if (hid) {
         tm = (float *)malloc((size_t)cap * sizeof(float));
-        ncp = co_ctc_times(m, hid, hS, hyp, tm, cap);
+        ncp = co_ctc_times(m, hid, hS, hyp, tm, cap, &sc);
     }
-    /* Too little text for the speech in a long window (the decoder skipped some):
-     * decode the two halves, split at a quiet point near the middle, and keep that
-     * if it holds clearly more. */
-    if (tm && (double)n / QWEN_SAMPLE_RATE >= 8.0) {
-        double peak = 0, speech = 0;
-        for (int i = 0; i + 1600 <= n; i += 1600) {
-            double e = 0;
-            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
-            if (sqrt(e / 1600) > peak) peak = sqrt(e / 1600);
-        }
-        for (int i = 0; i + 1600 <= n; i += 1600) {
-            double e = 0;
-            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
-            if (sqrt(e / 1600) > 0.1 * peak && sqrt(e / 1600) > 0.003) speech += 0.1;
-        }
-        int content = 0;
-        for (const char *q = hyp; *q;) if (norm_cp(utf8_next(&q))) content++;
-        if (qwen_verbose >= 2)
-            qa_log("[cohere stream] density: %d chars, %.1fs speech in %.1fs\n", content, speech, (double)n / QWEN_SAMPLE_RATE);
-        if (speech >= 4.0 && content < 3.0 * speech) {
-            int split = quiet_point(x, (int)(0.4 * n), (int)(0.6 * n));
-            if (split <= 0) split = n / 2;
-            int ov = QWEN_SAMPLE_RATE;   /* the second half starts 1 s early */
-            float *h1 = NULL, *h2 = NULL;
-            int S1 = 0, S2 = 0;
-            char *t1 = co_clip(m, x, split, NULL, NULL, 0, NULL, NULL, &h1, &S1,
-                               &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-            char *t2 = co_clip(m, x + split - ov, n - split + ov, NULL, NULL, 0, NULL, NULL, &h2, &S2,
-                               &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-            size_t l1 = strlen(t1), l2 = strlen(t2);
-            float *m1 = (float *)malloc((l1 + 1) * sizeof(float)), *m2 = (float *)malloc((l2 + 1) * sizeof(float));
-            int c1 = h1 ? co_ctc_times(m, h1, S1, t1, m1, (int)l1 + 1) : 0;
-            int c2 = h2 ? co_ctc_times(m, h2, S2, t2, m2, (int)l2 + 1) : 0;
-            free(h1); free(h2);
-            /* part 2 without what ends inside the overlap, then a short repeat of part 1's end */
-            double off = (double)(split - ov) / QWEN_SAMPLE_RATE, cut_t = (double)split / QWEN_SAMPLE_RATE;
-            const char *q = t2;
-            int i2 = 0;
-            while (*q && i2 < c2 && m2[i2] >= 0 && off + m2[i2] <= cut_t + 0.04) { utf8_next(&q); i2++; }
-            for (int kk = 8; kk > 0; kk--) {
-                const char *r2 = q;
-                int j = 0;
-                for (; j < kk && *r2; j++) utf8_next(&r2);
-                size_t l = (size_t)(r2 - q);
-                if (l > 0 && l <= l1 && memcmp(t1 + l1 - l, q, l) == 0) { q = r2; i2 += j; break; }
-            }
-            int c_new = 0;
-            for (const char *r = t1; *r;) if (norm_cp(utf8_next(&r))) c_new++;
-            for (const char *r = q; *r;) if (norm_cp(utf8_next(&r))) c_new++;
-            if (qwen_verbose >= 2)
-                qa_log("[cohere stream] sparse: %d chars for %.1fs speech; halves at %.1fs give %d\n", content,
-                       speech, cut_t, c_new);
-            if (c_new > content * 1.3 + 4) {
-                size_t add = strlen(q);
-                char *nh = (char *)malloc(l1 + add + 1);
-                memcpy(nh, t1, l1);
-                memcpy(nh + l1, q, add + 1);
-                float *ntm = (float *)malloc((l1 + add + 1) * sizeof(float));
-                memcpy(ntm, m1, (size_t)c1 * sizeof(float));
-                int nn = c1;
-                for (; i2 < c2; i2++) ntm[nn++] = m2[i2] >= 0 ? (float)(off + m2[i2]) : -1.0f;
-                free(hyp); free(tm);
-                hyp = nh; tm = ntm; ncp = nn; cap = (int)(l1 + add + 1);
-            }
-            free(t1); free(t2); free(m1); free(m2);
-        }
-    }
-    /* The decoder sometimes ends early on a long window, leaving speech after its
-     * last word: decode that rest on its own and append it (up to twice). */
-    for (int round = 0; round < 2 && tm; round++) {
-        double nsec = (double)n / QWEN_SAMPLE_RATE;
-        double hend = ncp > 0 && tm[ncp - 1] >= 0 ? tm[ncp - 1] : 0.0;
-        if (nsec - hend < 3.0) break;
-        int s0 = (int)((hend > 0.5 ? hend - 0.5 : 0.0) * QWEN_SAMPLE_RATE);
-        if (s0 >= n || s0 == 0) break;   /* s0 == 0: the same audio again would give the same text */
-        /* speech after hend: 100 ms frames louder than a tenth of the window's loudest */
-        double peak = 0, spoken = 0;
+    long *off = tok_offsets(m, st->hyp, st->n_hyp, hyp);
+    while (st->nf > 0 && off[st->nf] < 0) st->nf--;
+    /* code point index of a byte offset of hyp */
+    #define CP_AT(o) ({ int _c = 0; for (const char *_q = hyp; *_q && (size_t)(_q - hyp) < (size_t)(o); ) { utf8_next(&_q); _c++; } _c; })
+    double nsec = (double)n / QWEN_SAMPLE_RATE;
+    /* The decoder sometimes leaves speech out of a long window: it ends early, or
+     * jumps ahead. The aligned times show it as CO_GAP_SEC or more between two
+     * characters (or after the last) with speech in between. Where the text ends
+     * early the decoder goes on from it, made to write at least a word; where it
+     * jumps, the audio from a few tokens before the gap is decoded again with those
+     * forced. What comes of it replaces the rest when it holds more and the CTC head
+     * finds it the better text for this audio (up to twice). Only after the
+     * committed tokens: those stay. */
+    int same_enc = 1;   /* the decoder is still set up with this window's audio */
+    double ce = st->last_t >= 0 ? st->last_t - b_sec : -1;   /* where the committed text ended */
+    for (int round = 0; round < 2 && tm && st->n_hyp > 0 && sc > CO_NO_SCORE; round++) {
+        double peak = 0;
         for (int i = 0; i + 1600 <= n; i += 1600) {
             double e = 0;
             for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
             e = sqrt(e / 1600);
             if (e > peak) peak = e;
         }
-        int h0 = (int)(hend * QWEN_SAMPLE_RATE) + 8000;
-        for (int i = h0 < 0 ? 0 : h0; i + 1600 <= n; i += 1600) {
-            double e = 0;
-            for (int j = 0; j < 1600; j++) e += (double)x[i + j] * x[i + j];
-            if (sqrt(e / 1600) > 0.1 * peak && sqrt(e / 1600) > 0.003) spoken += 0.1;
+        int cf = CP_AT(off[st->nf]), gi = -1;
+        double g0 = 0;
+        for (int i = cf; i <= ncp && gi < 0; i++) {
+            double a = i > 0 ? tm[i - 1] : 0.0, z = i < ncp ? tm[i] - 0.2 : nsec;
+            if (i == cf && ce >= 0 && ce < a) a = ce;   /* alignment moved it onto later speech */
+            if (a < 0 || z - a < CO_GAP_SEC) continue;
+            /* speech in the gap: 100 ms frames louder than a tenth of the window's loudest */
+            double spoken = 0;
+            for (int f = (int)(a * QWEN_SAMPLE_RATE) + 8000; f + 1600 <= (int)(z * QWEN_SAMPLE_RATE) && f + 1600 <= n; f += 1600) {
+                double e = 0;
+                for (int j = 0; j < 1600; j++) e += (double)x[f + j] * x[f + j];
+                if (sqrt(e / 1600) > 0.1 * peak && sqrt(e / 1600) > 0.003) spoken += 0.1;
+            }
+            if (spoken >= 1.0) { gi = i; g0 = a; }
         }
-        if (spoken < 1.0) break;
-        float *h2 = NULL;
-        int S2 = 0;
-        char *t2 = co_clip(m, x + s0, n - s0, NULL, NULL, 0, NULL, NULL, &h2, &S2,
-                           &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-        int cap2 = (int)strlen(t2) + 1;
-        float *tm2 = (float *)malloc((size_t)cap2 * sizeof(float));
-        int n2 = h2 ? co_ctc_times(m, h2, S2, t2, tm2, cap2) : 0;
-        free(h2);
-        /* drop what ends before hend (the overlap), then a short repeat of hyp's end */
-        double off = (double)s0 / QWEN_SAMPLE_RATE;
-        const char *q = t2;
-        int i2 = 0;
-        while (*q && i2 < n2 && tm2[i2] >= 0 && off + tm2[i2] <= hend + 0.04) { utf8_next(&q); i2++; }
-        size_t hl = strlen(hyp);
-        for (int kk = 8; kk > 0; kk--) {
-            const char *r2 = q;
-            int j = 0;
-            for (; j < kk && *r2; j++) utf8_next(&r2);
-            size_t l = (size_t)(r2 - q);
-            if (l > 0 && l <= hl && memcmp(hyp + hl - l, q, l) == 0) { q = r2; i2 += j; break; }
+        if (gi < 0) break;
+        /* jg: the tokens before the gap; the last CO_RESUME_TOKENS of them are the context
+         * (at the end of the text without its final punctuation, left to the decoder) */
+        int jg = st->n_hyp;
+        while (jg > st->nf && (off[jg] < 0 || CP_AT(off[jg]) > gi)) jg--;
+        /* nothing but punctuation after the gap: the text ends early */
+        int ends = gi == ncp || (off[jg] >= 0 && content_count(hyp + off[jg], strlen(hyp + off[jg])) == 0);
+        if (ends) { int je = content_tokens(hyp, off, st->n_hyp, st->nf); if (je < jg) jg = je; }
+        int tail = ends && same_enc && jg > 0;
+        int jc = tail ? 0 : jg > CO_RESUME_TOKENS ? jg - CO_RESUME_TOKENS : 0;
+        while (jc > 0 && off[jc] < 0) jc--;
+        int cc = CP_AT(off[jc]);
+        double ts = jc > 0 && cc > 0 && cc <= ncp && tm[cc - 1] >= 0 ? tm[cc - 1] : 0.0;
+        if (ts > g0) ts = g0;
+        int s0 = (int)(ts * QWEN_SAMPLE_RATE);
+        int ids2[CO_MAX_LEN], k2 = 0, nc = jg - jc;
+        char *t2;
+        if (tail) {
+            /* the text ends early: the decoder goes on from it, on the same audio */
+            double td = now_ms();
+            k2 = co_generate(m, ids2, CO_MAX_LEN, NULL, st->hyp, jg, jg, 1);
+            ctx->perf_decode_ms += now_ms() - td;
+            ctx->perf_text_tokens += k2;
+            t2 = co_text(m, ids2, k2);
+        } else {
+            if (jc == 0 || s0 <= 0 || s0 >= n) break;   /* the same audio again would give the same text */
+            t2 = co_clip(m, x + s0, n - s0, NULL, st->hyp + jc, nc, nc, ids2, &k2, NULL, NULL,
+                         &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+            same_enc = 0;
         }
+        int add = k2 - nc;
+        if (add < 0) add = 0;
+        if (jg + add > CO_MAX_LEN - CO_PROMPT_LEN) add = 0;
+        if (add > 0) {
+            /* a loop in the new text ends it */
+            int *cl = (int *)malloc((size_t)(jg + add) * sizeof(int));
+            memcpy(cl, st->hyp, (size_t)jg * sizeof(int));
+            memcpy(cl + jg, ids2 + nc, (size_t)add * sizeof(int));
+            add = loop_cut(m, cl, jg + add, jg) - jg;
+            memcpy(ids2 + nc, cl + jg, (size_t)add * sizeof(int));
+            free(cl);
+        }
+        int old_c = off[jg] >= 0 ? content_count(hyp + off[jg], strlen(hyp + off[jg])) : 0;
+        char *tail_s = co_text(m, ids2 + nc, add);
+        int new_c = content_count(tail_s, strlen(tail_s));
+        int more = add > 0 && new_c > old_c + (jg < st->n_hyp && old_c > 0 ? 2 : 0) && (!tail || new_c >= CO_GO_MIN);
+        /* the window's text with the new end, aligned to the same encoder states */
+        int *cand = (int *)malloc((size_t)(jg + add + 1) * sizeof(int));
+        memcpy(cand, st->hyp, (size_t)jg * sizeof(int));
+        memcpy(cand + jg, ids2 + nc, (size_t)add * sizeof(int));
+        char *ch = co_text(m, cand, jg + add);
+        int ccap = (int)strlen(ch) + 1, cn = 0;
+        float *ctm = (float *)malloc((size_t)ccap * sizeof(float)), sc2 = CO_NO_SCORE;
+        if (more) cn = co_ctc_times(m, hid, hS, ch, ctm, ccap, &sc2);
+        int take = more && sc2 > sc - CO_GAP_MARGIN * (new_c - old_c);
         if (qwen_verbose >= 2)
-            qa_log("[cohere stream] early end at %.2fs of %.2fs: rest decoded \"%s\"\n", hend, nsec, q);
-        if (!*q) { free(t2); free(tm2); break; }
-        size_t add = strlen(q);
-        char *nh = (char *)malloc(hl + add + 1);
-        memcpy(nh, hyp, hl);
-        memcpy(nh + hl, q, add + 1);
-        float *ntm = (float *)malloc((hl + add + 1) * sizeof(float));
-        memcpy(ntm, tm, (size_t)ncp * sizeof(float));
-        int nn = ncp;
-        for (; i2 < n2; i2++) ntm[nn++] = tm2[i2] >= 0 ? (float)(off + tm2[i2]) : -1.0f;
-        free(hyp); free(tm); free(t2); free(tm2);
-        hyp = nh; tm = ntm; ncp = nn; cap = (int)(hl + add + 1);
+            qa_log("[cohere stream] gap %.2f-%.2fs of %.2fs at %.1fs: %s %.2fs \"%s\" for \"%s\" (%d chars for %d, score %.1f for %.1f) -> %s\n",
+                   g0, gi < ncp ? tm[gi] : nsec, nsec, b_sec, tail ? "on" : "from", ts, tail_s, off[jg] >= 0 ? hyp + off[jg] : "?", new_c, old_c,
+                   sc2, sc, take ? "taken" : "kept");
+        free(tail_s);
+        free(t2);
+        if (!take) { free(cand); free(ch); free(ctm); break; }
+        memcpy(st->hyp, cand, (size_t)(jg + add) * sizeof(int));
+        st->n_hyp = jg + add;
+        free(cand); free(hyp); free(off); free(tm);
+        hyp = ch; tm = ctm; ncp = cn; sc = sc2;
+        off = tok_offsets(m, st->hyp, st->n_hyp, hyp);
     }
-    /* code point index of a byte offset of hyp */
-    #define CP_AT(off) ({ int _c = 0; for (const char *_q = hyp; *_q && (size_t)(_q - hyp) < (size_t)(off); ) { utf8_next(&_q); _c++; } _c; })
-    const char *rest = hyp;
-    if (st->done.n > 0) {
-        long cpx = content_prefix(hyp, st->done.s);
-        int cost = 0, pcp = 0, off = -1;
-        if (cpx < 0) off = align_prefix(st->done.s, hyp, &cost, &pcp);
-        if (cpx >= 0) rest = hyp + cpx;
-        else if (cost <= 2 + pcp / 4) rest = hyp + off;
-        else if (tm && st->last_t >= 0) {
-            /* keep what ends after the last committed character (with a margin: dropping
-             * new speech loses it for good, a repeat is caught below) */
-            double lt = st->last_t - b_sec - 0.3;
-            const char *q = hyp;
-            int i = 0;
-            while (*q && i < ncp && tm[i] >= 0 && tm[i] <= lt) { utf8_next(&q); i++; }
-            rest = q;
-            for (int kk = 8; kk > 0; kk--) {
-                const char *r2 = rest;
-                for (int j = 0; j < kk && *r2; j++) utf8_next(&r2);
-                size_t l = (size_t)(r2 - rest);
-                if (l > 0 && l <= st->done.n && memcmp(st->done.s + st->done.n - l, rest, l) == 0) { rest = r2; break; }
+    const char *rest = hyp + off[st->nf];
+    if (st->open_punct)
+        while (*rest) { const char *q = rest; if (norm_cp(utf8_next(&q))) break; rest = q; }
+    size_t r0 = (size_t)(rest - hyp);
+    size_t k = final ? strlen(rest) : lcp_content(rest, st->prev.s);
+    if (!final) {
+        /* a prefix an earlier step since the last commit had too; and of the text that
+         * ends CO_HOLD_SEC or more before the window does, what one loosely agrees on */
+        size_t lim = 0;
+        if (tm) {
+            int i = CP_AT(r0);
+            for (const char *q = rest; *q && i < ncp && tm[i] >= 0 && tm[i] <= nsec - CO_HOLD_SEC; i++) {
+                utf8_next(&q);
+                lim = (size_t)(q - rest);
             }
         }
+        for (int h = -1; h < CO_HIST - 1; h++) {
+            const char *b = h < 0 ? st->prev.s : st->old[h].s;
+            if (!b || !*b) continue;
+            size_t kk = h < 0 ? 0 : lcp_content(rest, b);
+            if (kk > k) k = kk;
+            if (lim > k && (kk = agree_loose(rest, lim, b)) > k) k = kk;
+        }
     }
-    size_t k = final ? strlen(rest) : lcp_content(rest, st->prev.s ? st->prev.s : "");
     if (!final && k > 0 && k < strlen(rest) && st_spaced(st, rest)) {
         /* commit whole words only */
         while (k > 0 && !isspace((unsigned char)rest[k - 1])) k--;
     }
+    if (final) {
+        st->nf = content_tokens(hyp, off, st->n_hyp, st->nf);
+        st->open_punct = st->nf < st->n_hyp;
+    } else {
+        /* commit whole tokens */
+        int j = st->n_hyp;
+        while (j > st->nf && (off[j] < 0 || (size_t)off[j] > r0 + k)) j--;
+        if (j > st->nf && (size_t)off[j] > r0) {
+            k = (size_t)off[j] - r0;
+            st->nf = j;
+            st->open_punct = 0;
+        } else {
+            k = 0;
+        }
+    }
     st_emit(st, rest, k, rest + k);
+    if (k > 0 || final) {
+        st_forget(st);
+    } else if (st->prev.n > 0 && strcmp(st->prev.s, rest) != 0) {
+        /* keep the previous continuation, unless an older one is the same */
+        int h = 0;
+        while (h < CO_HIST - 1 && strcmp(st->old[h].s, st->prev.s) != 0) h++;
+        if (h == CO_HIST - 1) h--;
+        co_str_t keep = st->old[h];
+        memmove(st->old + 1, st->old, (size_t)h * sizeof(co_str_t));
+        st->old[0] = keep;
+        cs_set(&st->old[0], st->prev.s, st->prev.n);
+    }
     cs_set(&st->prev, rest + k, strlen(rest + k));
-    size_t cend = (size_t)(rest - hyp) + k;
+    size_t cend = r0 + k;
     int ci = tm ? CP_AT(cend) : 0;
     /* Text committed by agreement was in the previous step's hypothesis too, so it
      * ends before that step's window did: cap the aligned time there (forced
      * alignment can pull the last characters onto later, untranscribed speech). */
-    double cap_t = (double)n / QWEN_SAMPLE_RATE - (final ? 0.0 : ctx->stream_chunk_sec);
+    double cap_t = nsec - (final ? 0.0 : ctx->stream_chunk_sec);
     if (tm) for (int i = 0; i < ci && i < ncp; i++) if (tm[i] > cap_t) tm[i] = (float)cap_t;
     if (k > 0 && tm && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) st->last_t = b_sec + tm[ci - 1];
     if (qwen_verbose >= 2)
-        qa_log("[cohere stream] b=%.1fs n=%.1fs hyp=\"%s\" commit=%zu last_t=%.2f\n", b_sec, n / 16000.0, hyp,
-               k, st->last_t);
+        qa_log("[cohere stream] b=%.1fs n=%.1fs forced=%d/%d hyp=\"%s\" commit=%zu last_t=%.2f\n", b_sec, nsec,
+               st->nf, st->n_hyp, hyp, k, st->last_t);
     int cut = 0;
-    if (!final && tm && (double)n / QWEN_SAMPLE_RATE > CO_TRIM_SEC && ci > 0 && ci <= ncp && tm[ci - 1] >= 0) {
-        double e = tm[ci - 1], nb = e - CO_OVERLAP_SEC;
-        if (st->last_t >= 0 && st->last_t - b_sec < e) e = st->last_t - b_sec, nb = e - CO_OVERLAP_SEC;
-        if (nb >= 1.0 && e <= (double)n / QWEN_SAMPLE_RATE - 0.3) {
-            /* done = the hypothesis' committed code points that end after nb */
-            const char *q = hyp, *start = NULL;
-            for (int i = 0; i < ci; i++) {
-                const char *here = q;
-                utf8_next(&q);
-                if (!start && tm[i] > nb + 0.04) start = here;
+    if (!final && tm && nsec > CO_TRIM_SEC && st->nf > 0) {
+        int cf = CP_AT(off[st->nf]);
+        double e = cf > 0 && cf <= ncp ? tm[cf - 1] : -1.0;
+        if (st->last_t >= 0 && st->last_t - b_sec < e) e = st->last_t - b_sec;
+        double nb = e - CO_OVERLAP_SEC;
+        if (nb >= 1.0 && e <= nsec - 0.3) {
+            /* the last committed token that ends by nb: the window starts after it */
+            int j = st->nf;
+            double te = 0;
+            for (; j > 0; j--) {
+                if (off[j] < 0) continue;
+                int c = CP_AT(off[j]);
+                if (c > 0 && c <= ncp && tm[c - 1] >= 0 && tm[c - 1] <= nb) { te = tm[c - 1]; break; }
             }
-            if (!start) start = hyp + cend;
-            cs_set(&st->done, start, (size_t)(hyp + cend - start));
-            cut = (int)(nb * QWEN_SAMPLE_RATE);
+            if (j > 0 && te >= 1.0) {
+                cut = (int)(te * QWEN_SAMPLE_RATE);
+                st_shift(st, j);
+            }
         }
         if (qwen_verbose >= 2)
-            qa_log("[cohere stream] trim: committed ends %.2fs -> cut %.2fs, done=\"%s\"\n", e,
-                   cut / 16000.0, cut ? st->done.s : "");
+            qa_log("[cohere stream] trim: committed ends %.2fs -> cut %.2fs, %d tokens kept forced\n", e,
+                   cut / 16000.0, cut ? st->nf : 0);
     }
     #undef CP_AT
     if (co_prof_on > 0) co_prof[P_NORM] += now_ms() - t0;
+    free(off);
     free(tm);
     free(hid);
     free(hyp);
     return cut;
 }
 
+/* 1 if a and b[0..bn) hold the same content characters. */
+static int content_same(const char *a, const char *b, size_t bn) {
+    const char *pa = a, *pb = b, *be = b + bn;
+    for (;;) {
+        unsigned ca = 0, cb = 0;
+        while (*pa && !(ca = norm_cp(utf8_next(&pa)))) {}
+        while (pb < be && *pb && !(cb = norm_cp(utf8_next(&pb)))) {}
+        if (pb > be) cb = 0;
+        if (!ca || !cb) return !ca && !cb;
+        if (ca != cb) return 0;
+    }
+}
 
-/* Try to move the window start to a quiet point whose text is all committed.
+/* st_step_guarded with the decoder stopping loops as they start. */
+static int st_step(co_stream_t *st, const float *x, int n, double b_sec, int final) {
+    st->m->loop_guard = 1;
+    int r = st_step_guarded(st, x, n, b_sec, final);
+    st->m->loop_guard = 0;
+    return r;
+}
+
+/* Without a CTC head: try to move the window start to a quiet point. The head up to
+ * it is decoded on its own, and the cut is taken when its text (punctuation aside)
+ * is that of the window's first committed tokens, which then leave the forced prefix.
  * x is the window [b, t]; returns the new start offset within it (0: no trim). */
 static int st_trim(co_stream_t *st, const float *x, int n) {
     int lo = (int)(2.0 * QWEN_SAMPLE_RATE), hi = n - (int)(CO_KEEP_SEC * QWEN_SAMPLE_RATE);
-    if (hi - lo < QWEN_SAMPLE_RATE || st->done.n == 0) return 0;
+    if (hi - lo < QWEN_SAMPLE_RATE || st->nf == 0) return 0;
     int c = quiet_point(x, lo, hi);
     if (c <= 0) return 0;
     qwen_ctx_t *ctx = st->ctx;
-    char *head = co_clip(st->m, x, c, NULL, st->hyp, st->n_hyp, NULL, NULL, NULL, NULL, &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-    int cost = 0, ncp = 0;
-    int p = align_prefix(head, st->done.s, &cost, &ncp);
-    /* the head must be (nearly) all inside the committed text */
-    int ok = head[0] && cost <= 2 + ncp / 5 && (size_t)p < st->done.n + 1;
-    if (ok && (size_t)p == st->done.n && cost > 0) ok = 0;  /* may run past what is committed */
+    char *head = co_clip(st->m, x, c, NULL, st->hyp, st->n_hyp, 0, NULL, NULL, NULL, NULL,
+                         &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
+    char *text = co_text(st->m, st->hyp, st->nf);
+    long *off = tok_offsets(st->m, st->hyp, st->nf, text);
+    int j = 0;
+    if (content_count(head, strlen(head)) > 0)
+        for (j = st->nf; j > 0; j--)
+            if (off[j] >= 0 && content_same(head, text, (size_t)off[j])) break;
     if (qwen_verbose >= 2)
-        qa_log("[cohere stream] trim at %.1fs head=\"%s\" cost=%d -> %s\n", c / 16000.0, head, cost,
-               ok ? "cut" : "keep");
+        qa_log("[cohere stream] trim at %.1fs head=\"%s\" -> %s\n", c / 16000.0, head, j > 0 ? "cut" : "keep");
+    free(off);
+    free(text);
     free(head);
-    if (!ok) return 0;
-    char *left = strdup(st->done.s + p);
-    cs_set(&st->done, left, strlen(left));
-    free(left);
+    if (j <= 0) return 0;
+    st_shift(st, j);
     return c;
 }
 
@@ -2117,7 +2438,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
     co_stream_t st;
     memset(&st, 0, sizeof(st));
     st.ctx = ctx; st.m = m; st.spaced = -1; st.last_t = -1;
-    cs_set(&st.total, "", 0); cs_set(&st.done, "", 0); cs_set(&st.prev, "", 0);
+    cs_set(&st.total, "", 0); st_forget(&st);
     double t_start = now_ms(), busy_ms = 0;
     ctx->perf_encode_ms = ctx->perf_decode_ms = 0;
     ctx->perf_text_tokens = 0;
@@ -2186,8 +2507,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
         int64_t end = base + have;
         if (flush == 1 && end <= t) {
             /* idle flush with nothing new to decode: the tail is final */
-            if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
-            cs_set(&st.prev, "", 0);
+            st_commit_tail(&st);
             st.last_t = (double)t / QWEN_SAMPLE_RATE;
             flushed = 1;
             continue;
@@ -2195,15 +2515,15 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
         if (flush == 2 && end > t) {
             /* pause reset with audio no step has decoded yet: decode it first */
             st_step(&st, buf + (b - base), (int)(end - b), (double)b / QWEN_SAMPLE_RATE, 1);
-            cs_set(&st.prev, "", 0);
+            st_forget(&st);
             t = end;
         }
         if (flush == 2) {
             /* pause reset: the next speech starts a fresh window */
             if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
-            cs_set(&st.prev, "", 0); cs_set(&st.done, "", 0);
+            st_forget(&st);
             b = t = end;
-            st.n_hyp = 0;
+            st.n_hyp = st.nf = st.open_punct = 0;
             continue;
         }
         int final = eof && end <= t + chunk;
@@ -2213,7 +2533,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
         t = nt;
         double step_t0 = now_ms();
         int ccut = st_step(&st, buf + (b - base), (int)(t - b), (double)b / QWEN_SAMPLE_RATE, final || flush);
-        if (flush) { flushed = 1; cs_set(&st.prev, "", 0); }
+        if (flush) { flushed = 1; st_forget(&st); }
         if (final) break;
         double win = (double)(t - b) / QWEN_SAMPLE_RATE;
         if (ccut > 0) {
@@ -2222,13 +2542,11 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
             int cut = m->has_ctc ? 0 : st_trim(&st, buf + (b - base), (int)(t - b));
             if (cut > 0) {
                 b += cut;
-                cs_set(&st.prev, "", 0);
-                st.n_hyp = 0;  /* the old tokens no longer start the window */
             } else if (win > CO_FORCE_SEC) {
                 if (st.prev.n > 0) st_emit(&st, st.prev.s, st.prev.n, "");
-                cs_set(&st.prev, "", 0); cs_set(&st.done, "", 0);
+                st_forget(&st);
                 b = t;
-                st.n_hyp = 0;
+                st.n_hyp = st.nf = st.open_punct = 0;
             }
         }
         busy_ms += now_ms() - step_t0;
@@ -2245,6 +2563,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
     /* compute time only (live, the rest is waiting for audio) */
     ctx->perf_total_ms = live ? busy_ms : now_ms() - t_start;
     if (!live) ctx->perf_audio_ms = 1000.0 * n_samples / QWEN_SAMPLE_RATE;
-    free(st.done.s); free(st.prev.s);
+    free(st.prev.s);
+    for (int i = 0; i < CO_HIST - 1; i++) free(st.old[i].s);
     return st.total.s;
 }

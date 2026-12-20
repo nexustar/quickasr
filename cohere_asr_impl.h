@@ -78,6 +78,7 @@ typedef struct {
     int ctc_V, ablank, has_ctc;
     char **apieces;      /* [ctc_V] piece text without "▁", lowercase; NULL if none */
     int achar_ascii[128];               /* single-character labels */
+    int abyte[256];                     /* labels of the byte pieces "<0xNN>", -1: none */
     unsigned *achar_cp; int *achar_id; int n_achar;
 
     /* tokenizer */
@@ -92,6 +93,7 @@ typedef struct {
     char lang_code[8];   /* "" for auto */
     int clean_mode;
     int no_repeat_ngram;
+    int loop_guard;      /* a stream step is decoding: a loop is stopped as it starts */
 
     /* mel */
     float *mel_fb;       /* [128, 257] */
