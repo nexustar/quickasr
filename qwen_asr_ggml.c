@@ -284,22 +284,44 @@ int qwen_ggml_list_devices(FILE *out, int json) {
     return 0;
 }
 
+/* The device --device names: NULL, with *err -1 (no GPU) or -2 (no such name) */
+static ggml_backend_dev_t pick_device(int *err) {
+    qa_ggml_setup();
+    if (strcasecmp(qwen_device, "gpu") == 0) {
+        ggml_backend_dev_t dev = default_device();
+        *err = dev ? 0 : -1;
+        return dev;
+    }
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name(qwen_device);
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
+        *err = -2;
+        return NULL;
+    }
+    *err = 0;
+    return dev;
+}
+
+int qwen_ggml_warmup(void) {
+    int err;
+    ggml_backend_dev_t dev = pick_device(&err);
+    if (!dev) return -1;
+    ggml_backend_t b = ggml_backend_dev_init(dev, NULL);
+    if (!b) {
+        qa_log("ggml: cannot initialize %s\n", ggml_backend_dev_name(dev));
+        return -1;
+    }
+    ggml_backend_free(b);
+    return 0;
+}
+
 int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     const qwen_config_t *cfg = &ctx->config;
     qwen_decoder_t *dec = &ctx->decoder;
 
-    qa_ggml_setup();
-    ggml_backend_dev_t dev;
-    if (strcasecmp(qwen_device, "gpu") == 0) {
-        dev = default_device();
-        if (!dev) return -1;
-    } else {
-        dev = ggml_backend_dev_by_name(qwen_device);
-        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
-            return -2;
-        }
-    }
+    int err;
+    ggml_backend_dev_t dev = pick_device(&err);
+    if (!dev) return err;
 
     gdec_t *g = (gdec_t *)calloc(1, sizeof(*g));
     if (!g) return -1;

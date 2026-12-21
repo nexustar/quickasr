@@ -134,6 +134,9 @@ static void usage(const char *prog) {
     fprintf(o, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
     fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1. The first\n");
     fprintf(o, "                GPU run compiles shaders, which can take ~10 s on macOS\n");
+    fprintf(o, "  --warmup      macOS: initialize --device and exit, without a model, so the\n");
+    fprintf(o, "                system has the GPU shaders compiled for the next run. Elsewhere\n");
+    fprintf(o, "                it exits at once\n");
     fprintf(o, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
     fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
     fprintf(o, "                default, gpu_default}\n");
@@ -276,6 +279,7 @@ int main(int argc, char **argv) {
     int past_text_conditioning_mode = -1; /* -1 auto, 0 off, 1 on */
     int skip_silence = -1;          /* -1: on for --stdin --stream */
     int list_devices = 0;
+    int warmup = 0;
     int emit_tokens = 1;
 
     for (int i = 1; i < argc; i++) {
@@ -338,6 +342,8 @@ int main(int argc, char **argv) {
             skip_silence = 0;
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             qwen_device = argv[++i];
+        } else if (strcmp(argv[i], "--warmup") == 0) {
+            warmup = 1;
         } else if (strcmp(argv[i], "--list-devices") == 0) {
             list_devices = 1;
             if (i + 1 < argc && strcmp(argv[i + 1], "json") == 0) {
@@ -380,6 +386,10 @@ int main(int argc, char **argv) {
         qwen_verbose = verbosity;
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
         return qwen_list_devices(stdout, list_devices == 2) == 0 ? 0 : 1;
+    }
+    if (warmup) {
+        qwen_verbose = verbosity;
+        return qwen_warmup_device() == 0 ? 0 : 1;
     }
     if (!input_wav && !use_stdin) {
         fprintf(stderr, "Error: no audio: give a file (%s <file>) or --stdin (%s -h for help)\n",

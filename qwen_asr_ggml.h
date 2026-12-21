@@ -15,6 +15,8 @@ void qa_ggml_setup(void);
 /* Print the ggml GPUs to out (--list-devices), marking the one
  * --device gpu picks; with json, as ",{...}" array elements. 0 on success. */
 int qwen_ggml_list_devices(FILE *out, int json);
+/* Initialize the --device GPU and free it again: compiles its shaders */
+int qwen_ggml_warmup(void);
 
 /* Upload the loaded decoder weights to the qwen_device GPU. 0 on success,
  * -1 when "gpu" finds none, -2 when no GPU has that name. */

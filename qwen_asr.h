@@ -397,6 +397,10 @@ extern const char *qwen_device;
 /* --list-devices: print the devices --device accepts to out, as text or,
  * with json, one JSON array. */
 int qwen_list_devices(FILE *out, int json);
+/* Initialize the --device GPU (macOS only; elsewhere nothing), without a model, so
+ * the system caches its compiled shaders for the next run; 0 on success (or
+ * nothing to do), -1 on failure */
+int qwen_warmup_device(void);
 
 /* Monitor mode: show inline Unicode symbols on stderr for streaming diagnostics.
  * Symbols: ▶ encoder  · prefill  ▪ decode  ▸ slow decode  ⟳ window eviction */

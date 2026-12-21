@@ -40,6 +40,17 @@ int qwen_list_devices(FILE *out, int json) {
     return 0;
 }
 
+int qwen_warmup_device(void) {
+    if (!qwen_device || strcasecmp(qwen_device, "cpu") == 0) return 0;
+    /* Only Metal compiles shaders when the device starts; Vulkan compiles each
+     * pipeline on first use, which this would not reach */
+#if defined(USE_GGML) && defined(__APPLE__)
+    return qwen_ggml_warmup();
+#else
+    return 0;
+#endif
+}
+
 void qa_cancel(qwen_ctx_t *ctx) {
     __atomic_store_n(&ctx->cancel, 1, __ATOMIC_RELAXED);
 }
