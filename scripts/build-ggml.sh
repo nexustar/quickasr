@@ -1,21 +1,26 @@
 #!/bin/bash
 # Fetch a pinned ggml release (checksum-verified) and build it for `make gpu`:
-# static with Metal on macOS; shared, with Vulkan and CPU as loadable backend
-# modules, elsewhere. GGML_SRC=dir builds a local checkout instead. The Vulkan
+# static with Metal on macOS, its shaders compiled here (the Metal Toolchain:
+# xcodebuild -downloadComponent MetalToolchain) and linked into the binary by
+# the Makefile, so the first GPU run does not compile them; shared, with Vulkan
+# and CPU as loadable backend modules, elsewhere. GGML_SRC=dir builds a local checkout instead. The Vulkan
 # build needs glslc and the Vulkan headers and loader, found through VULKAN_SDK
 # or the system (scripts/build-vulkan-tools.sh builds the first two).
 #
 # Usage: scripts/build-ggml.sh [outdir]    (default .ggml)
 set -euo pipefail
 
-GGML_VERSION=0.27.0
-GGML_SHA256=a4bec5021627a204984f8abd34781eb3bf5dee586b6337246c952d2103d7ef45
+GGML_VERSION=1.3.0
+GGML_SHA256=23607509b44d9a6ced6f0ebfbc19505c014a47395e8edd1082b1a9fc61322832
+# Patches applied to the release (scripts/ggml-*.patch); part of the source stamp
+PATCHES=$(ls "$(dirname "$0")"/ggml-*.patch 2>/dev/null | sort)
+stamp="$GGML_VERSION $(cat $PATCHES /dev/null | cksum | cut -d' ' -f1)"
 
 out=${1:-.ggml}
 src=${GGML_SRC:-$out/src}
 build=$out/build
 
-if [ -z "${GGML_SRC:-}" ] && [ "$(cat "$src/.version" 2>/dev/null)" != "$GGML_VERSION" ]; then
+if [ -z "${GGML_SRC:-}" ] && [ "$(cat "$src/.version" 2>/dev/null)" != "$stamp" ]; then
     rm -rf "$src" "$build"
     mkdir -p "$out"
     tarball="$out/ggml-$GGML_VERSION.tar.gz"
@@ -29,7 +34,8 @@ if [ -z "${GGML_SRC:-}" ] && [ "$(cat "$src/.version" 2>/dev/null)" != "$GGML_VE
     tar -xzf "$tarball" -C "$out" --exclude="ggml-$GGML_VERSION/.pi"
     rm "$tarball"
     mv "$out/ggml-$GGML_VERSION" "$src"
-    echo "$GGML_VERSION" > "$src/.version"
+    for p in $PATCHES; do patch -s -p1 -d "$src" < "$p"; done
+    echo "$stamp" > "$src/.version"
 fi
 
 # No OpenMP: libgomp would be one more runtime dependency to ship
@@ -37,7 +43,14 @@ opts=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_BLAS=OFF -DGGML_OPENMP
       -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF)
 case "$(uname -s)" in
     Darwin)
-        opts+=(-DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON) ;;
+        if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "the Metal shader compiler is missing: xcodebuild -downloadComponent MetalToolchain" >&2
+            exit 1
+        fi
+        # default.metallib (and ggml-tensor.metallib, for the tensor API of M5
+        # and later, with SDK 26+) land in $build/bin
+        opts+=(-DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=OFF
+               "-DGGML_METAL_MACOSX_VERSION_MIN=${MACOSX_DEPLOYMENT_TARGET:-13.3}") ;;
     *)
         # Unversioned sonames: shipped as plain files next to the binary
         opts+=(-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON
@@ -55,4 +68,8 @@ fi
 
 cmake -S "$src" -B "$build" ${gen[@]+"${gen[@]}"} "${opts[@]}" >/dev/null
 cmake --build "$build" -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >/dev/null
+# The Makefile links both metallibs in; an empty one means none (SDK < 26)
+if [ "$(uname -s)" = Darwin ] && [ ! -e "$build/bin/ggml-tensor.metallib" ]; then
+    : > "$build/bin/ggml-tensor.metallib"
+fi
 echo "ggml $GGML_VERSION built in $build"

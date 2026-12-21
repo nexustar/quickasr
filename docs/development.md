@@ -28,8 +28,13 @@ make blas       # produces quickasr.exe
 
 `make gpu` needs CMake. It runs `scripts/build-ggml.sh`, which downloads a pinned ggml
 release (checksum-verified) into `.ggml/` and builds it; `GGML_SRC=/path/to/ggml` builds a
-local checkout instead. On macOS ggml is linked statically and its Metal shaders are
-embedded as source. On Linux and Windows it also needs `glslc` and the Vulkan and
+local checkout instead. On macOS ggml is linked statically, and its Metal shaders are
+compiled at build time and linked into the binary (`scripts/ggml-metal-embedded-metallib.patch`
+lets ggml load them from there; a `GGML_SRC` checkout needs it applied too): compiled
+from source at run time, as ggml does by default, the first GPU run took 6-8 s whenever
+macOS had no cached copy. This needs the Metal Toolchain
+(`xcodebuild -downloadComponent MetalToolchain`); the tensor API kernels of M5 and later
+need SDK 26 or later. On Linux and Windows it also needs `glslc` and the Vulkan and
 SPIR-V headers and loader: the Vulkan SDK (found through `VULKAN_SDK`), distribution
 packages (e.g. `glslc libvulkan-dev spirv-headers` on Debian/Ubuntu;
 `mingw-w64-ucrt-x86_64-{cmake,vulkan-devel,shaderc,spirv-headers}` in MSYS2), or

@@ -212,6 +212,11 @@ $(TARGET): $(OBJS) main.o
 %.o: %.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# GPU build on macOS: links in ggml's pre-compiled Metal shaders
+METALLIB_DIR = $(abspath $(GGML_B))/bin
+qwen_asr_ggml.o: qwen_asr_ggml.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h qwen_asr_ggml.h
+	$(CC) $(CFLAGS) $(if $(and $(findstring -DUSE_GGML,$(CFLAGS)),$(filter Darwin,$(UNAME_S))),-DQUICKASR_METALLIB_DIR='"$(METALLIB_DIR)"') -c -o $@ $<
+
 # Debug build
 debug: CFLAGS = $(DEBUG_CFLAGS)
 debug: LDFLAGS += -fsanitize=address

@@ -37,7 +37,7 @@ jobs:
           path: |
             .vulkan
             .ggml
-          key: vulkan-ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-vulkan-tools.sh', 'scripts/build-ggml.sh') }}
+          key: vulkan-ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-vulkan-tools.sh', 'scripts/build-ggml.sh', 'scripts/ggml-*.patch') }}
 
       # Vulkan loader to link against; the driver's loader is used at run time
       - run: |
@@ -84,7 +84,11 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: .ggml
-          key: ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-ggml.sh') }}
+          key: ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-ggml.sh', 'scripts/ggml-*.patch') }}
+
+      # The Metal shader compiler, for ggml's shaders (a separate download since Xcode 26)
+      - if: matrix.key == 'darwin-arm64'
+        run: xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
       - run: scripts/build-darwin.sh
 
@@ -132,7 +136,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: .ggml
-          key: ggml-win32-x64-${{ hashFiles('scripts/build-ggml.sh') }}
+          key: ggml-win32-x64-${{ hashFiles('scripts/build-ggml.sh', 'scripts/ggml-*.patch') }}
 
       - run: scripts/build-windows.sh
 

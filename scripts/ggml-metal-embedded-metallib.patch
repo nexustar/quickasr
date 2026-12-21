@@ -1,0 +1,100 @@
+--- a/src/ggml-metal/CMakeLists.txt
++++ b/src/ggml-metal/CMakeLists.txt
+@@ -229,6 +229,8 @@
+         set(AIR_MM_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mul_mm_tensor_tensor.air")
+         # the tensor API needs OS 26+
+         set(XC_FLAGS_TENSOR ${XC_FLAGS} -mtargetos=${GGML_METAL_TARGET_OS}26.0${METAL_TARGET_SIM})
++        # -mtargetos replaces the minimum version; metal rejects both together
++        list(FILTER XC_FLAGS_TENSOR EXCLUDE REGEX "^-mmacosx-version-min=")
+         add_custom_command(
+             OUTPUT ${AIR_MM_TENSOR}
+             COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/mul_mm_tensor.metal -o ${AIR_MM_TENSOR}
+--- a/src/ggml-metal/ggml-metal-device.m
++++ b/src/ggml-metal/ggml-metal-device.m
+@@ -412,6 +412,36 @@
+ }
+ 
+ // look for <name>.metallib as a bundle resource, then next to the running binary
++static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name);
++
++// Pre-compiled metallibs linked into the program (name: "default" or
++// "ggml-tensor"). The program defines this to ship them inside its binary;
++// this weak default reports none, and the files next to the binary are used.
++const void * ggml_metal_embedded_metallib(const char * name, size_t * size);
++__attribute__((weak)) const void * ggml_metal_embedded_metallib(const char * name, size_t * size) {
++    (void) name;
++    *size = 0;
++    return NULL;
++}
++
++static id<MTLLibrary> ggml_metal_load_metallib(id<MTLDevice> device, NSBundle * bundle, NSString * name, NSError ** error) {
++    size_t size = 0;
++    const void * data = ggml_metal_embedded_metallib([name UTF8String], &size);
++    if (data && size > 0) {
++        // static data: nothing to free
++        dispatch_data_t dd = dispatch_data_create(data, size, dispatch_get_global_queue(0, 0), ^{});
++        id<MTLLibrary> lib = [device newLibraryWithData:dd error:error];
++        dispatch_release(dd);
++        return lib;
++    }
++    NSString * path = ggml_metal_find_metallib(bundle, name);
++    if (path == nil) {
++        return nil;
++    }
++    GGML_LOG_INFO("%s: loading '%s'\n", __func__, [path UTF8String]);
++    return [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:error];
++}
++
+ static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
+     NSError * error = nil;
+ 
+@@ -514,35 +544,28 @@
+     const int64_t t_start = ggml_time_us();
+ 
+     NSError * error = nil;
+-    NSString * path_lib = ggml_metal_find_metallib(bundle, @"default");
+-
+-    if (path_lib != nil) {
+-        // pre-compiled library found: a single combined default.metallib
+-        NSURL * libURL = [NSURL fileURLWithPath:path_lib];
+-        GGML_LOG_INFO("%s: loading '%s'\n", __func__, [path_lib UTF8String]);
++    id<MTLLibrary> lib_default = ggml_metal_load_metallib(device, bundle, @"default", &error);
+ 
+-        res->objs[0]        = [device newLibraryWithURL:libURL error:&error];
++    if (lib_default == nil && error != nil) {
++        GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
++        ggml_metal_library_free(res);
++        return NULL;
++    }
++
++    if (lib_default != nil) {
++        // pre-compiled library found: a single combined default.metallib
++        res->objs[0]        = lib_default;
+         res->single_library = true;
+-        if (!res->objs[0]) {
+-            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
+-            ggml_metal_library_free(res);
+-            return NULL;
+-        }
+ 
+         // the tensor API kernels are built into a separate metallib
+         if (ggml_metal_device_get_props(dev)->has_tensor) {
+-            NSString * path_mm = ggml_metal_find_metallib(bundle, @"ggml-tensor");
+-
+-            id<MTLLibrary> lib_mm = nil;
+-            if (path_mm != nil) {
+-                lib_mm = [device newLibraryWithURL:[NSURL fileURLWithPath:path_mm] error:&error];
+-                if (!lib_mm && error) {
+-                    GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
+-                }
++            id<MTLLibrary> lib_mm = ggml_metal_load_metallib(device, bundle, @"ggml-tensor", &error);
++            if (!lib_mm && error) {
++                GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
+             }
+ 
+             if (lib_mm) {
+-                GGML_LOG_INFO("%s: loaded '%s'\n", __func__, [path_mm UTF8String]);
++                GGML_LOG_INFO("%s: loaded the tensor API library\n", __func__);
+ 
+                 res->objs[GGML_METAL_LIB_MUL_MM] = [lib_mm retain];
+                 res->override_fns                = [[NSSet setWithArray:[lib_mm functionNames]] retain];

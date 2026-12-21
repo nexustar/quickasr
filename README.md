@@ -79,7 +79,8 @@ next to the binary). A macOS browser download is quarantined; clear it with
 Or build from source:
 ```bash
 make blas       # CPU (Accelerate on macOS; on Linux first: apt install libopenblas-dev)
-make gpu        # CPU plus --device gpu (Metal on macOS, Vulkan elsewhere; needs CMake)
+make gpu        # CPU plus --device gpu (Metal on macOS, Vulkan elsewhere; needs CMake,
+                # and on macOS the Metal Toolchain: xcodebuild -downloadComponent MetalToolchain)
 ```
 
 The model is downloaded on first use (the int8 copy of

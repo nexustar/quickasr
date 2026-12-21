@@ -829,4 +829,29 @@ float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_fram
     return out;
 }
 
+#if defined(__APPLE__) && defined(QUICKASR_METALLIB_DIR)
+/* ggml's Metal shaders, compiled at build time (scripts/build-ggml.sh) and
+ * linked in here: ggml loads them through this hook instead of compiling its
+ * shader source on the first GPU run (6-8 s whenever macOS had no cached copy).
+ * ggml-tensor.metallib holds the tensor API kernels of M5 and later; empty when
+ * the SDK lacks them. */
+#define QA_INCBIN(sym, file) \
+    __asm__(".section __TEXT,__const\n.p2align 4\n" \
+            ".globl _" #sym "_start\n_" #sym "_start:\n" \
+            ".incbin \"" QUICKASR_METALLIB_DIR "/" file "\"\n" \
+            ".globl _" #sym "_end\n_" #sym "_end:\n.text\n")
+QA_INCBIN(qa_metallib_default, "default.metallib");
+QA_INCBIN(qa_metallib_tensor, "ggml-tensor.metallib");
+extern const char qa_metallib_default_start[], qa_metallib_default_end[];
+extern const char qa_metallib_tensor_start[], qa_metallib_tensor_end[];
+
+const void *ggml_metal_embedded_metallib(const char *name, size_t *size) {
+    const char *s = NULL, *e = NULL;
+    if (strcmp(name, "default") == 0) { s = qa_metallib_default_start; e = qa_metallib_default_end; }
+    else if (strcmp(name, "ggml-tensor") == 0) { s = qa_metallib_tensor_start; e = qa_metallib_tensor_end; }
+    *size = s ? (size_t)(e - s) : 0;
+    return *size ? s : NULL;
+}
+#endif
+
 #endif /* USE_GGML */
