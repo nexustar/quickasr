@@ -132,6 +132,12 @@ Or via make:
 make test-stream-cache
 ```
 
+Cohere Transcribe 2 against its reference implementation (no text for silence, word times):
+
+```bash
+./asr_regression.py --cohere-check-only --binary ./quickasr --model-dir <nano dir>
+```
+
 Output format:
 - Each sample starts with a progress line: `START i/N`.
 - Live model text is shown while that sample is transcribed.

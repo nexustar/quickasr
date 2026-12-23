@@ -25,7 +25,8 @@ with these differences:
 - Offline mode splits audio longer than 30 s at quiet points into chunks of up to 35 s, as
   the reference implementation does; `-S` is not used.
 - The Qwen streaming options (`--past-text`, `--speech-gate`, `--stream-max-new-tokens`)
-  do not apply; `--stream-chunk-sec`, idle flush and pause reset do.
+  do not apply; `--stream-chunk-sec`, idle flush and pause reset do. `--skip-silence` has no
+  effect either: the model writes nothing for silence and for most noise without speech.
 
 ## Results
 
@@ -102,10 +103,11 @@ greedy decoding.
    loop that only shows with the text before it is removed afterwards, the first round
    and what follows it stay.
 5. Character times come from the model's CTC head (`aux_ctc`) by forced alignment of the
-   characters of the hypothesis; a character without a piece of its own in the head's
-   vocabulary is aligned as its UTF-8 byte pieces, the way the model's alignment tokenizer
-   writes it. Times of committed text are capped at the previous step's window end, since
-   that step already had the text.
+   hypothesis, split into the labels of the head's own BPE vocabulary as the reference
+   does: word by word, or token by token in Chinese and Japanese. The characters of a
+   label share its frames; one without a piece of its own is aligned as its UTF-8 bytes.
+   Times of committed text are capped at the previous step's window end, since that step
+   already had the text.
 6. Once the window is longer than 15 s, its start moves to where a committed token ends,
    3 s before the end of the committed text, and the tokens before the cut leave the forced
    prefix: the model keeps some audio, and its text, before the new speech. (A model
@@ -137,7 +139,7 @@ Environment variables (for experiments, not needed in normal use):
 
 | Variable | |
 |---|---|
-| `QUICKASR_COHERE_NO_REPEAT_NGRAM` | no-repeat n-gram size for decoding (default 6, `0` off): stops loops on repeated interjections |
+| `QUICKASR_COHERE_NO_REPEAT_NGRAM` | no-repeat n-gram size for decoding (default 6, `0` off): the third time an n-gram comes up it is ruled out, which stops loops on repeated interjections; a character written as several byte tokens counts once. Not in the reference |
 | `QUICKASR_COHERE_CLEAN=1` | clean transcript (fillers removed) instead of verbatim |
 | `QUICKASR_ENC_F32=1` | keep f32 copies of the encoder weights on the CPU: a little faster, more memory (Qwen3-ASR too; `QUICKASR_COHERE_ENC_F32` still works) |
 | `QUICKASR_COHERE_TRIM`, `QUICKASR_COHERE_OVERLAP` | streaming window length before a cut (15 s) and context kept (3 s) |
@@ -148,4 +150,8 @@ Environment variables (for experiments, not needed in normal use):
 `--debug` prints every streaming step (window, hypothesis, committed bytes, cuts).
 
 Reference checks: the mel spectrogram and encoder output match transformers (fp32)
-within 1e-4, and the offline text matches token for token on the test clips.
+within 1e-4 (its dither aside: noise of the same level, but not the same numbers), and with
+the n-gram ban off the offline text matches token for token, except where the model wavers
+with the noise in the reference too. The word end times are those of the reference's CTC
+head; its word boundary head, which refines them to 10 ms, is not used.
+`./asr_regression.py --cohere-check-only --model-dir <nano dir>` checks silence and word times.

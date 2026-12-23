@@ -1,8 +1,8 @@
 /*
  * cohere_asr.c - Cohere Transcribe 2 (cohere-transcribe-2.0, -nano)
  *
- * Front end (NeMo style, as transformers' CohereAsrFeatureExtractor without dither):
- *   preemphasis 0.97 -> STFT (n_fft 512, Hann 400 centered, hop 160, zero pad)
+ * Front end (NeMo style, as transformers' CohereAsrFeatureExtractor):
+ *   dither 1e-5 -> preemphasis 0.97 -> STFT (n_fft 512, Hann 400 centered, hop 160, zero pad)
  *   -> power -> 128 Slaney mel -> ln(x + 2^-24) -> per-bin mean/std over the clip
  * Encoder (FastConformer):
  *   Conv2D 3x3/2 (1->C) SiLU, 2x [depthwise 3x3/2 + pointwise 1x1, SiLU] (time/8, mel/8)
@@ -506,14 +506,40 @@ static void mel_frames(void *arg, int t0, int t1) {
     }
 }
 
+/* The noise the reference adds to the audio (1e-5, below a 16-bit step). Without it the
+ * features of digital silence are all zero, which the model has never seen: it writes
+ * text for them. Fixed by the position in the clip, so that a stream window that only
+ * grew keeps its features. */
+static const float *co_dither(co_model_t *m) {
+    if (m->dither) return m->dither;
+    float *d = (float *)malloc(CO_DITHER_N * sizeof(float));
+    if (!d) return NULL;
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < CO_DITHER_N; i += 2) {
+        double u[2];
+        for (int k = 0; k < 2; k++) {   /* xorshift64* */
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            u[k] = (double)((s * 0x2545F4914F6CDD1Dull) >> 11) / 9007199254740992.0;
+        }
+        double r = 1e-5 * sqrt(-2.0 * log(1.0 - u[0]));
+        d[i] = (float)(r * cos(2.0 * M_PI * u[1]));
+        d[i + 1] = (float)(r * sin(2.0 * M_PI * u[1]));
+    }
+    return m->dither = d;
+}
+
 /* [T, 128] normalized log-mel, T = n / 160 (the frames the HF extractor marks valid). */
-static float *co_mel(const co_model_t *m, const float *x, int n, int *out_T) {
+static float *co_mel(co_model_t *m, const float *x, int n, int *out_T) {
     int T = n / CO_HOP;
     *out_T = T;
     if (T < 2) return NULL;
-    float *mel = (float *)malloc((size_t)T * CO_MEL * sizeof(float));
-    co_melf_t mf = {m, x, n, mel};
+    const float *dither = co_dither(m);
+    float *mel = (float *)malloc((size_t)T * CO_MEL * sizeof(float)), *xd = (float *)malloc((size_t)n * sizeof(float));
+    if (!dither || !mel || !xd) { free(mel); free(xd); return NULL; }
+    for (int i = 0; i < n; i++) xd[i] = x[i] + dither[i % CO_DITHER_N];
+    co_melf_t mf = {m, xd, n, mel};
     co_par(mel_frames, &mf, T);
+    free(xd);
     for (int j = 0; j < CO_MEL; j++) {
         double mean = 0.0, var = 0.0;
         for (int t = 0; t < T; t++) mean += mel[(size_t)t * CO_MEL + j];
@@ -908,18 +934,48 @@ static unsigned norm_cp(unsigned c) {
     return c;
 }
 
+typedef struct { char *s; int id; } co_piece_t;
+static int piece_cmp(const void *a, const void *b) {
+    return strcmp(((const co_piece_t *)a)->s, ((const co_piece_t *)b)->s);
+}
+static int piece_id(const co_piece_t *v, int n, const char *s) {
+    co_piece_t k = {(char *)s, 0};
+    const co_piece_t *f = (const co_piece_t *)bsearch(&k, v, (size_t)n, sizeof(*v), piece_cmp);
+    return f ? f->id : -1;
+}
+typedef struct { unsigned cp; int id; } co_cpid_t;
+static int cpid_cmp(const void *a, const void *b) {
+    unsigned x = ((const co_cpid_t *)a)->cp, y = ((const co_cpid_t *)b)->cp;
+    return x < y ? -1 : x > y;
+}
+
+static unsigned merge_slot(int a, int b) {
+    return (((unsigned)a * 2654435761u) ^ ((unsigned)b * 40503u * 65537u)) >> 16;
+}
+static const co_merge_t *merge_find(const co_model_t *m, int a, int b) {
+    for (unsigned h = merge_slot(a, b);; h = (h + 1) % CO_MERGE_SLOTS) {
+        const co_merge_t *e = &m->amerge[h];
+        if (!e->id) return NULL;
+        if (e->a == a && e->b == b) return e;
+    }
+}
+
+/* The vocabulary of the CTC head (alignment_tokenizer/): BPE pieces with byte fallback,
+ * the word-start marker alone being the blank. */
 static int load_align_vocab(co_model_t *m, const char *model_dir) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/alignment_tokenizer/tokenizer.json", model_dir);
     size_t n = 0;
     char *js = read_text_file(path, &n);
     if (!js) return -1;
-    const char *end = js + n;
-    const char *vocab = js_get(js_get(js, end, "model"), end, "vocab");
-    if (!vocab || *vocab != '{') { free(js); return -1; }
-    m->apieces = (char **)calloc((size_t)m->ctc_V, sizeof(char *));
+    const char *end = js + n, *model = js_get(js, end, "model");
+    const char *vocab = js_get(model, end, "vocab"), *merges = js_get(model, end, "merges");
+    if (!vocab || *vocab != '{' || !merges || *merges != '[') { free(js); return -1; }
     m->ablank = -1;
     for (int i = 0; i < 256; i++) m->abyte[i] = -1;
+    co_piece_t *v = (co_piece_t *)calloc((size_t)m->ctc_V, sizeof(*v));
+    co_cpid_t *cs = (co_cpid_t *)malloc((size_t)m->ctc_V * sizeof(*cs));
+    int nv = 0, nc = 0;
     const char *vend = js_skip_value(vocab, end), *p = vocab + 1;
     while (p < vend) {
         p = js_ws(p, vend);
@@ -929,57 +985,59 @@ static int load_align_vocab(co_model_t *m, const char *model_dir) {
         p = js_ws(after, vend);
         if (*p == ':') p++;
         long id = strtol(p, (char **)&p, 10);
-        if (id >= 0 && id < m->ctc_V) {
-            if (!strcmp(key, "\xE2\x96\x81")) m->ablank = (int)id;
-            if (strlen(key) == 6 && !strncmp(key, "<0x", 3) && key[5] == '>') {
-                char *he = NULL;
-                long b = strtol(key + 3, &he, 16);
-                if (he == key + 5 && b >= 0 && b < 256) m->abyte[b] = (int)id;
-            }
-            /* drop "▁" and byte/special pieces; ASCII lowercase */
-            char *o = key, *q = key;
-            if (key[0] == '<' && strlen(key) > 2 && key[strlen(key) - 1] == '>') *o = '\0';
-            while (*q) {
-                if ((unsigned char)q[0] == 0xE2 && (unsigned char)q[1] == 0x96 && (unsigned char)q[2] == 0x81) { q += 3; continue; }
-                *o++ = (char)tolower((unsigned char)*q++);
-            }
-            *o = '\0';
-            if (key[0]) { free(m->apieces[id]); m->apieces[id] = key; key = NULL; }
-        }
-        free(key);
-        p = js_ws(p, vend);
-        if (*p == ',') p++;
+        if (id < 0 || id >= m->ctc_V || nv >= m->ctc_V) { free(key); continue; }
+        if (!strcmp(key, "\xE2\x96\x81")) m->ablank = (int)id;
+        unsigned b;
+        if (strlen(key) == 6 && sscanf(key, "<0x%2X>", &b) == 1) m->abyte[b] = (int)id;
+        const char *q = key;
+        unsigned c = *q ? utf8_next(&q) : 0;
+        if (c && !*q) { cs[nc].cp = c; cs[nc].id = (int)id; nc++; }
+        v[nv].s = key; v[nv].id = (int)id; nv++;
     }
+    qsort(v, (size_t)nv, sizeof(*v), piece_cmp);
+    qsort(cs, (size_t)nc, sizeof(*cs), cpid_cmp);
+    m->achar_cp = (unsigned *)malloc((size_t)(nc + 1) * sizeof(unsigned));
+    m->achar_id = (int *)malloc((size_t)(nc + 1) * sizeof(int));
+    m->n_achar = nc;
+    for (int i = 0; i < nc; i++) { m->achar_cp[i] = cs[i].cp; m->achar_id[i] = cs[i].id; }
+    free(cs);
+    /* merges: ["a", "b"] pairs, or "a b" */
+    m->amerge = (co_merge_t *)calloc(CO_MERGE_SLOTS, sizeof(co_merge_t));
+    const char *mend = js_skip_value(merges, end);
+    int rank = 0, bad = 0;
+    for (p = merges + 1; p < mend && rank < CO_MERGE_SLOTS / 2;) {
+        p = js_ws(p, mend);
+        if (*p != '[' && *p != '"') { p++; continue; }
+        const char *next = js_skip_value(p, mend);
+        char *a, *b;
+        if (*p == '[') {
+            a = js_string(js_ws(p + 1, next), next, &p);
+            while (p < next && *p != '"') p++;
+            b = p < next ? js_string(p, next, NULL) : strdup("");
+        } else {
+            a = js_string(p, next, NULL);
+            char *sp = strchr(a, ' ');
+            b = strdup(sp ? sp + 1 : "");
+            if (sp) *sp = '\0';
+        }
+        p = next;
+        char *ab = (char *)malloc(strlen(a) + strlen(b) + 1);
+        strcpy(ab, a); strcat(ab, b);
+        int ia = piece_id(v, nv, a), ib = piece_id(v, nv, b), id = piece_id(v, nv, ab);
+        if (ia >= 0 && ib >= 0 && id > 0) {
+            if (!merge_find(m, ia, ib)) {
+                unsigned h = merge_slot(ia, ib);
+                while (m->amerge[h].id) h = (h + 1) % CO_MERGE_SLOTS;
+                m->amerge[h] = (co_merge_t){ia, ib, id, rank};
+            }
+        } else bad++;
+        rank++;
+        free(a); free(b); free(ab);
+    }
+    for (int i = 0; i < nv; i++) free(v[i].s);
+    free(v);
     free(js);
-    /* single-character pieces -> label (the first id wins) */
-    for (int i = 0; i < 128; i++) m->achar_ascii[i] = -1;
-    m->achar_cp = (unsigned *)malloc((size_t)m->ctc_V * sizeof(unsigned));
-    m->achar_id = (int *)malloc((size_t)m->ctc_V * sizeof(int));
-    m->n_achar = 0;
-    for (int id = 0; id < m->ctc_V; id++) {
-        const char *q = m->apieces[id];
-        if (!q) continue;
-        unsigned c = utf8_next(&q);
-        if (*q) continue;
-        c = norm_cp(c);
-        if (!c) continue;
-        if (c < 0x80) { if (m->achar_ascii[c] < 0) m->achar_ascii[c] = id; continue; }
-        m->achar_cp[m->n_achar] = c; m->achar_id[m->n_achar] = id; m->n_achar++;
-    }
-    /* sort by code point (insertion into place is fine for a few thousand) */
-    for (int i = 1; i < m->n_achar; i++) {
-        unsigned c = m->achar_cp[i]; int id = m->achar_id[i], j = i - 1;
-        while (j >= 0 && (m->achar_cp[j] > c || (m->achar_cp[j] == c && m->achar_id[j] > id))) {
-            m->achar_cp[j + 1] = m->achar_cp[j]; m->achar_id[j + 1] = m->achar_id[j]; j--;
-        }
-        m->achar_cp[j + 1] = c; m->achar_id[j + 1] = id;
-    }
-    /* keep the first (lowest id) of duplicates: binary search may land on any; dedup */
-    int w = 0;
-    for (int i = 0; i < m->n_achar; i++)
-        if (w == 0 || m->achar_cp[w - 1] != m->achar_cp[i]) { m->achar_cp[w] = m->achar_cp[i]; m->achar_id[w] = m->achar_id[i]; w++; }
-    m->n_achar = w;
-    return m->ablank >= 0 ? 0 : -1;
+    return m->ablank >= 0 && rank > 0 && bad == 0 ? 0 : -1;
 }
 
 /* log-sum-exp of rows of a [rows, V] matrix */
@@ -1001,10 +1059,8 @@ static void lse_rows(void *arg, int s0, int e0) {
     free(buf);
 }
 
-/* Label id of a single normalized code point in the alignment vocabulary, -1 if none. */
+/* Label of a single-character piece, -1 if none. */
 static int co_char_label(const co_model_t *m, unsigned c) {
-    if (c < 0x80) return m->achar_ascii[c];
-    /* binary search in the sorted (code point, id) table */
     int lo = 0, hi = m->n_achar - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
@@ -1014,53 +1070,142 @@ static int co_char_label(const co_model_t *m, unsigned c) {
     return -1;
 }
 
-/* CTC labels of a content character (norm_cp'd): its own piece, or, as the alignment
- * tokenizer writes a character without one, the pieces of its UTF-8 bytes. Returns
- * how many (0: none), in out[4]. */
-static int co_char_labels(const co_model_t *m, unsigned c, int *out) {
-    int id = co_char_label(m, c);
-    if (id >= 0) { out[0] = id; return 1; }
-    if (c < 0x80) return 0;
-    unsigned char b[4];
-    int n = 0;
-    if (c < 0x800) { b[n++] = (unsigned char)(0xC0 | (c >> 6)); }
-    else if (c < 0x10000) { b[n++] = (unsigned char)(0xE0 | (c >> 12)); b[n++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); }
-    else {
-        b[n++] = (unsigned char)(0xF0 | (c >> 18)); b[n++] = (unsigned char)(0x80 | ((c >> 12) & 0x3F));
-        b[n++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
+static int is_digit_cp(unsigned c) {
+    return (c >= '0' && c <= '9') || (c >= 0x660 && c <= 0x669) || (c >= 0xFF10 && c <= 0xFF19);
+}
+
+/* A character as the alignment vocabulary writes it: NFKC and case folding, for the
+ * scripts of the model's languages, without punctuation and symbols. Returns how many
+ * characters it gives (0 to 2), in out. */
+static int align_cp(unsigned c, unsigned *out) {
+    if (c >= 0xFF01 && c <= 0xFF5E) c -= 0xFEE0;                       /* fullwidth ASCII */
+    out[0] = c;
+    if (c < 0x80) { out[0] = (unsigned)tolower((int)c); return isalnum((int)c) != 0; }
+    if (c < 0xC0) {
+        static const struct { unsigned short c; char to; } sup[] = {
+            {0xAA, 'a'}, {0xBA, 'o'}, {0xB2, '2'}, {0xB3, '3'}, {0xB9, '1'}};
+        if (c == 0xB5) { out[0] = 0x3BC; return 1; }
+        for (int i = 0; i < 5; i++) if (sup[i].c == c) { out[0] = (unsigned)sup[i].to; return 1; }
+        if (c >= 0xBC && c <= 0xBE) { out[0] = c == 0xBE ? '3' : '1'; out[1] = c == 0xBD ? '2' : '4'; return 2; }
+        return 0;
     }
-    b[n++] = (unsigned char)(0x80 | (c & 0x3F));
+    if (c == 0xD7 || c == 0xF7) return 0;
+    if (c <= 0xDE) { out[0] = c + 0x20; return 1; }
+    if (c == 0xDF || c == 0x1E9E) { out[0] = out[1] = 's'; return 2; }
+    if (c >= 0x100 && c <= 0x17F) {
+        if (c == 0x130) out[0] = 'i';
+        else if (c == 0x178) out[0] = 0xFF;
+        else if (c == 0x17F) out[0] = 's';
+        else if ((c >= 0x139 && c <= 0x148) || c >= 0x179) out[0] = c + (c & 1);
+        else if (c != 0x131 && c != 0x138 && c != 0x149) out[0] = c | 1;
+        return 1;
+    }
+    if (c == 0x1A0 || c == 0x1AF) { out[0] = c + 1; return 1; }        /* O and U with horn */
+    if (c >= 0x384 && c <= 0x3CE) {                                    /* Greek */
+        if (c <= 0x385 || c == 0x387) return 0;
+        if (c == 0x386) out[0] = 0x3AC;
+        else if (c >= 0x388 && c <= 0x38A) out[0] = c + 37;
+        else if (c == 0x38C) out[0] = 0x3CC;
+        else if (c == 0x38E || c == 0x38F) out[0] = c + 63;
+        else if (c >= 0x391 && c <= 0x3AB) out[0] = c + 32;
+        else if (c == 0x3C2) out[0] = 0x3C3;
+        return 1;
+    }
+    if (c >= 0x400 && c <= 0x42F) { out[0] = c + (c < 0x410 ? 80 : 32); return 1; }
+    if (c == 0x60C || c == 0x61B || c == 0x61F || (c >= 0x66A && c <= 0x66D) || c == 0x6D4) return 0;
+    if (c >= 0x1E00 && c <= 0x1EFF) { if (c < 0x1E96 || c > 0x1E9F) out[0] = c | 1; return 1; }
+    if (c >= 0x2000 && c <= 0x2BFF) return 0;                          /* punctuation, symbols */
+    if (c >= 0x3000 && c <= 0x303F) return c >= 0x3005 && c <= 0x3007;
+    if (c == 0x30A0 || c == 0x30FB) return 0;
+    if ((c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF5F && c <= 0xFF65) || (c >= 0xFFE0 && c <= 0xFFFF)) return 0;
+    if ((c >= 0xD800 && c <= 0xF8FF) || (c >= 0x1F000 && c <= 0x1FFFF)) return 0;
+    return 1;
+}
+
+/* A CTC label and the characters of the text it stands for (code point indices). */
+typedef struct { int id, from, to; } co_label_t;
+
+/* Labels of one word: cp[0..n) are its characters, the first at index i0 of the text.
+ * lab holds 4 * n + 1 more. Returns how many. */
+static int co_word_labels(const co_model_t *m, const unsigned *cp, int n, int i0, co_label_t *lab) {
+    int k = 0;
+    lab[k++] = (co_label_t){m->ablank, -1, -1};     /* the word-start marker */
     for (int i = 0; i < n; i++) {
-        if (m->abyte[b[i]] < 0) return 0;
-        out[i] = m->abyte[b[i]];
+        unsigned out[2];
+        int no = align_cp(cp[i], out);
+        if ((cp[i] == '.' || cp[i] == 0x66B) && i > 0 && i + 1 < n && is_digit_cp(cp[i - 1]) && is_digit_cp(cp[i + 1])) {
+            out[0] = '.';                           /* a decimal point */
+            no = 1;
+        }
+        for (int j = 0; j < no; j++) {
+            int id = co_char_label(m, out[j]);
+            if (id >= 0) { lab[k++] = (co_label_t){id, i0 + i, i0 + i}; continue; }
+            char b[5], *e = b;                      /* no piece of its own: its UTF-8 bytes */
+            utf8_put(&e, out[j]);
+            for (char *q = b; q < e; q++)
+                if (m->abyte[(unsigned char)*q] >= 0) lab[k++] = (co_label_t){m->abyte[(unsigned char)*q], i0 + i, i0 + i};
+        }
     }
-    return n;
+    for (;;) {
+        int at = -1;
+        const co_merge_t *best = NULL;
+        for (int i = 0; i + 1 < k; i++) {
+            const co_merge_t *e = merge_find(m, lab[i].id, lab[i + 1].id);
+            if (e && (!best || e->rank < best->rank)) { best = e; at = i; }
+        }
+        if (!best) break;
+        lab[at].id = best->id;
+        if (lab[at].from < 0) lab[at].from = lab[at + 1].from;
+        lab[at].to = lab[at + 1].to;
+        memmove(lab + at + 1, lab + at + 2, (size_t)(k - at - 2) * sizeof(*lab));
+        k--;
+    }
+    if (lab[0].id == m->ablank) { k--; memmove(lab, lab + 1, (size_t)k * sizeof(*lab)); }
+    return k;
+}
+
+static int co_no_space_lang(const co_model_t *m, const char *joined);
+
+/* CTC labels of text, as the reference aligns it: word by word, or, for Chinese and
+ * Japanese, token by token (off[0..n_tok]: where the tokens end, from tok_offsets).
+ * lab holds 5 * strlen(text) + 1. *n_cp: the code points of text. */
+static int co_labels(const co_model_t *m, const char *text, const long *off, int n_tok, co_label_t *lab, int *n_cp) {
+    int by_token = co_no_space_lang(m, text), L = 0, nw = 0, i = 0, j = 0;
+    unsigned *w = (unsigned *)malloc((strlen(text) + 1) * sizeof(unsigned));
+    for (const char *q = text; *q; i++) {
+        long at = (long)(q - text);
+        int split = 0;
+        while (by_token && j <= n_tok && off[j] <= at) split |= off[j++] == at;
+        unsigned c = utf8_next(&q);
+        int space = c == 0x3000 || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F ||
+                    (c < 0x80 && isspace((int)c));
+        if ((split || space) && nw > 0) { L += co_word_labels(m, w, nw, i - nw, lab + L); nw = 0; }
+        if (!space) w[nw++] = c;
+    }
+    if (nw > 0) L += co_word_labels(m, w, nw, i - nw, lab + L);
+    free(w);
+    *n_cp = i;
+    return L;
 }
 
 #define CO_NO_SCORE (-1e30f)
 
 /* End time (s from the window start) of each code point of text, by Viterbi forced
- * alignment of its characters' labels on the CTC head; returns the code point count.
- * A character the head has no label for gets the time of the one before. *score: the
- * log-probability of the best path (CO_NO_SCORE: not aligned), comparable between
- * texts aligned to the same states. */
-static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, float *times, int cap,
-                        float *score) {
-    int nh = 0, L = 0;
-    int *lab = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));
-    int *lcp = (int *)malloc((size_t)(strlen(text) + 1) * sizeof(int));  /* label -> code point index */
-    for (const char *q = text; *q && nh < cap;) {
-        unsigned c = norm_cp(utf8_next(&q));
-        times[nh] = -1.0f;
-        int ids[4], nl = c ? co_char_labels(m, c, ids) : 0;
-        for (int i = 0; i < nl; i++) { lab[L] = ids[i]; lcp[L] = nh; L++; }
-        nh++;
-    }
+ * alignment of its labels on the CTC head; returns the code point count. off[0..n_tok]:
+ * tok_offsets of text. A character without a label gets the time of the one before.
+ * *score: the log-probability of the best path (CO_NO_SCORE: not aligned), comparable
+ * between texts aligned to the same states. */
+static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, const long *off, int n_tok,
+                        float *times, float *score) {
+    int nh = 0;
+    co_label_t *lab = (co_label_t *)malloc((5 * strlen(text) + 1) * sizeof(*lab));
+    int L = co_labels(m, text, off, n_tok, lab, &nh);
+    for (int i = 0; i < nh; i++) times[i] = -1.0f;
     int reps = 0;
-    for (int i = 1; i < L; i++) reps += lab[i] == lab[i - 1];
+    for (int i = 1; i < L; i++) reps += lab[i].id == lab[i - 1].id;
     int split = S >= L + reps ? 1 : 2 * S >= L + reps ? 2 : 0;
     if (score) *score = CO_NO_SCORE;
-    if (L == 0 || split == 0) { free(lab); free(lcp); return nh; }
+    if (L == 0 || split == 0) { free(lab); return nh; }
 
     /* log-softmax over the vocabulary, kept only for the labels used and the blank */
     int V = m->ctc_V;
@@ -1073,7 +1218,7 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
     co_par(lse_rows, &lt, S);
     for (int t = 0; t < S; t++) {
         const float *r = lg + (size_t)t * V;
-        for (int i = 0; i < L; i++) lp[(size_t)t * (L + 1) + i] = r[lab[i]] - lse[t];
+        for (int i = 0; i < L; i++) lp[(size_t)t * (L + 1) + i] = r[lab[i].id] - lse[t];
         lp[(size_t)t * (L + 1) + L] = r[m->ablank] - lse[t];
     }
     free(lse);
@@ -1095,7 +1240,7 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
             } else {
                 best = dp[s2]; from = 0;
                 if (s2 >= 1 && dp[s2 - 1] > best) { best = dp[s2 - 1]; from = 1; }
-                if (s2 >= 2 && (s2 & 1) && lab[s2 / 2] != lab[s2 / 2 - 1] && dp[s2 - 2] > best) { best = dp[s2 - 2]; from = 2; }
+                if (s2 >= 2 && (s2 & 1) && lab[s2 / 2].id != lab[s2 / 2 - 1].id && dp[s2 - 2] > best) { best = dp[s2 - 2]; from = 2; }
             }
             nd[s2] = best <= NEG / 2 ? NEG : best + e;
             bp[(size_t)t * NS + s2] = from;
@@ -1106,13 +1251,20 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
     if (NS >= 2 && dp[NS - 2] > dp[NS - 1]) s2 = NS - 2;
     if (dp[s2] > NEG / 2) {
         if (score) *score = dp[s2] / split;
-        /* walk back; the last frame of each label's state gives its end */
-        for (int t = T - 1; t >= 0; t--) {
-            if ((s2 & 1) && times[lcp[s2 / 2]] < 0) times[lcp[s2 / 2]] = (float)(t + 1) * 0.08f / split;
-            s2 -= bp[(size_t)t * NS + s2];
+        /* walk back; a label's characters share the frames of its state */
+        for (int t = T - 1, last = T - 1; t >= 0; t--) {
+            int to = s2 - bp[(size_t)t * NS + s2];
+            if ((s2 & 1) && (to != s2 || t == 0)) {
+                const co_label_t *l = &lab[s2 / 2];
+                for (int i = l->from, k = l->to - l->from + 1; i <= l->to; i++)
+                    if (times[i] < 0)
+                        times[i] = (t + (float)(last + 1 - t) * (i - l->from + 1) / k) * 0.08f / split;
+            }
+            if (to != s2) last = t - 1;
+            s2 = to;
         }
     }
-    free(dp); free(nd); free(bp); free(lp); free(lab); free(lcp);
+    free(dp); free(nd); free(bp); free(lp); free(lab);
     float last = -1.0f;
     for (int i = 0; i < nh; i++) {
         if (times[i] >= 0) last = times[i];
@@ -1315,8 +1467,7 @@ void cohere_free(void *cv) {
     free(m->kv_k); free(m->kv_v); free(m->ck); free(m->cv);
     if (m->enc_f32) free((void *)m->ctc_w.f);
     free(m->ctc_b);
-    if (m->apieces) for (int i = 0; i < m->ctc_V; i++) free(m->apieces[i]);
-    free(m->apieces); free(m->achar_cp); free(m->achar_id);
+    free(m->achar_cp); free(m->achar_id); free(m->amerge); free(m->dither);
     free(m);
 }
 
@@ -1422,6 +1573,7 @@ static size_t utf8_whole(const char *s, size_t n) {
 typedef struct {
     qwen_ctx_t *ctx;
     size_t emitted;      /* bytes of this segment's text already sent to token_cb */
+    int space;           /* a space goes before it */
 } co_emit_t;
 
 static void co_emit_progress(const co_model_t *m, co_emit_t *em, const int *ids, int n, int final) {
@@ -1432,6 +1584,7 @@ static void co_emit_progress(const co_model_t *m, co_emit_t *em, const int *ids,
     if (l > em->emitted) {
         char save = t[l];
         t[l] = '\0';
+        if (em->space) { em->space = 0; em->ctx->token_cb(" ", em->ctx->token_cb_userdata); }
         em->ctx->token_cb(t + em->emitted, em->ctx->token_cb_userdata);
         t[l] = save;
         em->emitted = l;
@@ -1444,29 +1597,56 @@ static void co_argmax_rows(co_model_t *m, const float *xo, int n, int *best) {
     qwen_argmax_matvec_bf16_multi(xo, m->Hd, m->emb, m->Hd, m->vocab, n, best);
 }
 
-/* 1 if cand would repeat an n-gram of seq[0..len) (transformers' NoRepeatNGram). */
-static int co_banned(const int *seq, int len, int ng, int cand) {
-    if (ng <= 0 || len + 1 < ng) return 0;
-    for (int j = 0; j + ng <= len; j++)
-        if (seq[j + ng - 1] == cand && memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0)
-            return 1;
-    return 0;
+/* A loop goes round many times; people repeat a few words once ("de la meilleure ...,
+ * de la meilleure ..."), so an n-gram is let through twice. */
+#define CO_NGRAM_TIMES 2
+
+/* 1 for a token that is a later byte of a character written as byte tokens. */
+static int tok_continues(const co_model_t *m, int id) {
+    return id >= 0 && id < m->vocab && m->byte_of[id] >= 0x80 && m->byte_of[id] <= 0xBF;
+}
+
+/* Tokens in the n-gram that ends with the next token (cont: it continues a character),
+ * 0 if seq is too short. As transformers' NoRepeatNGram, but a character written as
+ * several byte tokens counts once: two rare characters in a row are not an n-gram. */
+static int co_ngram_len(const co_model_t *m, const int *seq, int len, int cont) {
+    int ng = m->no_repeat_ngram, units = !cont, i = len;
+    if (ng <= 0) return 0;
+    while (i > 0 && units < ng) units += !tok_continues(m, seq[--i]);
+    return units < ng ? 0 : len - i + 1;
+}
+
+/* 1 if cand would end an n-gram that seq[0..len) holds CO_NGRAM_TIMES times already. */
+static int co_banned(const co_model_t *m, const int *seq, int len, int cand) {
+    int g = co_ngram_len(m, seq, len, tok_continues(m, cand)), times = 0;
+    for (int j = 0; g > 0 && j + g <= len; j++)
+        times += seq[j + g - 1] == cand && memcmp(seq + j, seq + len - g + 1, (size_t)(g - 1) * sizeof(int)) == 0;
+    return times >= CO_NGRAM_TIMES;
+}
+
+/* Rule out every token co_banned is 1 for. */
+static void co_ban(const co_model_t *m, const int *seq, int len, float *logits) {
+    for (int cont = 0; cont < 2; cont++) {
+        int g = co_ngram_len(m, seq, len, cont);
+        for (int j = 0; g > 0 && j + g <= len; j++)
+            if (tok_continues(m, seq[j + g - 1]) == cont &&
+                memcmp(seq + j, seq + len - g + 1, (size_t)(g - 1) * sizeof(int)) == 0 &&
+                co_banned(m, seq, len, seq[j + g - 1])) logits[seq[j + g - 1]] = -1e30f;
+    }
 }
 
 /* Greedy next token from a final hidden state, given the sequence so far. */
 static int co_pick(co_model_t *m, const float *xrow, int grow, int best, const int *seq, int len,
                    float *logits) {
-    int ng = m->no_repeat_ngram;
     if (m->gpu_failed) return m->tok_eos;
-    if (!co_banned(seq, len, ng, best)) return best;
+    if (!co_banned(m, seq, len, best)) return best;
 #ifdef USE_GGML
     if (m->gpu) co_gpu_logits_row(m, grow, logits);
     else
 #endif
     qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
     (void)grow;
-    for (int j = 0; j + ng <= len; j++)
-        if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    co_ban(m, seq, len, logits);
     int b = 0;
     for (int i = 1; i < m->vocab; i++) if (logits[i] > logits[b]) b = i;
     return b;
@@ -1502,7 +1682,6 @@ static int tok_writes(const co_model_t *m, int id) {
 
 /* co_pick among the tokens that write something: the text has to go on here. */
 static int co_pick_writing(co_model_t *m, const float *xrow, int grow, const int *seq, int len, float *logits) {
-    int ng = m->no_repeat_ngram;
     if (m->gpu_failed) return m->tok_eos;
 #ifdef USE_GGML
     if (m->gpu) co_gpu_logits_row(m, grow, logits);
@@ -1510,9 +1689,7 @@ static int co_pick_writing(co_model_t *m, const float *xrow, int grow, const int
 #endif
     qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
     (void)grow;
-    if (ng > 0 && len + 1 >= ng)
-        for (int j = 0; j + ng <= len; j++)
-            if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    co_ban(m, seq, len, logits);
     int b = -1;
     for (int i = 0; i < m->vocab; i++)
         if (logits[i] > -1e29f && (b < 0 || logits[i] > logits[b]) && tok_writes(m, i)) b = i;
@@ -1521,7 +1698,6 @@ static int co_pick_writing(co_model_t *m, const float *xrow, int grow, const int
 
 /* co_pick without the token no: the next best way on from here. */
 static int co_pick_not(co_model_t *m, const float *xrow, int grow, const int *seq, int len, float *logits, int no) {
-    int ng = m->no_repeat_ngram;
     if (m->gpu_failed) return m->tok_eos;
 #ifdef USE_GGML
     if (m->gpu) co_gpu_logits_row(m, grow, logits);
@@ -1529,9 +1705,7 @@ static int co_pick_not(co_model_t *m, const float *xrow, int grow, const int *se
 #endif
     qwen_linear_nobias_bf16(logits, xrow, m->emb, 1, m->Hd, m->vocab);
     (void)grow;
-    if (ng > 0 && len + 1 >= ng)
-        for (int j = 0; j + ng <= len; j++)
-            if (memcmp(seq + j, seq + len - ng + 1, (size_t)(ng - 1) * sizeof(int)) == 0) logits[seq[j + ng - 1]] = -1e30f;
+    co_ban(m, seq, len, logits);
     if (no >= 0 && no < m->vocab) logits[no] = -1e30f;
     int b = 0;
     for (int i = 1; i < m->vocab; i++) if (logits[i] > logits[b]) b = i;
@@ -1718,6 +1892,22 @@ static char *co_clip(co_model_t *m, const float *x, int n, co_emit_t *em,
     return co_text(m, ids, k);
 }
 
+typedef struct { char *s; size_t n, cap; } co_str_t;
+
+static void cs_append(co_str_t *b, const char *p, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        b->cap = (b->n + n + 1) * 2 + 64;
+        b->s = (char *)realloc(b->s, b->cap);
+    }
+    memcpy(b->s + b->n, p, n);
+    b->n += n;
+    b->s[b->n] = '\0';
+}
+
+static void cs_set(co_str_t *b, const char *p, size_t n) { b->n = 0; cs_append(b, p ? p : "", p ? n : 0); }
+
+static long *tok_offsets(const co_model_t *m, const int *ids, int n, const char *text);
+
 /* transformers' CohereAsrFeatureExtractor._split_audio_chunks_energy */
 static int co_split(const float *x, int n, int *starts, int max_chunks) {
     int chunk = (int)lroundf(CO_CLIP_SEC * QWEN_SAMPLE_RATE);
@@ -1754,20 +1944,21 @@ static int co_split(const float *x, int n, int *starts, int max_chunks) {
     return k;
 }
 
+/* Text written without spaces between words: Chinese and Japanese; with the language
+ * detected, when most letters are Chinese characters or kana (as the reference has it). */
 static int co_no_space_lang(const co_model_t *m, const char *joined) {
     if (!strcmp(m->lang_code, "ja") || !strcmp(m->lang_code, "zh")) return 1;
     if (m->lang_code[0]) return 0;
-    /* auto: mostly CJK ideographs or kana */
-    int cjk = 0, other = 0;
-    for (const unsigned char *p = (const unsigned char *)joined; *p;) {
-        unsigned cp = *p;
-        int l = cp < 0x80 ? 1 : (cp >> 5) == 6 ? 2 : (cp >> 4) == 14 ? 3 : 4;
-        if (l == 3) cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) cjk++;
-        else if (cp > 0x20 && !(cp < 0x80 && ispunct((int)cp))) other++;
-        p += l;
+    int cj = 0, letters = 0;
+    for (const char *q = joined; *q;) {
+        unsigned c = utf8_next(&q);
+        if (!norm_cp(c) || is_digit_cp(c)) continue;
+        letters++;
+        cj += (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) ||
+              (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF66 && c <= 0xFF9F) ||
+              (c >= 0x20000 && c <= 0x2FA1F);
     }
-    return cjk > other;
+    return 2 * cj > letters;
 }
 
 char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
@@ -1781,21 +1972,24 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
     int nc = co_split(samples, n_samples, starts, max_chunks);
     char **texts = (char **)calloc((size_t)nc, sizeof(char *));
     size_t total = 1;
+    co_str_t sofar = {0};
     for (int c = 0; c < nc; c++) {
-        co_emit_t em = {ctx, 0};
+        /* the text goes out as it is decoded: with a space before it, if it needs one */
+        co_emit_t em = {ctx, 0, sofar.n > 0 && !co_no_space_lang(m, sofar.s)};
         if (qa_should_stop(ctx)) { texts[c] = strdup(""); continue; }
-        if (c > 0 && ctx->token_cb && !(m->lang_code[0] && co_no_space_lang(m, "")))
-            ctx->token_cb(" ", ctx->token_cb_userdata);
+        int ids[CO_MAX_LEN], n_ids = 0;
         float *dh = NULL;
         int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") && m->has_ctc;
-        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, 0, NULL, NULL,
+        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, 0, ids, &n_ids,
                            dbg ? &dh : NULL, dbg ? &dS : NULL,
                            &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
         if (dh) {
             /* debug: CTC end time of each character */
             int cap = (int)strlen(texts[c]) + 1;
             float *tm = (float *)malloc((size_t)cap * sizeof(float));
-            int ncp = co_ctc_times(m, dh, dS, texts[c], tm, cap, NULL);
+            long *off = tok_offsets(m, ids, n_ids, texts[c]);
+            int ncp = co_ctc_times(m, dh, dS, texts[c], off, n_ids, tm, NULL);
+            free(off);
             const char *q = texts[c];
             for (int i = 0; i < ncp; i++) {
                 const char *s0 = q;
@@ -1806,11 +2000,13 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
             free(tm); free(dh);
         }
         total += strlen(texts[c]) + 1;
+        cs_append(&sofar, texts[c], strlen(texts[c]));
     }
+    free(sofar.s);
     char *spaced = (char *)malloc(total), *tight = (char *)malloc(total);
     spaced[0] = tight[0] = '\0';
     for (int c = 0; c < nc; c++) {
-        if (!texts[c][0]) continue;
+        if (!texts[c][0]) { free(texts[c]); continue; }
         if (spaced[0]) strcat(spaced, " ");
         strcat(spaced, texts[c]);
         strcat(tight, texts[c]);
@@ -1860,20 +2056,6 @@ static double CO_OVERLAP_SEC = 3.0; /* QUICKASR_COHERE_OVERLAP */
 #define CO_LOOP_WIN 64           /* a loop: this many characters, half of them the same as */
 #define CO_LOOP_LAG 20           /* the one a fixed distance, up to this, before */
 #define CO_LOOP_TAIL 24          /* characters that tell whether the loop goes on */
-
-typedef struct { char *s; size_t n, cap; } co_str_t;
-
-static void cs_append(co_str_t *b, const char *p, size_t n) {
-    if (b->n + n + 1 > b->cap) {
-        b->cap = (b->n + n + 1) * 2 + 64;
-        b->s = (char *)realloc(b->s, b->cap);
-    }
-    memcpy(b->s + b->n, p, n);
-    b->n += n;
-    b->s[b->n] = '\0';
-}
-
-static void cs_set(co_str_t *b, const char *p, size_t n) { b->n = 0; cs_append(b, p ? p : "", p ? n : 0); }
 
 typedef struct {
     qwen_ctx_t *ctx;
@@ -2169,11 +2351,11 @@ static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec,
     int cap = (int)strlen(hyp) + 1, ncp = 0;
     float *tm = NULL;
     float sc = CO_NO_SCORE;   /* CTC score of hyp */
+    long *off = tok_offsets(m, st->hyp, st->n_hyp, hyp);
     if (hid) {
         tm = (float *)malloc((size_t)cap * sizeof(float));
-        ncp = co_ctc_times(m, hid, hS, hyp, tm, cap, &sc);
+        ncp = co_ctc_times(m, hid, hS, hyp, off, st->n_hyp, tm, &sc);
     }
-    long *off = tok_offsets(m, st->hyp, st->n_hyp, hyp);
     while (st->nf > 0 && off[st->nf] < 0) st->nf--;
     /* code point index of a byte offset of hyp */
     #define CP_AT(o) ({ int _c = 0; for (const char *_q = hyp; *_q && (size_t)(_q - hyp) < (size_t)(o); ) { utf8_next(&_q); _c++; } _c; })
@@ -2264,7 +2446,9 @@ static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec,
         char *ch = co_text(m, cand, jg + add);
         int ccap = (int)strlen(ch) + 1, cn = 0;
         float *ctm = (float *)malloc((size_t)ccap * sizeof(float)), sc2 = CO_NO_SCORE;
-        if (more) cn = co_ctc_times(m, hid, hS, ch, ctm, ccap, &sc2);
+        long *coff = tok_offsets(m, cand, jg + add, ch);
+        if (more) cn = co_ctc_times(m, hid, hS, ch, coff, jg + add, ctm, &sc2);
+        free(coff);
         int take = more && sc2 > sc - CO_GAP_MARGIN * (new_c - old_c);
         if (qwen_verbose >= 2)
             qa_log("[cohere stream] gap %.2f-%.2fs of %.2fs at %.1fs: %s %.2fs \"%s\" for \"%s\" (%d chars for %d, score %.1f for %.1f) -> %s\n",

@@ -17,6 +17,7 @@
 #define CO_PROMPT_LEN 6
 #define CO_MAX_LEN 512            /* generation_config max_length, prompt included */
 #define CO_CLIP_SEC 35.0f         /* max_audio_clip_s */
+#define CO_DITHER_N (36 * 16000)  /* a clip, and a bit */
 #define CO_SPLIT_SEARCH_SEC 5.0f  /* overlap_chunk_second */
 
 typedef struct {
@@ -48,6 +49,10 @@ typedef struct {
     uint16_t *gate, *up, *down;
 } co_dec_layer_t;
 
+/* BPE merge of the alignment vocabulary: labels a, b -> id; the lowest rank goes first */
+#define CO_MERGE_SLOTS 65536
+typedef struct { int a, b, id, rank; } co_merge_t;   /* id 0: empty slot */
+
 typedef struct {
     /* config */
     int D, n_layers, n_heads, hd, inter, ksize, sub_ch, ctc_layer;
@@ -76,10 +81,9 @@ typedef struct {
     co_w_t ctc_w;
     float *ctc_b;
     int ctc_V, ablank, has_ctc;
-    char **apieces;      /* [ctc_V] piece text without "▁", lowercase; NULL if none */
-    int achar_ascii[128];               /* single-character labels */
-    int abyte[256];                     /* labels of the byte pieces "<0xNN>", -1: none */
-    unsigned *achar_cp; int *achar_id; int n_achar;
+    int abyte[256];      /* labels of the byte pieces "<0xNN>", -1: none */
+    unsigned *achar_cp; int *achar_id; int n_achar;   /* single-character labels, by code point */
+    co_merge_t *amerge;  /* [CO_MERGE_SLOTS] BPE merges, a hash table on the pair */
 
     /* tokenizer */
     char **pieces;       /* [vocab] decoded piece text ("▁" -> " "), NULL for specials and bytes */
@@ -97,6 +101,7 @@ typedef struct {
 
     /* mel */
     float *mel_fb;       /* [128, 257] */
+    float *dither;       /* [CO_DITHER_N] noise added to the audio, made on first use */
     float hann[CO_NFFT];
     float tw_re[CO_NFFT / 2], tw_im[CO_NFFT / 2];
 

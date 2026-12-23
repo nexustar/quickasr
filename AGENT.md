@@ -23,7 +23,7 @@ the code wins.
 - `make blas` (`make gpu`: with GPU; `make lib`: with the C library).
 - `make test` = `./asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b`; it also
   needs `qwen3-asr-0.6b` (stream-cache check). Focused: `--segment-check-only`,
-  `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`.
+  `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`, `--cohere-check-only`.
 - Quality checks use only WAVs with a sibling `.txt`; `--generate-missing` /
   `--refresh-refs` (re)write those references.
 - After a change: build, run the focused checks for the area, `make test` unless trivial;

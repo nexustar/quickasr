@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -691,6 +692,51 @@ def run_sdk_regression(
     return failures
 
 
+# End of each word of samples/jfk.wav, from transformers (return_word_timestamp_logits=True)
+COHERE_JFK_WORD_ENDS = [
+    0.56, 0.96, 1.2, 1.6, 2.32, 3.84, 4.4, 5.6, 5.84, 6.4, 6.64, 6.88, 7.04, 7.52,
+    8.64, 8.88, 9.12, 9.36, 9.6, 9.76, 10.0, 10.48,
+]
+
+
+def run_cohere_regression(*, samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
+                          extra_args: Sequence[str]) -> int:
+    """Cohere Transcribe 2 against its reference implementation: no text for digital
+    silence (a fixed bug: features without dither), and the word times of a sample."""
+    failures = 0
+    base = [str(binary), "-d", str(model_dir), "--silent", *extra_args]
+
+    def report(ok: bool, name: str, detail: str) -> None:
+        nonlocal failures
+        failures += not ok
+        print(f"[{C_GREEN + 'OK' if ok else C_RED + 'FAIL'}{C_RESET}] cohere {name} | {detail}")
+
+    for lang in ("ja", None):
+        for mode in ([], ["--stream"]):
+            cmd = base + ["--stdin", *mode] + (["--language", lang] if lang else [])
+            r = subprocess.run(cmd, input=bytes(2 * 16000 * 12), capture_output=True, timeout=timeout_s)
+            text = r.stdout.decode("utf-8", "replace").strip()
+            report(r.returncode == 0 and not text,
+                   f"silence, {lang or 'auto'}, {'stream' if mode else 'offline'}", f"rc={r.returncode} text={text[:60]!r}")
+
+    env = dict(os.environ, QUICKASR_COHERE_TIMES="1")
+    r = subprocess.run(base + ["-i", str(samples_root / "jfk.wav"), "--language", "en"],
+                       capture_output=True, timeout=timeout_s, env=env)
+    ends, last = [], None   # the time of the last letter before each space
+    for ch, t in re.findall(r"(.)@(-?[0-9.]+) ", r.stderr.decode("utf-8", "replace")):
+        if ch == " " and last is not None:
+            ends.append(last)
+            last = None
+        elif ch.isalnum():
+            last = float(t)
+    if last is not None:
+        ends.append(last)
+    want = COHERE_JFK_WORD_ENDS
+    off = max((abs(a - b) for a, b in zip(ends, want)), default=99.0) if len(ends) == len(want) else 99.0
+    report(off <= 0.2, "word times", f"{len(ends)}/{len(want)} words, off by at most {off:.2f} s")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="quickasr regression suite (reference generation + quality checks)"
@@ -803,6 +849,11 @@ def parse_args() -> argparse.Namespace:
         help="Run only the C API check: tests/sdk_test against the CLI (needs make lib && make tests/sdk_test)",
     )
     ap.add_argument(
+        "--cohere-check-only",
+        action="store_true",
+        help="Run only the Cohere Transcribe 2 check (silence, word times); --model-dir is a Nano directory",
+    )
+    ap.add_argument(
         "--sdk-binary",
         default="./tests/sdk_test",
         help="Path to the C API test program (default: ./tests/sdk_test)",
@@ -847,6 +898,20 @@ def main() -> int:
             samples_root=samples_root,
             binary=binary,
             sdk_binary=Path(args.sdk_binary).resolve(),
+            model_dir=model_dir,
+            timeout_s=args.timeout_s,
+            extra_args=args.arg,
+        )
+        return 1 if failures else 0
+
+    if args.cohere_check_only:
+        model_dir = Path(args.model_dir).resolve()
+        if not model_dir.exists():
+            print(f"missing model dir: {model_dir}", file=sys.stderr)
+            return 2
+        failures = run_cohere_regression(
+            samples_root=samples_root,
+            binary=binary,
             model_dir=model_dir,
             timeout_s=args.timeout_s,
             extra_args=args.arg,
