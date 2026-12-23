@@ -298,7 +298,7 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
     }
     qwen_device = m->device;   /* read only while loading */
     qa_log_clear_last();
-    m->ctx = qwen_load(model_dir);
+    m->ctx = qa_load(model_dir);
     qwen_device = NULL;
     release();
     if (!m->ctx) {

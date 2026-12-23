@@ -26,8 +26,8 @@
 
 typedef struct {
     struct ggml_tensor *n_ff1, *n_att, *n_conv, *n_ff2;
-    struct ggml_tensor *ff_gate[2], *ff_up[2], *ff_gu[2], *ff_down[2];
-    struct ggml_tensor *ff_gate_b[2], *ff_up_b[2], *ff_gu_b[2], *ff_down_b[2];
+    struct ggml_tensor *ff_gate[2], *ff_up[2], *ff_down[2];
+    struct ggml_tensor *ff_gate_b[2], *ff_up_b[2], *ff_down_b[2];
     struct ggml_tensor *wq, *wk, *wv, *wo, *wo_b, *q_norm, *k_norm;
     struct ggml_tensor *pw1, *pw1_b, *pw2, *pw2_b, *dw_wt, *dw_b;
 } genc_layer_t;
@@ -99,7 +99,7 @@ static int up_f16_from_bf16(struct ggml_tensor *t, const uint16_t *src) {
 }
 
 static int up_w(struct ggml_tensor *t, const co_w_t *w) {
-    return w->f ? up_f16_from_f32(t, w->f) : up_f16_from_bf16(t, w->h);
+    return up_f16_from_bf16(t, w->h);
 }
 
 static int up_f32(struct ggml_tensor *t, const float *src) {
@@ -172,7 +172,7 @@ int co_gpu_init(co_model_t *m) {
     } else {
         dev = ggml_backend_dev_by_name(qwen_device);
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
+            qa_log("qa_load: no device named %s (see --list-devices)\n", qwen_device);
             return -2;
         }
     }
@@ -207,23 +207,16 @@ int co_gpu_init(co_model_t *m) {
     g->pre_out_b = ggml_new_tensor_1d(c, F32, D);
     g->final_norm = ggml_new_tensor_1d(c, F32, D);
     for (int i = 0; i < m->n_layers; i++) {
-        co_enc_layer_t *l = &m->L[i];
         genc_layer_t *G = &g->L[i];
         G->n_ff1 = ggml_new_tensor_1d(c, F32, D);
         G->n_att = ggml_new_tensor_1d(c, F32, D);
         G->n_conv = ggml_new_tensor_1d(c, F32, D);
         G->n_ff2 = ggml_new_tensor_1d(c, F32, D);
         for (int f = 0; f < 2; f++) {
-            const co_w_t *gu = f ? &l->ff2_gu : &l->ff1_gu;
-            if (gu->f) {
-                G->ff_gu[f] = ggml_new_tensor_2d(c, F16, D, 2 * I);
-                G->ff_gu_b[f] = ggml_new_tensor_1d(c, F32, 2 * I);
-            } else {
-                G->ff_gate[f] = ggml_new_tensor_2d(c, F16, D, I);
-                G->ff_up[f] = ggml_new_tensor_2d(c, F16, D, I);
-                G->ff_gate_b[f] = ggml_new_tensor_1d(c, F32, I);
-                G->ff_up_b[f] = ggml_new_tensor_1d(c, F32, I);
-            }
+            G->ff_gate[f] = ggml_new_tensor_2d(c, F16, D, I);
+            G->ff_up[f] = ggml_new_tensor_2d(c, F16, D, I);
+            G->ff_gate_b[f] = ggml_new_tensor_1d(c, F32, I);
+            G->ff_up_b[f] = ggml_new_tensor_1d(c, F32, I);
             G->ff_down[f] = ggml_new_tensor_2d(c, F16, I, D);
             G->ff_down_b[f] = ggml_new_tensor_1d(c, F32, D);
         }
@@ -279,15 +272,10 @@ int co_gpu_init(co_model_t *m) {
         bad |= up_f32(G->n_ff1, l->n_ff1) | up_f32(G->n_att, l->n_att) | up_f32(G->n_conv, l->n_conv) |
                up_f32(G->n_ff2, l->n_ff2);
         for (int f = 0; f < 2; f++) {
-            if (G->ff_gu[f]) {
-                bad |= up_w(G->ff_gu[f], f ? &l->ff2_gu : &l->ff1_gu) |
-                       up_f32(G->ff_gu_b[f], f ? l->ff2_gu_b : l->ff1_gu_b);
-            } else {
-                bad |= up_w(G->ff_gate[f], f ? &l->ff2_gate : &l->ff1_gate) |
-                       up_w(G->ff_up[f], f ? &l->ff2_up : &l->ff1_up) |
-                       up_f32(G->ff_gate_b[f], f ? l->ff2_gate_b : l->ff1_gate_b) |
-                       up_f32(G->ff_up_b[f], f ? l->ff2_up_b : l->ff1_up_b);
-            }
+            bad |= up_w(G->ff_gate[f], f ? &l->ff2_gate : &l->ff1_gate) |
+                   up_w(G->ff_up[f], f ? &l->ff2_up : &l->ff1_up) |
+                   up_f32(G->ff_gate_b[f], f ? l->ff2_gate_b : l->ff1_gate_b) |
+                   up_f32(G->ff_up_b[f], f ? l->ff2_up_b : l->ff1_up_b);
             bad |= up_w(G->ff_down[f], f ? &l->ff2_down : &l->ff1_down) |
                    up_f32(G->ff_down_b[f], f ? l->ff2_down_b : l->ff1_down_b);
         }
@@ -431,15 +419,8 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
             }
             /* feed-forward, half residual */
             struct ggml_tensor *h = rms(c, x, half ? G->n_ff2 : G->n_ff1, eps), *f;
-            if (G->ff_gu[half]) {
-                struct ggml_tensor *gu = lin(c, G->ff_gu[half], G->ff_gu_b[half], h);  /* [2I, S] */
-                int I = m->inter;
-                f = ggml_swiglu_split(c, ggml_view_2d(c, gu, I, S, gu->nb[1], 0),
-                                      ggml_view_2d(c, gu, I, S, gu->nb[1], (size_t)I * sizeof(float)));
-            } else {
-                f = ggml_swiglu_split(c, lin(c, G->ff_gate[half], G->ff_gate_b[half], h),
-                                      lin(c, G->ff_up[half], G->ff_up_b[half], h));
-            }
+            f = ggml_swiglu_split(c, lin(c, G->ff_gate[half], G->ff_gate_b[half], h),
+                                  lin(c, G->ff_up[half], G->ff_up_b[half], h));
             f = lin(c, G->ff_down[half], G->ff_down_b[half], f);
             x = ggml_add(c, x, ggml_scale(c, f, 0.5f));
         }

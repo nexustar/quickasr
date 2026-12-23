@@ -208,18 +208,20 @@ static const safetensor_t *co_find(multi_safetensors_t *ms, const char *name, sa
     return t;
 }
 
-static float *co_f32(multi_safetensors_t *ms, const char *name) {
-    safetensors_file_t *sf = NULL;
-    const safetensor_t *t = co_find(ms, name, &sf);
-    if (!t) return NULL;
-    if (!safetensor_is_bf16(t)) return safetensors_get_f32(sf, t);
-    const uint16_t *b = safetensors_get_bf16_direct(sf, t);
-    size_t n = (size_t)safetensor_numel(t);
+static float *co_bf16_to_f32(const uint16_t *b, size_t n) {
     float *f = (float *)malloc(n * sizeof(float));
     if (!f || !b) { free(f); return NULL; }
     uint32_t *d = (uint32_t *)(void *)f;
     for (size_t i = 0; i < n; i++) d[i] = (uint32_t)b[i] << 16;
     return f;
+}
+
+static float *co_f32(multi_safetensors_t *ms, const char *name) {
+    safetensors_file_t *sf = NULL;
+    const safetensor_t *t = co_find(ms, name, &sf);
+    if (!t) return NULL;
+    if (!safetensor_is_bf16(t)) return safetensors_get_f32(sf, t);
+    return co_bf16_to_f32(safetensors_get_bf16_direct(sf, t), (size_t)safetensor_numel(t));
 }
 
 static uint16_t *co_bf16(multi_safetensors_t *ms, const char *name) {
@@ -233,11 +235,41 @@ static uint16_t *co_bf16(multi_safetensors_t *ms, const char *name) {
     return safetensors_get_bf16_direct(sf, t);
 }
 
-static int co_weight(co_model_t *m, multi_safetensors_t *ms, co_w_t *w, const char *name, int out, int in) {
-    w->out = out; w->in = in; w->f = NULL; w->h = NULL;
-    if (m->enc_f32) w->f = co_f32(ms, name);
-    else w->h = co_bf16(ms, name);
-    return (w->f || w->h) ? 0 : -1;
+static int co_weight(multi_safetensors_t *ms, co_w_t *w, const char *name, int out, int in) {
+    w->out = out; w->in = in; w->f = NULL;
+    w->h = co_bf16(ms, name);
+    return w->h ? 0 : -1;
+}
+
+/* QUICKASR_ENC_F32: f32 copies of the encoder's matrices, for an encoder on the CPU.
+ * Without them every call converts the bf16 ones. Gate and up become one [2I, D] matrix. 0 on success; cohere_free() frees them either way. */
+static int co_encoder_expand_f32(co_model_t *m) {
+    m->enc_f32 = 1;
+    co_w_t *top[] = {&m->c3, &m->c6, &m->pre_out, &m->ctc_w};
+    for (int k = 0; k < 4; k++)
+        if (top[k]->h && !(top[k]->f = co_bf16_to_f32(top[k]->h, (size_t)top[k]->out * top[k]->in))) return -1;
+    size_t I = (size_t)m->inter, D = (size_t)m->D;
+    for (int i = 0; i < m->n_layers; i++) {
+        co_enc_layer_t *l = &m->L[i];
+        co_w_t *ws[] = {&l->ff1_down, &l->ff2_down, &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
+        for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++)
+            if (!(ws[j]->f = co_bf16_to_f32(ws[j]->h, (size_t)ws[j]->out * ws[j]->in))) return -1;
+        for (int f = 0; f < 2; f++) {
+            const uint16_t *src[2] = {f ? l->ff2_gate.h : l->ff1_gate.h, f ? l->ff2_up.h : l->ff1_up.h};
+            const float *b[2] = {f ? l->ff2_gate_b : l->ff1_gate_b, f ? l->ff2_up_b : l->ff1_up_b};
+            float *w = (float *)malloc(2 * I * D * sizeof(float)), *wb = (float *)malloc(2 * I * sizeof(float));
+            co_w_t *gu = f ? &l->ff2_gu : &l->ff1_gu;
+            gu->f = w; gu->out = 2 * m->inter; gu->in = m->D;
+            *(f ? &l->ff2_gu_b : &l->ff1_gu_b) = wb;
+            if (!w || !wb) return -1;
+            for (int k = 0; k < 2; k++) {
+                uint32_t *d = (uint32_t *)(void *)(w + (size_t)k * I * D);
+                for (size_t j = 0; j < I * D; j++) d[j] = (uint32_t)src[k][j] << 16;
+                memcpy(wb + (size_t)k * I, b[k], I * sizeof(float));
+            }
+        }
+    }
+    return 0;
 }
 
 static void co_linear(float *y, const float *x, const co_w_t *w, const float *b, int seq) {
@@ -1103,19 +1135,11 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     if (parse_config(m, model_dir) != 0) { qa_log("cohere: bad config.json\n"); cohere_free(m); return NULL; }
     if (load_tokenizer(m, model_dir) != 0) { qa_log("cohere: bad tokenizer.json\n"); cohere_free(m); return NULL; }
 
-    /* f32 encoder weights unless they would take more than ~2.5 GB; QUICKASR_COHERE_ENC_F32 overrides */
-    double enc_params = (double)m->n_layers * (3.0 * m->D * m->inter * 2 + 4.0 * m->D * m->D + 3.0 * m->D * m->D);
-    m->enc_f32 = enc_params * 4 < 2.5e9;
-    /* on a GPU the encoder weights go to the device: no host f32 copies */
-    if (qwen_device && strcasecmp(qwen_device, "cpu") != 0) m->enc_f32 = 0;
-    const char *ev = getenv("QUICKASR_COHERE_ENC_F32");
-    if (ev && *ev) m->enc_f32 = ev[0] != '0';
-
     char n[256];
     int C = m->sub_ch, D = m->D, I = m->inter, K = m->ksize, ok = 1;
 #define FAIL() do { if (ok) qa_log("cohere: cannot load %s\n", n); ok = 0; } while (0)
 #define F32(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_f32(ms, n))) FAIL(); } while (0)
-#define W(dst, o, i, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (co_weight(m, ms, &(dst), n, o, i)) FAIL(); } while (0)
+#define W(dst, o, i, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (co_weight(ms, &(dst), n, o, i)) FAIL(); } while (0)
 #define BF(dst, ...) do { snprintf(n, sizeof(n), __VA_ARGS__); if (!((dst) = co_bf16(ms, n))) FAIL(); } while (0)
     F32(m->c0_w, "encoder.pre_encode.conv.0.weight"); F32(m->c0_b, "encoder.pre_encode.conv.0.bias");
     F32(m->c2_w, "encoder.pre_encode.conv.2.weight"); F32(m->c2_b, "encoder.pre_encode.conv.2.bias");
@@ -1170,23 +1194,6 @@ void *cohere_load(const char *model_dir, void *safetensors) {
             }
         }
         free(bnw); free(bnb); free(rm); free(rv);
-        if (ok && m->enc_f32) {
-            /* fuse gate and up: [2I, D] and [2I] (frees the separate copies) */
-            co_w_t *gs[2] = {&l->ff1_gate, &l->ff2_gate}, *us[2] = {&l->ff1_up, &l->ff2_up}, *fs[2] = {&l->ff1_gu, &l->ff2_gu};
-            float **gb[2] = {&l->ff1_gate_b, &l->ff2_gate_b}, **ub[2] = {&l->ff1_up_b, &l->ff2_up_b}, **fb[2] = {&l->ff1_gu_b, &l->ff2_gu_b};
-            for (int f = 0; f < 2; f++) {
-                float *w = (float *)malloc((size_t)2 * I * D * sizeof(float));
-                float *bb = (float *)malloc((size_t)2 * I * sizeof(float));
-                memcpy(w, gs[f]->f, (size_t)I * D * sizeof(float));
-                memcpy(w + (size_t)I * D, us[f]->f, (size_t)I * D * sizeof(float));
-                memcpy(bb, *gb[f], (size_t)I * sizeof(float));
-                memcpy(bb + I, *ub[f], (size_t)I * sizeof(float));
-                free((void *)gs[f]->f); free((void *)us[f]->f);
-                gs[f]->f = NULL; us[f]->f = NULL;
-                fs[f]->f = w; fs[f]->out = 2 * I; fs[f]->in = D;
-                *fb[f] = bb;
-            }
-        }
         if (ok) {
             l->dw_wt = (float *)malloc((size_t)K * D * sizeof(float));
             for (int c = 0; c < D; c++)
@@ -1230,7 +1237,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
         const safetensor_t *t = multi_safetensors_find(ms, n, &sf);
         if (t && t->ndim >= 2) {
             m->ctc_V = (int)t->shape[0];
-            if (co_weight(m, ms, &m->ctc_w, n, m->ctc_V, D) == 0) {
+            if (co_weight(ms, &m->ctc_w, n, m->ctc_V, D) == 0) {
                 snprintf(n, sizeof(n), "aux_ctc.heads.%d.net.1.bias", m->ctc_layer);
                 m->ctc_b = co_f32(ms, n);
                 m->has_ctc = m->ctc_b && load_align_vocab(m, model_dir) == 0;
@@ -1258,21 +1265,15 @@ void *cohere_load(const char *model_dir, void *safetensors) {
 #ifdef USE_GGML
         int rc = co_gpu_init(m);
         if (rc == -2) { cohere_free(m); return NULL; }
-        if (rc != 0) qa_log("qwen_load: no usable GPU, running on the CPU\n");
-        if (rc == 0 && m->enc_f32) {
-            /* the encoder runs on the device: drop the host f32 copies of its matrices */
-            co_w_t *top[3] = {&m->c3, &m->c6, &m->pre_out};
-            for (int k = 0; k < 3; k++) { free((void *)top[k]->f); top[k]->f = NULL; }
-            for (int i = 0; i < m->n_layers; i++) {
-                co_enc_layer_t *l = &m->L[i];
-                co_w_t *ws[] = {&l->ff1_gate, &l->ff1_up, &l->ff1_down, &l->ff2_gate, &l->ff2_up, &l->ff2_down,
-                                &l->ff1_gu, &l->ff2_gu, &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
-                for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) { free((void *)ws[j]->f); ws[j]->f = NULL; }
-            }
-        }
+        if (rc != 0) qa_log("qa_load: no usable GPU, running on the CPU\n");
 #else
-        qa_log("qwen_load: built without GPU support (make gpu), running on the CPU\n");
+        qa_log("qa_load: built without GPU support (make gpu), running on the CPU\n");
 #endif
+    }
+    if (!m->gpu && qa_enc_f32() && co_encoder_expand_f32(m) != 0) {
+        qa_log("cohere: out of memory\n");
+        cohere_free(m);
+        return NULL;
     }
     if (qwen_verbose >= 1)
         qa_log("Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",

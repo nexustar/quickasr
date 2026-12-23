@@ -75,7 +75,8 @@ typedef struct {
  * ======================================================================== */
 
 typedef struct {
-    /* Self-attention (ALL have biases) - pre-converted to f32 */
+    /* Self-attention (ALL have biases). The *_weight matrices are f32 copies of the
+     * mapped *_weight_bf16, made by qa_encoder_expand_f32() if qa_enc_f32(), else NULL. */
     float *wq_weight;          /* [d_model, d_model] */
     float *wq_bias;            /* [d_model] */
     float *wk_weight;          /* [d_model, d_model] */
@@ -89,7 +90,7 @@ typedef struct {
     float *attn_norm_weight;   /* [d_model] */
     float *attn_norm_bias;     /* [d_model] */
 
-    /* FFN: GELU(fc1(x)) -> fc2 (ALL have biases) - pre-converted to f32 */
+    /* FFN: GELU(fc1(x)) -> fc2 (ALL have biases) */
     float *fc1_weight;         /* [ffn_dim, d_model] */
     float *fc1_bias;           /* [ffn_dim] */
     float *fc2_weight;         /* [d_model, ffn_dim] */
@@ -98,6 +99,9 @@ typedef struct {
     /* Pre-FFN LayerNorm (with bias) */
     float *ffn_norm_weight;    /* [d_model] */
     float *ffn_norm_bias;      /* [d_model] */
+
+    const uint16_t *wq_weight_bf16, *wk_weight_bf16, *wv_weight_bf16, *wo_weight_bf16;
+    const uint16_t *fc1_weight_bf16, *fc2_weight_bf16;
 } qwen_enc_layer_t;
 
 typedef struct {
@@ -109,7 +113,7 @@ typedef struct {
     float *conv3_weight;       /* [480, 480, 3, 3] */
     float *conv3_bias;         /* [480] */
 
-    /* Conv output projection - pre-converted to f32 */
+    /* Conv output projection */
     float *conv_out_weight;    /* [d_model, 7680] */
 
     /* Transformer layers */
@@ -119,11 +123,13 @@ typedef struct {
     float *ln_post_weight;     /* [d_model] */
     float *ln_post_bias;       /* [d_model] */
 
-    /* Projection layers - pre-converted to f32 */
+    /* Projection layers */
     float *proj1_weight;       /* [d_model, d_model] */
     float *proj1_bias;         /* [d_model] */
     float *proj2_weight;       /* [output_dim, d_model] */
     float *proj2_bias;         /* [output_dim] */
+
+    const uint16_t *conv_out_weight_bf16, *proj1_weight_bf16, *proj2_weight_bf16;
 } qwen_encoder_t;
 
 /* ========================================================================
@@ -150,7 +156,8 @@ typedef struct {
     uint16_t *up_weight_bf16;   /* [intermediate, hidden] */
     uint16_t *down_weight_bf16; /* [hidden, intermediate] */
 
-    /* Fused gate+up weight for single-token matvec [2*intermediate, hidden] */
+    /* Fused gate+up weight for single-token matvec [2*intermediate, hidden]
+     * (qa_decoder_fuse_gate_up(), CPU decoder only) */
     uint16_t *gate_up_fused_bf16;
 
     /* int8 weights of a `quickasr quantize` model; the bf16 ones above are then NULL */
@@ -296,7 +303,11 @@ typedef struct {
  * ======================================================================== */
 
 /* Load model from directory */
-qwen_ctx_t *qwen_load(const char *model_dir);
+qwen_ctx_t *qa_load(const char *model_dir);
+
+/* QUICKASR_ENC_F32=1: a CPU encoder keeps f32 copies of its matrices (a little faster,
+ * twice their size in the file) instead of converting the bf16 ones in every call. */
+int qa_enc_f32(void);
 
 /* __metadata__ value of models from qwen_quantize_model(); bump on layout changes */
 #define QWEN_Q8_FORMAT "q8-1"
@@ -388,10 +399,10 @@ void qwen_decoder_select_batch_row(int i);
 /* Global verbose flag */
 extern int qwen_verbose;
 
-/* --device, set before qwen_load(). NULL or "cpu": this program's CPU path.
+/* --device, set before qa_load(). NULL or "cpu": this program's CPU path.
  * "gpu": the encoder and decoder on the default GPU through ggml (a `make gpu`
  * build), or the CPU when there is none. Otherwise a GPU name from
- * --list-devices (e.g. "Vulkan1"); qwen_load() fails if none has it. */
+ * --list-devices (e.g. "Vulkan1"); qa_load() fails if none has it. */
 extern const char *qwen_device;
 
 /* --list-devices: print the devices --device accepts to out, as text or,

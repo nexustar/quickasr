@@ -195,5 +195,6 @@ Debug/env switch:
 - `QWEN_STREAM_NO_LANG_UPDATE=1` keeps the language header the model first wrote (debug/A-B only)
 - `QWEN_STREAM_NO_LONG_LOOP=1` leaves loops of 33-96 tokens to the other checks (debug/A-B only)
 - `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
+- `QUICKASR_ENC_F32=1` keeps f32 copies of the encoder weights for a CPU encoder instead of converting them in every call (a little faster, more memory)
 - `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a one-pass draft (debug/regression only; output is identical either way)

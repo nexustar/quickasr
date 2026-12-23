@@ -110,7 +110,7 @@ info and debug detail. `quickasr_set_log_callback(fn, userdata)` sends it to `fn
 instead, one line at a time without the newline. Calls come from library threads,
 never two at once; `fn` must not call into the library. A failing call's
 `quickasr_last_error()` includes the last line the library logged about it
-(`cannot load a model from x: qwen_load: cannot open safetensors in x`).
+(`cannot load a model from x: qa_load: cannot open safetensors in x`).
 
 ## GPU failures
 

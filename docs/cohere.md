@@ -139,7 +139,7 @@ Environment variables (for experiments, not needed in normal use):
 |---|---|
 | `QUICKASR_COHERE_NO_REPEAT_NGRAM` | no-repeat n-gram size for decoding (default 6, `0` off): stops loops on repeated interjections |
 | `QUICKASR_COHERE_CLEAN=1` | clean transcript (fillers removed) instead of verbatim |
-| `QUICKASR_COHERE_ENC_F32=0\|1` | f32 encoder weights (default: when they fit in about 2.5 GB, i.e. Nano) |
+| `QUICKASR_ENC_F32=1` | keep f32 copies of the encoder weights on the CPU: a little faster, more memory (Qwen3-ASR too; `QUICKASR_COHERE_ENC_F32` still works) |
 | `QUICKASR_COHERE_TRIM`, `QUICKASR_COHERE_OVERLAP` | streaming window length before a cut (15 s) and context kept (3 s) |
 | `QUICKASR_COHERE_PROF=1` | time per stage, printed at exit |
 | `QUICKASR_COHERE_DUMP=<dir>` | write the mel, encoder output and CTC hidden state of each clip (f32) |

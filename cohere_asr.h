@@ -2,7 +2,7 @@
  * cohere_asr.h - Cohere Transcribe 2 (cohere-transcribe-2.0, -nano) support
  *
  * FastConformer encoder + small Transformer decoder with cross-attention.
- * qwen_load() detects these models from config.json and the qwen_* API
+ * qa_load() detects these models from config.json and the qwen_* API
  * dispatches to the functions below, so the CLI is shared.
  */
 #ifndef COHERE_ASR_H

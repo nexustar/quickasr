@@ -33,7 +33,7 @@ the code wins.
 
 - Before changing the stream loop, read "Stream loop internals" in docs/development.md
   (what each mechanism does, `QWEN_STREAM_NO_*` A/B switches).
-- Cohere: `qwen_load()` picks it from `config.json`, the entry points dispatch to
+- Cohere: `qa_load()` picks it from `config.json`, the entry points dispatch to
   `cohere_asr.c`; nothing else in the Qwen path knows about it (docs/cohere.md).
 - Kernels: dispatch in `qwen_asr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
   the other paths when optimizing one; no complexity for tiny wins.

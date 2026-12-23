@@ -447,7 +447,7 @@ int main(int argc, char **argv) {
     qwen_set_threads(n_threads);
 
     /* Load model */
-    qwen_ctx_t *ctx = qwen_load(model_dir);
+    qwen_ctx_t *ctx = qa_load(model_dir);
     if (!ctx) {
         fprintf(stderr, "Failed to load model from %s\n", model_dir);
         return 1;

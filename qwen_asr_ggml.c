@@ -294,7 +294,7 @@ static ggml_backend_dev_t pick_device(int *err) {
     }
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(qwen_device);
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        qa_log("qwen_load: no device named %s (see --list-devices)\n", qwen_device);
+        qa_log("qa_load: no device named %s (see --list-devices)\n", qwen_device);
         *err = -2;
         return NULL;
     }
@@ -651,8 +651,8 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
     if (!g->ebuf) return -1;
 
     int bad = upload_f32_as_f16(g->c1w, enc->conv1_weight) | upload_f32_as_f16(g->c2w, enc->conv2_weight) |
-              upload_f32_as_f16(g->c3w, enc->conv3_weight) | upload_f32_as_f16(g->conv_out, enc->conv_out_weight) |
-              upload_f32_as_f16(g->p1w, enc->proj1_weight) | upload_f32_as_f16(g->p2w, enc->proj2_weight);
+              upload_f32_as_f16(g->c3w, enc->conv3_weight) | upload_bf16(g->conv_out, enc->conv_out_weight_bf16) |
+              upload_bf16(g->p1w, enc->proj1_weight_bf16) | upload_bf16(g->p2w, enc->proj2_weight_bf16);
     upload_f32(g->c1b, enc->conv1_bias);
     upload_f32(g->c2b, enc->conv2_bias);
     upload_f32(g->c3b, enc->conv3_bias);
@@ -662,9 +662,9 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
     upload_f32(g->p2b, enc->proj2_bias);
     for (int i = 0; i < cfg->enc_layers && !bad; i++) {
         qwen_enc_layer_t *l = &enc->layers[i];
-        bad |= upload_f32_as_f16(g->enc[i].wq, l->wq_weight) | upload_f32_as_f16(g->enc[i].wk, l->wk_weight) |
-               upload_f32_as_f16(g->enc[i].wv, l->wv_weight) | upload_f32_as_f16(g->enc[i].wo, l->wo_weight) |
-               upload_f32_as_f16(g->enc[i].fc1, l->fc1_weight) | upload_f32_as_f16(g->enc[i].fc2, l->fc2_weight);
+        bad |= upload_bf16(g->enc[i].wq, l->wq_weight_bf16) | upload_bf16(g->enc[i].wk, l->wk_weight_bf16) |
+               upload_bf16(g->enc[i].wv, l->wv_weight_bf16) | upload_bf16(g->enc[i].wo, l->wo_weight_bf16) |
+               upload_bf16(g->enc[i].fc1, l->fc1_weight_bf16) | upload_bf16(g->enc[i].fc2, l->fc2_weight_bf16);
         upload_f32(g->enc[i].bq, l->wq_bias);
         upload_f32(g->enc[i].bk, l->wk_bias);
         upload_f32(g->enc[i].bv, l->wv_bias);

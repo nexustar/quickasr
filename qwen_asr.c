@@ -204,6 +204,9 @@ extern int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
                               const qwen_config_t *cfg);
 extern int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
                               const qwen_config_t *cfg);
+/* The heap copies of mapped weights that only the CPU code uses; 0 on success */
+extern int qa_encoder_expand_f32(qwen_encoder_t *enc, const qwen_config_t *cfg);
+extern int qa_decoder_fuse_gate_up(qwen_decoder_t *dec, const qwen_config_t *cfg);
 
 /* ========================================================================
  * Config Detection
@@ -276,7 +279,13 @@ static int detect_config(qwen_ctx_t *ctx) {
  * Model Loading
  * ======================================================================== */
 
-qwen_ctx_t *qwen_load(const char *model_dir) {
+int qa_enc_f32(void) {
+    const char *e = getenv("QUICKASR_ENC_F32");
+    if (!e) e = getenv("QUICKASR_COHERE_ENC_F32");   /* its name in 0.6.0 */
+    return e && *e && *e != '0';
+}
+
+qwen_ctx_t *qa_load(const char *model_dir) {
     qwen_ctx_t *ctx = (qwen_ctx_t *)calloc(1, sizeof(qwen_ctx_t));
     if (!ctx) return NULL;
     snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);
@@ -288,7 +297,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
 
     multi_safetensors_t *ms = multi_safetensors_open(model_dir);
     if (!ms) {
-        qa_log("qwen_load: cannot open safetensors in %s\n", model_dir);
+        qa_log("qa_load: cannot open safetensors in %s\n", model_dir);
         free(ctx);
         return NULL;
     }
@@ -297,7 +306,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     if (cohere_is_model_dir(model_dir)) {
         ctx->cohere = cohere_load(model_dir, ms);
         if (!ctx->cohere) {
-            qa_log("qwen_load: failed to load the Cohere model\n");
+            qa_log("qa_load: failed to load the Cohere model\n");
             qwen_free(ctx);
             return NULL;
         }
@@ -317,7 +326,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     /* Load encoder weights */
     if (qwen_verbose >= 1) qa_log("Loading encoder weights...\n");
     if (qwen_encoder_load(&ctx->encoder, ms, &ctx->config) != 0) {
-        qa_log("qwen_load: failed to load encoder\n");
+        qa_log("qa_load: failed to load encoder\n");
         qwen_free(ctx);
         return NULL;
     }
@@ -325,7 +334,7 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
     /* Load decoder weights */
     if (qwen_verbose >= 1) qa_log("Loading decoder weights...\n");
     if (qwen_decoder_load(&ctx->decoder, ms, &ctx->config) != 0) {
-        qa_log("qwen_load: failed to load decoder\n");
+        qa_log("qa_load: failed to load decoder\n");
         qwen_free(ctx);
         return NULL;
     }
@@ -341,18 +350,26 @@ qwen_ctx_t *qwen_load(const char *model_dir) {
             qwen_free(ctx);
             return NULL;
         } else {
-            qa_log("qwen_load: no usable GPU, running on the CPU\n");
+            qa_log("qa_load: no usable GPU, running on the CPU\n");
         }
     }
 #else
     if (on_gpu && strcasecmp(qwen_device, "gpu") == 0) {
-        qa_log("qwen_load: built without GPU support (make gpu), running on the CPU\n");
+        qa_log("qa_load: built without GPU support (make gpu), running on the CPU\n");
     } else if (on_gpu) {
-        qa_log("qwen_load: built without GPU support (make gpu), no device %s\n", qwen_device);
+        qa_log("qa_load: built without GPU support (make gpu), no device %s\n", qwen_device);
         qwen_free(ctx);
         return NULL;
     }
 #endif
+
+    /* Once it is known what runs on the CPU */
+    if ((!ctx->ggml_enc && qa_enc_f32() && qa_encoder_expand_f32(&ctx->encoder, &ctx->config) != 0) ||
+        (!ctx->ggml_dec && qa_decoder_fuse_gate_up(&ctx->decoder, &ctx->config) != 0)) {
+        qa_log("qa_load: out of memory\n");
+        qwen_free(ctx);
+        return NULL;
+    }
 
     /* Default transcription mode: full-audio offline decode (no splitting). */
     ctx->segment_sec = 0.0f;
@@ -389,7 +406,7 @@ void qwen_free(qwen_ctx_t *ctx) {
     FREE0(ctx->encoder.conv3_weight); FREE0(ctx->encoder.conv3_bias);
     FREE0(ctx->encoder.conv_out_weight);
 
-    /* Encoder layers (weights are pre-converted f32, all allocated) */
+    /* Encoder layers */
     for (int i = 0; i < ctx->config.enc_layers; i++) {
         qwen_enc_layer_t *l = &ctx->encoder.layers[i];
         FREE0(l->wq_weight); FREE0(l->wq_bias);

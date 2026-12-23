@@ -172,19 +172,6 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
             qa_log("decoder: failed to load layer %d\n", i);
             return -1;
         }
-
-        /* Fuse gate+up weights: interleave rows [gate_row0, up_row0, gate_row1, up_row1, ...] */
-        {
-            int hidden = cfg->dec_hidden;
-            size_t row_bytes = (size_t)hidden * sizeof(uint16_t);
-            l->gate_up_fused_bf16 = (uint16_t *)malloc(2 * (size_t)inter * row_bytes);
-            for (int r = 0; r < inter; r++) {
-                memcpy(l->gate_up_fused_bf16 + (size_t)(2 * r) * hidden,
-                       l->gate_weight_bf16 + (size_t)r * hidden, row_bytes);
-                memcpy(l->gate_up_fused_bf16 + (size_t)(2 * r + 1) * hidden,
-                       l->up_weight_bf16 + (size_t)r * hidden, row_bytes);
-            }
-        }
     }
 
     /* Final RMSNorm */
@@ -192,6 +179,23 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
     dec->norm = load_f32(ms, name);
     if (!dec->norm) return -1;
 
+    return 0;
+}
+
+int qa_decoder_fuse_gate_up(qwen_decoder_t *dec, const qwen_config_t *cfg) {
+    size_t hidden = cfg->dec_hidden, row_bytes = hidden * sizeof(uint16_t);
+    int inter = cfg->dec_intermediate;
+    for (int i = 0; i < cfg->dec_layers; i++) {
+        qwen_dec_layer_t *l = &dec->layers[i];
+        if (l->gate_up_q8.qs) continue;   /* fused in the file */
+        uint16_t *w = (uint16_t *)malloc(2 * (size_t)inter * row_bytes);
+        if (!w) return -1;
+        for (int r = 0; r < inter; r++) {
+            memcpy(w + (size_t)(2 * r) * hidden, l->gate_weight_bf16 + (size_t)r * hidden, row_bytes);
+            memcpy(w + (size_t)(2 * r + 1) * hidden, l->up_weight_bf16 + (size_t)r * hidden, row_bytes);
+        }
+        l->gate_up_fused_bf16 = w;
+    }
     return 0;
 }
 

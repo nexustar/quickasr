@@ -20,7 +20,7 @@
 #define CO_SPLIT_SEARCH_SEC 5.0f  /* overlap_chunk_second */
 
 typedef struct {
-    const float *f;      /* f32 copy, or NULL */
+    const float *f;      /* f32 copy (enc_f32), or NULL */
     const uint16_t *h;   /* bf16 (mmapped), used when f is NULL */
     int out, in;
 } co_w_t;
@@ -54,7 +54,7 @@ typedef struct {
     float eps, enc_theta;
     int Hd, n_dec, dh, dkv, dhd, dinter, vocab;
     float dec_theta;
-    int enc_f32;
+    int enc_f32;         /* the encoder's matrices have f32 copies (CPU only) */
     void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
     int gpu_failed;      /* a GPU computation failed: every later one fails at once */
     const int *cancel;   /* the qwen ctx's cancel flag, during a call */
