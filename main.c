@@ -132,11 +132,7 @@ static void usage(const char *prog) {
     fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json)\n");
     fprintf(o, "\nOptions:\n");
     fprintf(o, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
-    fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1. The first\n");
-    fprintf(o, "                GPU run compiles shaders, which can take ~10 s on macOS\n");
-    fprintf(o, "  --warmup      macOS: initialize --device and exit, without a model, so the\n");
-    fprintf(o, "                system has the GPU shaders compiled for the next run. Elsewhere\n");
-    fprintf(o, "                it exits at once\n");
+    fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1\n");
     fprintf(o, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
     fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
     fprintf(o, "                default, gpu_default}\n");
@@ -342,7 +338,7 @@ int main(int argc, char **argv) {
             skip_silence = 0;
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             qwen_device = argv[++i];
-        } else if (strcmp(argv[i], "--warmup") == 0) {
+        } else if (strcmp(argv[i], "--warmup") == 0) {   /* for apps, not in the help: docs/usage.md */
             warmup = 1;
         } else if (strcmp(argv[i], "--list-devices") == 0) {
             list_devices = 1;

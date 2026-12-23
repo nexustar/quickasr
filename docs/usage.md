@@ -127,11 +127,12 @@ real-time stream leaves the CPU almost idle (5-8% of one core).
 The device holds an f16 copy of the weights, so memory use is higher (about 1.4 GB for
 0.6B, 1.2-2.9 GB for 1.7B), and loading 1.7B takes about 4 s longer.
 
-On macOS the shaders ship compiled, but the system still turns them into code for the
-GPU the first time (after an update, or when it dropped its cache): about 0.8 s when the
-GPU starts, and 0.6 s more in the first second of audio. `quickasr --device gpu --warmup`
-does the first part without a model (about 35 MB), so an app can run it at startup. On
-other systems it exits at once: Vulkan prepares each shader on first use.
+The shaders ship compiled, but the system still turns each one into code for the GPU the
+first time it is used (after an update that changed them, or when it dropped its cache),
+so the first GPU run can take a few seconds longer (M1 Pro, 0.6B: 1-2 s, including the
+first start of a new binary). On macOS an app can do part of this ahead of time with
+`quickasr --device gpu --warmup`, which starts the GPU without a model and exits; the rest
+happens in the first second of audio. Elsewhere it exits at once.
 
 `--device` takes `cpu` (the default), `gpu`, or a GPU name from `--list-devices`:
 ```text
