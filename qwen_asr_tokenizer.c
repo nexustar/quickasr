@@ -9,6 +9,7 @@
 
 #include "qwen_asr_tokenizer.h"
 #include "qwen_asr_kernels.h"
+#include "quickasr_gguf.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -458,32 +459,45 @@ static void merge_map_add(qwen_tokenizer_t *tok, const char *a, const char *b, i
     }
 }
 
-static int load_merges_map(qwen_tokenizer_t *tok, const char *merges_path) {
-    FILE *f = fopen(merges_path, "rb");
-    if (!f) return -1;
+/* the next line of text (at most size - 1 bytes kept), NULL at the end */
+static const char *next_line(const char *p, char *line, size_t size) {
+    if (!*p) return NULL;
+    const char *nl = strchr(p, '\n');
+    size_t n = nl ? (size_t)(nl - p) + 1 : strlen(p);
+    size_t k = n < size ? n : size - 1;
+    memcpy(line, p, k);
+    line[k] = '\0';
+    return p + n;
+}
+
+/* merges.txt of model_dir (or rebuilt from a GGUF model) */
+static int load_merges_map(qwen_tokenizer_t *tok, const char *model_dir) {
+    char *text = qa_model_text(model_dir, "merges.txt", NULL);
+    if (!text) return -1;
 
     int n_pairs = 0;
     char line[8192];
+    const char *p = text;
     /* Only "#version" is a header; "# #" etc. are real merges */
-    while (fgets(line, sizeof(line), f)) {
+    while ((p = next_line(p, line, sizeof(line))) != NULL) {
         char *a = NULL, *b = NULL;
         if (strncmp(line, "#version", 8) == 0) continue;
         if (parse_merge_pair(line, &a, &b) == 0) n_pairs++;
     }
     if (merge_map_alloc(tok, n_pairs) != 0) {
-        fclose(f);
+        free(text);
         return -1;
     }
 
-    rewind(f);
     int rank = 0;
-    while (fgets(line, sizeof(line), f)) {
+    p = text;
+    while ((p = next_line(p, line, sizeof(line))) != NULL) {
         char *a = NULL, *b = NULL;
         if (strncmp(line, "#version", 8) == 0) continue;
         if (parse_merge_pair(line, &a, &b) != 0) continue;
         merge_map_add(tok, a, b, rank++);
     }
-    fclose(f);
+    free(text);
     return 0;
 }
 
@@ -596,25 +610,6 @@ static int load_merges_array(qwen_tokenizer_t *tok, const char *arr) {
  * Loading
  * ======================================================================== */
 
-static char *read_file(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    char *buf = (char *)malloc((size_t)file_size + 1);
-    if (!buf || fread(buf, 1, (size_t)file_size, f) != (size_t)file_size) {
-        fclose(f);
-        free(buf);
-        return NULL;
-    }
-    fclose(f);
-    buf[file_size] = '\0';
-    return buf;
-}
-
 /* Build a tokenizer from a {"token": id, ...} object. */
 static qwen_tokenizer_t *tokenizer_from_vocab(const char *obj) {
     int max_id = 0;
@@ -688,18 +683,15 @@ static qwen_tokenizer_t *tokenizer_from_vocab(const char *obj) {
 
 /* Original repos: vocab.json + merges.txt */
 static qwen_tokenizer_t *load_vocab_json(const char *model_dir) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/vocab.json", model_dir);
-    char *json = read_file(path);
+    char *json = qa_model_text(model_dir, "vocab.json", NULL);
     if (!json) return NULL;
     qwen_tokenizer_t *tok = tokenizer_from_vocab(json);
     free(json);
     if (!tok) return NULL;
 
-    snprintf(path, sizeof(path), "%s/merges.txt", model_dir);
-    if (load_merges_map(tok, path) != 0 && qwen_verbose >= 2) {
-        qa_log("Tokenizer: merges not loaded from %s (encoding falls back to byte-level)\n",
-               path);
+    if (load_merges_map(tok, model_dir) != 0 && qwen_verbose >= 2) {
+        qa_log("Tokenizer: merges not loaded from %s/merges.txt (encoding falls back to byte-level)\n",
+               model_dir);
     }
     return tok;
 }
@@ -708,7 +700,7 @@ static qwen_tokenizer_t *load_vocab_json(const char *model_dir) {
 static qwen_tokenizer_t *load_tokenizer_json(const char *model_dir) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/tokenizer.json", model_dir);
-    char *json = read_file(path);
+    char *json = qa_model_text(model_dir, "tokenizer.json", NULL);
     if (!json) return NULL;
 
     const char *model = json;
@@ -738,19 +730,11 @@ static qwen_tokenizer_t *load_tokenizer_json(const char *model_dir) {
  * ======================================================================== */
 
 qwen_tokenizer_t *qwen_tokenizer_load(const char *model_dir) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/vocab.json", model_dir);
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        fclose(f);
-        return load_vocab_json(model_dir);
-    }
-    snprintf(path, sizeof(path), "%s/tokenizer.json", model_dir);
-    f = fopen(path, "rb");
-    if (f) {
-        fclose(f);
-        return load_tokenizer_json(model_dir);
-    }
+    /* original repos and GGUF models: vocab.json + merges.txt; -hf repos: tokenizer.json */
+    qwen_tokenizer_t *tok = load_vocab_json(model_dir);
+    if (tok) return tok;
+    tok = load_tokenizer_json(model_dir);
+    if (tok) return tok;
     qa_log("qwen_tokenizer_load: no vocab.json or tokenizer.json in %s\n", model_dir);
     return NULL;
 }

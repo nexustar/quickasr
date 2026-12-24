@@ -270,6 +270,53 @@ void qwen_q8_matvec_neon(float *y, const int8_t *xq, const float *xd,
         y[o] = q8_row_neon(xq, xd, wq + (size_t)o * in_dim, wd + (size_t)o * nb, nb);
 }
 
+static inline float q80_scale_neon(const uint8_t *p) {
+    __fp16 h;
+    memcpy(&h, p, 2);
+    return (float)h;
+}
+
+static void q80_rows2_neon(const int8_t *xq, const float *xd, const uint8_t *w0,
+                           const uint8_t *w1, int nb, float *s0_out, float *s1_out) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++, w0 += QWEN_Q80_BLOCK_BYTES, w1 += QWEN_Q80_BLOCK_BYTES) {
+        int8x16_t x0 = vld1q_s8(xq + b * 32);
+        int8x16_t x1 = vld1q_s8(xq + b * 32 + 16);
+        const int8_t *q0 = (const int8_t *)(w0 + 2), *q1 = (const int8_t *)(w1 + 2);
+        int32x4_t p0 = q8_dot16(vdupq_n_s32(0), vld1q_s8(q0), x0);
+        int32x4_t p1 = q8_dot16(vdupq_n_s32(0), vld1q_s8(q1), x0);
+        p0 = q8_dot16(p0, vld1q_s8(q0 + 16), x1);
+        p1 = q8_dot16(p1, vld1q_s8(q1 + 16), x1);
+        a0 = vmlaq_n_f32(a0, vcvtq_f32_s32(p0), q80_scale_neon(w0) * xd[b]);
+        a1 = vmlaq_n_f32(a1, vcvtq_f32_s32(p1), q80_scale_neon(w1) * xd[b]);
+    }
+    *s0_out = vaddvq_f32(a0);
+    *s1_out = vaddvq_f32(a1);
+}
+
+static float q80_row_neon(const int8_t *xq, const float *xd, const uint8_t *w, int nb) {
+    float32x4_t a = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++, w += QWEN_Q80_BLOCK_BYTES) {
+        const int8_t *q = (const int8_t *)(w + 2);
+        int32x4_t p = q8_dot16(vdupq_n_s32(0), vld1q_s8(q), vld1q_s8(xq + b * 32));
+        p = q8_dot16(p, vld1q_s8(q + 16), vld1q_s8(xq + b * 32 + 16));
+        a = vmlaq_n_f32(a, vcvtq_f32_s32(p), q80_scale_neon(w) * xd[b]);
+    }
+    return vaddvq_f32(a);
+}
+
+void qwen_q80_matvec_neon(float *y, const int8_t *xq, const float *xd,
+                          const uint8_t *w0, const uint8_t *w1, int in_dim, int r0, int r1) {
+    int nb = in_dim / 32;
+    size_t rb = (size_t)nb * QWEN_Q80_BLOCK_BYTES;
+    int o = r0;
+    for (; o + 1 < r1; o += 2)
+        q80_rows2_neon(xq, xd, qwen_q80_row(w0, w1, rb, o), qwen_q80_row(w0, w1, rb, o + 1),
+                       nb, &y[o - r0], &y[o - r0 + 1]);
+    for (; o < r1; o++)
+        y[o - r0] = q80_row_neon(xq, xd, qwen_q80_row(w0, w1, rb, o), nb);
+}
+
 
 float qwen_dot_f32_neon(const float *a, const float *b, int n) {
     int i = 0;

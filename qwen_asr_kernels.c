@@ -871,15 +871,18 @@ static int8_t *q8_act_q = NULL;
 static float *q8_act_d = NULL;
 static int q8_act_cap = 0;
 
-static int q8_quantize_act(const float *x, int n) {
-    if (n > q8_act_cap) {
+/* nx vectors of n, ldx apart, one after another */
+static int q8_quantize_act(const float *x, int ldx, int n, int nx) {
+    if (n * nx > q8_act_cap) {
         free(q8_act_q); free(q8_act_d);
-        q8_act_q = (int8_t *)malloc((size_t)n);
-        q8_act_d = (float *)malloc((size_t)(n / QWEN_Q8_BLOCK) * sizeof(float));
-        q8_act_cap = (q8_act_q && q8_act_d) ? n : 0;
+        q8_act_q = (int8_t *)malloc((size_t)n * nx);
+        q8_act_d = (float *)malloc((size_t)(n / QWEN_Q8_BLOCK) * nx * sizeof(float));
+        q8_act_cap = (q8_act_q && q8_act_d) ? n * nx : 0;
         if (!q8_act_cap) return -1;
     }
-    q8_quantize_f32(q8_act_q, q8_act_d, x, n);
+    for (int i = 0; i < nx; i++)
+        q8_quantize_f32(q8_act_q + (size_t)i * n, q8_act_d + (size_t)i * (n / QWEN_Q8_BLOCK),
+                        x + (size_t)i * ldx, n);
     return 0;
 }
 
@@ -887,12 +890,17 @@ typedef struct {
     float *y[3];
     const qwen_q8_t *W[3];
     int rows[3];
+    int ldy[3];
     int n_seg;
     int total_rows;
     int in_dim;
+    int nx;
 } q8_matvec_task_t;
 
-/* Rows of up to 3 matrices (Q/K/V) are treated as one range split across threads. */
+/* Rows of up to 3 matrices (Q/K/V) are treated as one range split across
+ * threads. With several activations, a tile of rows serves all of them while
+ * it is in the cache, so the weights are read once. */
+#define Q8_TILE_ROWS 64
 static void q8_matvec_worker(int tid, int n_threads, void *arg) {
     q8_matvec_task_t *t = (q8_matvec_task_t *)arg;
     int chunk = (t->total_rows + n_threads - 1) / n_threads;
@@ -903,11 +911,22 @@ static void q8_matvec_worker(int tid, int n_threads, void *arg) {
     for (int s = 0; s < t->n_seg && start < end; s++) {
         int seg_end = base + t->rows[s];
         if (start < seg_end) {
+            const qwen_q8_t *W = t->W[s];
             int a = start - base;
             int e = (end < seg_end ? end : seg_end) - base;
-            qwen_q8_matvec_impl(t->y[s] + a, q8_act_q, q8_act_d,
-                                t->W[s]->qs + (size_t)a * t->in_dim,
-                                t->W[s]->d + (size_t)a * nb, t->in_dim, e - a);
+            for (int r = a; r < e; r += Q8_TILE_ROWS) {
+                int re = r + Q8_TILE_ROWS < e ? r + Q8_TILE_ROWS : e;
+                for (int i = 0; i < t->nx; i++) {
+                    const int8_t *xq = q8_act_q + (size_t)i * t->in_dim;
+                    const float *xd = q8_act_d + (size_t)i * nb;
+                    float *y = t->y[s] + (size_t)i * t->ldy[s] + r;
+                    if (W->blk)
+                        qwen_q80_matvec_impl(y, xq, xd, W->blk, W->blk2, t->in_dim, r, re);
+                    else
+                        qwen_q8_matvec_impl(y, xq, xd, W->qs + (size_t)r * t->in_dim,
+                                            W->d + (size_t)r * nb, t->in_dim, re - r);
+                }
+            }
             start = seg_end < end ? seg_end : end;
         }
         base = seg_end;
@@ -943,6 +962,21 @@ static void q8_dequant_worker(int tid, int n_threads, void *arg) {
     int end = start + chunk < rows ? start + chunk : rows;
     if (start >= end) return;
     size_t nbr = (size_t)(cols / QWEN_Q8_BLOCK);
+    if (t->W->blk) {
+        size_t rb = nbr * QWEN_Q80_BLOCK_BYTES;
+        for (int r = start; r < end; r++) {
+            const uint8_t *w = qwen_q80_row(t->W->blk, t->W->blk2, rb, r);
+            float *dst = t->dst + (size_t)r * cols;
+            for (size_t b = 0; b < nbr; b++, w += QWEN_Q80_BLOCK_BYTES) {
+                uint16_t h;
+                memcpy(&h, w, 2);
+                float s = qwen_f16_to_f32(h);
+                const int8_t *q = (const int8_t *)(w + 2);
+                for (int j = 0; j < QWEN_Q8_BLOCK; j++) dst[b * QWEN_Q8_BLOCK + j] = (float)q[j] * s;
+            }
+        }
+        return;
+    }
     q8_dequant_rows(t->dst + (size_t)start * cols, t->W->qs + (size_t)start * cols,
                     t->W->d + (size_t)start * nbr, (size_t)(end - start) * nbr);
 }
@@ -956,9 +990,9 @@ static void q8_to_f32_buf(float *dst, const qwen_q8_t *W) {
 void qwen_linear_nobias_q8(float *y, const float *x, const qwen_q8_t *W,
                            int seq_len, int in_dim, int out_dim) {
     if (seq_len == 1) {
-        if (q8_quantize_act(x, in_dim) != 0) return;
-        q8_matvec_task_t task = { .y = { y }, .W = { W }, .rows = { out_dim },
-                                  .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim };
+        if (q8_quantize_act(x, in_dim, in_dim, 1) != 0) return;
+        q8_matvec_task_t task = { .y = { y }, .W = { W }, .rows = { out_dim }, .ldy = { out_dim },
+                                  .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = 1 };
         q8_matvec_run(&task);
         return;
     }
@@ -972,27 +1006,76 @@ void qwen_linear_nobias_q8_qkv(float *q, float *k, float *v, const float *x,
                                const qwen_q8_t *Wq, const qwen_q8_t *Wk,
                                const qwen_q8_t *Wv,
                                int in_dim, int q_dim, int kv_dim) {
-    if (q8_quantize_act(x, in_dim) != 0) return;
-    q8_matvec_task_t task = { .y = { q, k, v }, .W = { Wq, Wk, Wv },
-                              .rows = { q_dim, kv_dim, kv_dim }, .n_seg = 3,
-                              .total_rows = q_dim + 2 * kv_dim, .in_dim = in_dim };
-    q8_matvec_run(&task);
+    qwen_matvec_q8_qkv_multi(q, k, v, x, in_dim, Wq, Wk, Wv, in_dim, q_dim, kv_dim, 1);
 }
 
-/* The batched decoder path: nx independent activations, row by row. */
+/* The batched decoder path: nx independent activations, one pass over the weights. */
 void qwen_matvec_q8_multi(float *y, int ldy, const float *x, int ldx, const qwen_q8_t *W,
                           int in_dim, int out_dim, int nx) {
-    for (int i = 0; i < nx; i++)
-        qwen_linear_nobias_q8(y + (size_t)i * ldy, x + (size_t)i * ldx, W, 1, in_dim, out_dim);
+    if (q8_quantize_act(x, ldx, in_dim, nx) != 0) return;
+    q8_matvec_task_t task = { .y = { y }, .W = { W }, .rows = { out_dim }, .ldy = { ldy },
+                              .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = nx };
+    q8_matvec_run(&task);
 }
 
 void qwen_matvec_q8_qkv_multi(float *q, float *k, float *v, const float *x, int ldx,
                               const qwen_q8_t *Wq, const qwen_q8_t *Wk, const qwen_q8_t *Wv,
                               int in_dim, int q_dim, int kv_dim, int nx) {
-    for (int i = 0; i < nx; i++)
-        qwen_linear_nobias_q8_qkv(q + (size_t)i * q_dim, k + (size_t)i * kv_dim,
-                                  v + (size_t)i * kv_dim, x + (size_t)i * ldx,
-                                  Wq, Wk, Wv, in_dim, q_dim, kv_dim);
+    if (q8_quantize_act(x, ldx, in_dim, nx) != 0) return;
+    q8_matvec_task_t task = { .y = { q, k, v }, .W = { Wq, Wk, Wv },
+                              .rows = { q_dim, kv_dim, kv_dim }, .ldy = { q_dim, kv_dim, kv_dim },
+                              .n_seg = 3, .total_rows = q_dim + 2 * kv_dim, .in_dim = in_dim, .nx = nx };
+    q8_matvec_run(&task);
+}
+
+
+/* ========================================================================
+ * Weights of any type
+ * ======================================================================== */
+
+void qwen_w_linear(float *y, const float *x, const qwen_w_t *w, const float *b, int seq) {
+    if (qwen_q8_set(&w->q)) {
+        qwen_linear_nobias_q8(y, x, &w->q, seq, w->in, w->out);
+        if (b)
+            for (int s = 0; s < seq; s++) qwen_add_inplace(y + (size_t)s * w->out, b, w->out);
+    } else if (w->f) qwen_linear(y, x, w->f, b, seq, w->in, w->out);
+    else qwen_linear_bf16(y, x, w->h, b, seq, w->in, w->out);
+}
+
+void qwen_w_qkv(float *q, float *k, float *v, const float *x,
+                const qwen_w_t *wq, const qwen_w_t *wk, const qwen_w_t *wv) {
+    if (qwen_q8_set(&wq->q) && qwen_q8_set(&wk->q) && qwen_q8_set(&wv->q))
+        qwen_linear_nobias_q8_qkv(q, k, v, x, &wq->q, &wk->q, &wv->q, wq->in, wq->out, wk->out);
+    else if (wq->h && wk->h && wv->h && !wq->f && !wk->f && !wv->f &&
+             !qwen_q8_set(&wq->q) && !qwen_q8_set(&wk->q) && !qwen_q8_set(&wv->q))
+        qwen_linear_nobias_bf16_qkv(q, k, v, x, wq->h, wk->h, wv->h, wq->in, wq->out, wk->out);
+    else {
+        qwen_w_linear(q, x, wq, NULL, 1);
+        qwen_w_linear(k, x, wk, NULL, 1);
+        qwen_w_linear(v, x, wv, NULL, 1);
+    }
+}
+
+void qwen_w_matvec_multi(float *y, int ldy, const float *x, int ldx, const qwen_w_t *w, int nx) {
+    if (qwen_q8_set(&w->q)) qwen_matvec_q8_multi(y, ldy, x, ldx, &w->q, w->in, w->out, nx);
+    else if (w->f)
+        for (int i = 0; i < nx; i++)
+            qwen_linear(y + (size_t)i * ldy, x + (size_t)i * ldx, w->f, NULL, 1, w->in, w->out);
+    else qwen_matvec_bf16_multi(y, ldy, x, ldx, w->h, w->in, w->out, nx);
+}
+
+void qwen_w_qkv_multi(float *q, float *k, float *v, const float *x, int ldx,
+                      const qwen_w_t *wq, const qwen_w_t *wk, const qwen_w_t *wv, int nx) {
+    if (qwen_q8_set(&wq->q) && qwen_q8_set(&wk->q) && qwen_q8_set(&wv->q))
+        qwen_matvec_q8_qkv_multi(q, k, v, x, ldx, &wq->q, &wk->q, &wv->q, wq->in, wq->out, wk->out, nx);
+    else if (wq->h && wk->h && wv->h && !wq->f && !wk->f && !wv->f &&
+             !qwen_q8_set(&wq->q) && !qwen_q8_set(&wk->q) && !qwen_q8_set(&wv->q))
+        qwen_matvec_bf16_qkv_multi(q, k, v, x, ldx, wq->h, wk->h, wv->h, wq->in, wq->out, wk->out, nx);
+    else {
+        qwen_w_matvec_multi(q, wq->out, x, ldx, wq, nx);
+        qwen_w_matvec_multi(k, wk->out, x, ldx, wk, nx);
+        qwen_w_matvec_multi(v, wv->out, x, ldx, wv, nx);
+    }
 }
 
 

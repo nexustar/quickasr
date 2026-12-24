@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "quickasr_log.h"
 
 /* ========================================================================
@@ -63,15 +64,71 @@ void qwen_matvec_bf16_qkv_multi(float *q, float *k, float *v, const float *x, in
 void qwen_argmax_matvec_bf16_multi(const float *x, int ldx, const uint16_t *W_bf16,
                                    int in_dim, int out_dim, int nx, int *best);
 
-/* Int8 weights, row-major, one f32 scale per 32; pointers into the mapped file. */
+/* Int8 weights, row-major, one scale per 32; pointers into the mapped file.
+ * Either q8-1 (quickasr quantize): qs and d apart, f32 scales; or Q8_0 (GGUF):
+ * blk, per 32 values a f16 scale and the 32 values. With blk2 set, the rows of
+ * blk and blk2 interleave (fused gate and up): row 2r is blk's r, 2r+1 blk2's. */
 #define QWEN_Q8_BLOCK 32
 
 typedef struct {
     const int8_t *qs;    /* [rows * cols] */
     const float *d;      /* [rows * cols / QWEN_Q8_BLOCK] */
+    const uint8_t *blk;  /* Q8_0 instead of qs and d */
+    const uint8_t *blk2;
     int rows;
     int cols;
 } qwen_q8_t;
+
+/* Q8_0 (ggml): per 32 values a f16 scale, then the 32 int8 values: 34 bytes */
+#define QWEN_Q80_BLOCK_BYTES 34
+
+static inline float qwen_f16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, f;
+    if (e == 0) {
+        if (m == 0) f = s;
+        else {                      /* subnormal: normalize */
+            e = 1;
+            while (!(m & 0x400)) { m <<= 1; e--; }
+            m &= 0x3ff;
+            f = s | ((e + 112) << 23) | (m << 13);
+        }
+    } else if (e == 31) f = s | 0x7f800000 | (m << 13);
+    else f = s | ((e + 112) << 23) | (m << 13);
+    float r;
+    memcpy(&r, &f, 4);
+    return r;
+}
+
+/* Row o of a Q8_0 matrix: at w0 + o * rb, or with w1 set (two matrices whose
+ * rows interleave, like gate and up) row o / 2 of w1 for odd o, of w0 for even */
+static inline const uint8_t *qwen_q80_row(const uint8_t *w0, const uint8_t *w1, size_t rb, int o) {
+    return w1 ? (o & 1 ? w1 : w0) + (size_t)(o >> 1) * rb : w0 + (size_t)o * rb;
+}
+
+/* does W hold weights */
+static inline int qwen_q8_set(const qwen_q8_t *W) { return W->qs || W->blk; }
+
+/* A weight matrix [out, in] as the model holds it: int8 (q, when set), else
+ * f32 (f, a copy made for a CPU encoder), else bf16 (h, usually mapped). The
+ * qwen_w_* functions take whichever it is. */
+typedef struct {
+    const float *f;
+    const uint16_t *h;
+    qwen_q8_t q;
+    int out, in;
+} qwen_w_t;
+
+static inline int qwen_w_set(const qwen_w_t *w) { return qwen_q8_set(&w->q) || w->f || w->h; }
+
+/* y [seq, out] = x [seq, in] W^T (+ b) */
+void qwen_w_linear(float *y, const float *x, const qwen_w_t *w, const float *b, int seq);
+/* one token through q, k and v */
+void qwen_w_qkv(float *q, float *k, float *v, const float *x,
+                const qwen_w_t *wq, const qwen_w_t *wk, const qwen_w_t *wv);
+/* nx tokens (rows ldx / ldy apart), one pass over the weights */
+void qwen_w_matvec_multi(float *y, int ldy, const float *x, int ldx, const qwen_w_t *w, int nx);
+void qwen_w_qkv_multi(float *q, float *k, float *v, const float *x, int ldx,
+                      const qwen_w_t *wq, const qwen_w_t *wk, const qwen_w_t *wv, int nx);
 
 /* Quantize a f32 [rows, cols] matrix (quickasr quantize). */
 void qwen_q8_from_f32(int8_t *qs, float *d, const float *src, int rows, int cols);

@@ -400,39 +400,42 @@ void qwen_free(qwen_ctx_t *ctx) {
     if (ctx->cohere) { cohere_free(ctx->cohere); ctx->cohere = NULL; }
 
     #define FREE0(p) do { free(p); (p) = NULL; } while (0)
+    #define FREE_F(w) do { free((void *)(w).f); (w).f = NULL; } while (0)   /* the f32 copy */
 
     /* Encoder conv stem */
     FREE0(ctx->encoder.conv1_weight); FREE0(ctx->encoder.conv1_bias);
     FREE0(ctx->encoder.conv2_weight); FREE0(ctx->encoder.conv2_bias);
     FREE0(ctx->encoder.conv3_weight); FREE0(ctx->encoder.conv3_bias);
-    FREE0(ctx->encoder.conv_out_weight);
+    FREE_F(ctx->encoder.conv_out);
 
     /* Encoder layers */
     for (int i = 0; i < ctx->config.enc_layers; i++) {
         qwen_enc_layer_t *l = &ctx->encoder.layers[i];
-        FREE0(l->wq_weight); FREE0(l->wq_bias);
-        FREE0(l->wk_weight); FREE0(l->wk_bias);
-        FREE0(l->wv_weight); FREE0(l->wv_bias);
-        FREE0(l->wo_weight); FREE0(l->wo_bias);
+        FREE_F(l->wq); FREE0(l->wq_bias);
+        FREE_F(l->wk); FREE0(l->wk_bias);
+        FREE_F(l->wv); FREE0(l->wv_bias);
+        FREE_F(l->wo); FREE0(l->wo_bias);
         FREE0(l->attn_norm_weight); FREE0(l->attn_norm_bias);
-        FREE0(l->fc1_weight); FREE0(l->fc1_bias);
-        FREE0(l->fc2_weight); FREE0(l->fc2_bias);
+        FREE_F(l->fc1); FREE0(l->fc1_bias);
+        FREE_F(l->fc2); FREE0(l->fc2_bias);
         FREE0(l->ffn_norm_weight); FREE0(l->ffn_norm_bias);
     }
     FREE0(ctx->encoder.ln_post_weight); FREE0(ctx->encoder.ln_post_bias);
-    FREE0(ctx->encoder.proj1_weight); FREE0(ctx->encoder.proj1_bias);
-    FREE0(ctx->encoder.proj2_weight); FREE0(ctx->encoder.proj2_bias);
+    FREE_F(ctx->encoder.proj1); FREE0(ctx->encoder.proj1_bias);
+    FREE_F(ctx->encoder.proj2); FREE0(ctx->encoder.proj2_bias);
 
     /* Decoder layers */
     for (int i = 0; i < ctx->config.dec_layers; i++) {
         qwen_dec_layer_t *l = &ctx->decoder.layers[i];
         FREE0(l->q_norm_weight); FREE0(l->k_norm_weight);
         FREE0(l->input_norm); FREE0(l->post_attn_norm);
-        FREE0(l->gate_up_fused_bf16);
+        free((void *)l->gate_up.h);   /* only ever the heap copy */
+        l->gate_up.h = NULL;
     }
     FREE0(ctx->decoder.norm);
 
     #undef FREE0
+    #undef FREE_F
 
 #ifdef USE_GGML
     qwen_ggml_decoder_free(ctx);

@@ -6,6 +6,7 @@
 #define COHERE_ASR_IMPL_H
 
 #include <stdint.h>
+#include "qwen_asr_kernels.h"
 
 #define CO_MAX_ENC_LAYERS 64
 #define CO_MAX_DEC_LAYERS 16
@@ -20,21 +21,16 @@
 #define CO_DITHER_N (36 * 16000)  /* a clip, and a bit */
 #define CO_SPLIT_SEARCH_SEC 5.0f  /* overlap_chunk_second */
 
-typedef struct {
-    const float *f;      /* f32 copy (enc_f32), or NULL */
-    const uint16_t *h;   /* bf16 (mmapped), used when f is NULL */
-    int out, in;
-} co_w_t;
 
 typedef struct {
     float *n_ff1, *n_att, *n_conv, *n_ff2;
-    co_w_t ff1_gate, ff1_up, ff1_down, ff2_gate, ff2_up, ff2_down;
-    co_w_t ff1_gu, ff2_gu;   /* f32 mode: gate and up as one [2I, D] matrix (f set), else unset */
+    qwen_w_t ff1_gate, ff1_up, ff1_down, ff2_gate, ff2_up, ff2_down;
+    qwen_w_t ff1_gu, ff2_gu;   /* f32 mode: gate and up as one [2I, D] matrix (f set), else unset */
     float *ff1_gu_b, *ff2_gu_b;
     float *ff1_gate_b, *ff1_up_b, *ff1_down_b, *ff2_gate_b, *ff2_up_b, *ff2_down_b;
-    co_w_t wq, wk, wv, wo;
+    qwen_w_t wq, wk, wv, wo;
     float *wo_b, *q_norm, *k_norm;
-    co_w_t pw1, pw2;
+    qwen_w_t pw1, pw2;
     float *pw1_b, *pw2_b;
     float *dw_w, *dw_b;  /* [D, K], BatchNorm folded in */
     float *dw_wt;        /* the same as [K][D] */
@@ -42,11 +38,11 @@ typedef struct {
 
 typedef struct {
     float *self_norm, *cross_norm, *ffn_norm;
-    uint16_t *sq, *sk, *sv, *so;
+    qwen_w_t sq, sk, sv, so;
     float *sq_norm, *sk_norm;
-    uint16_t *cq, *ck, *cv, *co;
+    qwen_w_t cq, ck, cv, co;
     float *cq_norm, *ck_norm;
-    uint16_t *gate, *up, *down;
+    qwen_w_t gate, up, down;
 } co_dec_layer_t;
 
 /* BPE merge of the alignment vocabulary: labels a, b -> id; the lowest rank goes first */
@@ -67,18 +63,19 @@ typedef struct {
     /* encoder */
     float *c0_w, *c0_b, *c2_w, *c2_b, *c5_w, *c5_b;  /* conv0 [C,1,3,3]; depthwise [C,9] */
     float *c0_wt, *c2_wt, *c5_wt;                     /* the same as [9][C] */
-    co_w_t c3, c6, pre_out;
+    qwen_w_t c3, c6, pre_out;
     float *c3_b, *c6_b, *pre_out_b;
     co_enc_layer_t L[CO_MAX_ENC_LAYERS];
     float *final_norm;
 
     /* decoder */
-    uint16_t *emb, *bridge;
+    uint16_t *emb;
+    qwen_w_t bridge;
     co_dec_layer_t DL[CO_MAX_DEC_LAYERS];
     float *dec_norm;
 
     /* CTC (word timestamp) head on the output of block ctc_layer, and its vocabulary */
-    co_w_t ctc_w;
+    qwen_w_t ctc_w;
     float *ctc_b;
     int ctc_V, ablank, has_ctc;
     int abyte[256];      /* labels of the byte pieces "<0xNN>", -1: none */

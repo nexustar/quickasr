@@ -78,19 +78,6 @@ static int load_q8(multi_safetensors_t *ms, const char *base, int rows, int cols
     return 0;
 }
 
-/* Use the int8 weight of a `quickasr quantize` model when there is one. */
-static void dec_linear(float *y, const float *x, const uint16_t *w_bf16, const qwen_q8_t *w_q8,
-                       int seq_len, int in_dim, int out_dim) {
-    if (w_q8->qs) qwen_linear_nobias_q8(y, x, w_q8, seq_len, in_dim, out_dim);
-    else qwen_linear_nobias_bf16(y, x, w_bf16, seq_len, in_dim, out_dim);
-}
-
-static void dec_matvec_multi(float *y, int ldy, const float *x, int ldx, const uint16_t *w_bf16,
-                             const qwen_q8_t *w_q8, int in_dim, int out_dim, int nx) {
-    if (w_q8->qs) qwen_matvec_q8_multi(y, ldy, x, ldx, w_q8, in_dim, out_dim, nx);
-    else qwen_matvec_bf16_multi(y, ldy, x, ldx, w_bf16, in_dim, out_dim, nx);
-}
-
 int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
                        const qwen_config_t *cfg) {
     char name[512];
@@ -118,30 +105,43 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
     }
 
     /* Transformer layers */
+#define LOAD_W(w, out, in, part) do { \
+        snprintf(name, sizeof(name), "%slayers.%d.%s.weight", pfx, i, part); \
+        if (qa_load_w(ms, name, (out), (in), &(w), "decoder") != 0) return -1; } while (0)
     for (int i = 0; i < cfg->dec_layers; i++) {
         qwen_dec_layer_t *l = &dec->layers[i];
 
         if (q8) {
             static const char *const parts[] = { "self_attn.q_proj", "self_attn.k_proj",
                 "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_up", "mlp.down_proj" };
-            qwen_q8_t *w[] = { &l->wq_q8, &l->wk_q8, &l->wv_q8, &l->wo_q8,
-                               &l->gate_up_q8, &l->down_q8 };
+            qwen_w_t *w[] = { &l->wq, &l->wk, &l->wv, &l->wo, &l->gate_up, &l->down };
             int rows[] = { q_dim, kv_dim, kv_dim, dim, 2 * inter, dim };
             int cols[] = { dim, dim, dim, q_dim, dim, inter };
             for (int p = 0; p < 6; p++) {
                 snprintf(name, sizeof(name), "%slayers.%d.%s", pfx, i, parts[p]);
-                if (load_q8(ms, name, rows[p], cols[p], w[p]) != 0) return -1;
+                w[p]->out = rows[p];
+                w[p]->in = cols[p];
+                if (load_q8(ms, name, rows[p], cols[p], &w[p]->q) != 0) return -1;
             }
         } else {
-            /* Attention weights (bf16, no bias) */
-            snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.weight", pfx, i);
-            l->wq_weight_bf16 = load_bf16_direct(ms, name);
-            snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.weight", pfx, i);
-            l->wk_weight_bf16 = load_bf16_direct(ms, name);
-            snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.weight", pfx, i);
-            l->wv_weight_bf16 = load_bf16_direct(ms, name);
-            snprintf(name, sizeof(name), "%slayers.%d.self_attn.o_proj.weight", pfx, i);
-            l->wo_weight_bf16 = load_bf16_direct(ms, name);
+            LOAD_W(l->wq, q_dim, dim, "self_attn.q_proj");
+            LOAD_W(l->wk, kv_dim, dim, "self_attn.k_proj");
+            LOAD_W(l->wv, kv_dim, dim, "self_attn.v_proj");
+            LOAD_W(l->wo, dim, q_dim, "self_attn.o_proj");
+            LOAD_W(l->gate, inter, dim, "mlp.gate_proj");
+            LOAD_W(l->up, inter, dim, "mlp.up_proj");
+            LOAD_W(l->down, dim, inter, "mlp.down_proj");
+            if (l->gate.q.blk && l->up.q.blk) {
+                /* Q8_0: the kernels read the rows of both in turn */
+                l->gate_up.q = l->gate.q;
+                l->gate_up.q.blk2 = l->up.q.blk;
+                l->gate_up.q.rows = 2 * inter;
+                l->gate_up.out = 2 * inter;
+                l->gate_up.in = dim;
+            } else if (l->gate.q.blk || l->up.q.blk) {
+                qa_log("decoder: layer %d: gate and up of different types\n", i);
+                return -1;
+            }
         }
 
         /* Per-head Q/K RMSNorm weights */
@@ -156,23 +156,8 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
         snprintf(name, sizeof(name), "%slayers.%d.post_attention_layernorm.weight", pfx, i);
         l->post_attn_norm = load_f32(ms, name);
 
-        if (q8) continue;
-
-        /* SwiGLU MLP weights (bf16, no bias) */
-        snprintf(name, sizeof(name), "%slayers.%d.mlp.gate_proj.weight", pfx, i);
-        l->gate_weight_bf16 = load_bf16_direct(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.mlp.up_proj.weight", pfx, i);
-        l->up_weight_bf16 = load_bf16_direct(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.mlp.down_proj.weight", pfx, i);
-        l->down_weight_bf16 = load_bf16_direct(ms, name);
-
-        if (!l->wq_weight_bf16 || !l->wk_weight_bf16 ||
-            !l->wv_weight_bf16 || !l->wo_weight_bf16 ||
-            !l->gate_weight_bf16 || !l->up_weight_bf16 || !l->down_weight_bf16) {
-            qa_log("decoder: failed to load layer %d\n", i);
-            return -1;
-        }
     }
+#undef LOAD_W
 
     /* Final RMSNorm */
     snprintf(name, sizeof(name), "%snorm.weight", pfx);
@@ -187,14 +172,16 @@ int qa_decoder_fuse_gate_up(qwen_decoder_t *dec, const qwen_config_t *cfg) {
     int inter = cfg->dec_intermediate;
     for (int i = 0; i < cfg->dec_layers; i++) {
         qwen_dec_layer_t *l = &dec->layers[i];
-        if (l->gate_up_q8.qs) continue;   /* fused in the file */
+        if (qwen_w_set(&l->gate_up)) continue;   /* int8: fused in the file, or read in turn */
         uint16_t *w = (uint16_t *)malloc(2 * (size_t)inter * row_bytes);
         if (!w) return -1;
         for (int r = 0; r < inter; r++) {
-            memcpy(w + (size_t)(2 * r) * hidden, l->gate_weight_bf16 + (size_t)r * hidden, row_bytes);
-            memcpy(w + (size_t)(2 * r + 1) * hidden, l->up_weight_bf16 + (size_t)r * hidden, row_bytes);
+            memcpy(w + (size_t)(2 * r) * hidden, l->gate.h + (size_t)r * hidden, row_bytes);
+            memcpy(w + (size_t)(2 * r + 1) * hidden, l->up.h + (size_t)r * hidden, row_bytes);
         }
-        l->gate_up_fused_bf16 = w;
+        l->gate_up.h = w;
+        l->gate_up.out = 2 * inter;
+        l->gate_up.in = (int)hidden;
     }
     return 0;
 }
@@ -372,7 +359,6 @@ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_le
     int intermediate = cfg->dec_intermediate;
     float eps = cfg->dec_rms_norm_eps;
     float theta = cfg->dec_rope_theta;
-    int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
 
     /* Ensure KV cache */
@@ -414,9 +400,9 @@ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_le
         qwen_rms_norm(x_norm, x, l->input_norm, seq_len, dim, eps);
 
         /* QKV projections (no bias) */
-        dec_linear(q, x_norm, l->wq_weight_bf16, &l->wq_q8, seq_len, dim, q_dim);
-        dec_linear(k, x_norm, l->wk_weight_bf16, &l->wk_q8, seq_len, dim, kv_dim);
-        dec_linear(v, x_norm, l->wv_weight_bf16, &l->wv_q8, seq_len, dim, kv_dim);
+        qwen_w_linear(q, x_norm, &l->wq, NULL, seq_len);
+        qwen_w_linear(k, x_norm, &l->wk, NULL, seq_len);
+        qwen_w_linear(v, x_norm, &l->wv, NULL, seq_len);
 
         /* Per-head Q/K RMSNorm */
         qwen_rms_norm_per_head(q, l->q_norm_weight, seq_len, n_heads, head_dim, eps);
@@ -443,19 +429,16 @@ void qwen_decoder_prefill(qwen_ctx_t *ctx, const float *input_embeds, int seq_le
                                head_dim, scale, start_pos);
 
         /* Output projection + residual */
-        dec_linear(proj_out, attn_out, l->wo_weight_bf16, &l->wo_q8,
-                   seq_len, q_dim, dim);
+        qwen_w_linear(proj_out, attn_out, &l->wo, NULL, seq_len);
         qwen_add_inplace(x, proj_out, seq_len * dim);
 
         /* Post-attention RMSNorm */
         qwen_rms_norm(x_norm, x, l->post_attn_norm, seq_len, dim, eps);
 
         /* SwiGLU MLP */
-        dec_linear(gate_up, x_norm, l->gate_up_fused_bf16, &l->gate_up_q8,
-                   seq_len, dim, 2 * intermediate);
+        qwen_w_linear(gate_up, x_norm, &l->gate_up, NULL, seq_len);
         qwen_swiglu_multiply(gate, gate_up, seq_len, intermediate);
-        dec_linear(ffn_out, gate, l->down_weight_bf16, &l->down_q8,
-                   seq_len, intermediate, dim);
+        qwen_w_linear(ffn_out, gate, &l->down, NULL, seq_len);
 
         qwen_add_inplace(x, ffn_out, seq_len * dim);
 
@@ -545,7 +528,6 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
     int intermediate = cfg->dec_intermediate;
     float eps = cfg->dec_rms_norm_eps;
     float theta = cfg->dec_rope_theta;
-    int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
 
     ensure_dec_buffers(ctx);
@@ -579,15 +561,7 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
         qwen_dec_layer_t *l = &dec->layers[layer];
 
         qwen_rms_norm(x_norm, x, l->input_norm, 1, dim, eps);
-        if (l->wq_q8.qs)
-            qwen_linear_nobias_q8_qkv(q, k, v, x_norm, &l->wq_q8, &l->wk_q8, &l->wv_q8,
-                                      dim, q_dim, kv_dim);
-        else
-            qwen_linear_nobias_bf16_qkv(q, k, v, x_norm,
-                                    l->wq_weight_bf16,
-                                    l->wk_weight_bf16,
-                                    l->wv_weight_bf16,
-                                    dim, q_dim, kv_dim);
+        qwen_w_qkv(q, k, v, x_norm, &l->wq, &l->wk, &l->wv);
 
         /* Per-head Q/K RMSNorm */
         qwen_rms_norm_per_head(q, l->q_norm_weight, 1, n_heads, head_dim, eps);
@@ -608,17 +582,16 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
                                1, total_seq, n_heads, n_kv_heads,
                                head_dim, scale, pos);
 
-        dec_linear(proj_out, attn_out, l->wo_weight_bf16, &l->wo_q8, 1, q_dim, dim);
+        qwen_w_linear(proj_out, attn_out, &l->wo, NULL, 1);
         qwen_add_inplace(x, proj_out, dim);
 
         qwen_rms_norm(x_norm, x, l->post_attn_norm, 1, dim, eps);
 
         /* Fused gate+up matvec: one pass over x_norm, output interleaved [g0,u0,g1,u1,...] */
-        dec_linear(gate_buf, x_norm, l->gate_up_fused_bf16, &l->gate_up_q8,
-                   1, dim, 2 * intermediate);
+        qwen_w_linear(gate_buf, x_norm, &l->gate_up, NULL, 1);
         /* In-place for seq=1: gate_buf[0:inter] receives SwiGLU output. */
         qwen_swiglu_multiply(gate_buf, gate_buf, 1, intermediate);
-        dec_linear(ffn_out, gate_buf, l->down_weight_bf16, &l->down_q8, 1, intermediate, dim);
+        qwen_w_linear(ffn_out, gate_buf, &l->down, NULL, 1);
         qwen_add_inplace(x, ffn_out, dim);
     }
 
@@ -689,13 +662,7 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
         qwen_dec_layer_t *l = &dec->layers[layer];
 
         qwen_rms_norm(bx_norm, bx, l->input_norm, n, dim, eps);
-        if (l->wq_q8.qs)
-            qwen_matvec_q8_qkv_multi(bq, bk, bv, bx_norm, dim, &l->wq_q8, &l->wk_q8, &l->wv_q8,
-                                     dim, q_dim, kv_dim, n);
-        else
-            qwen_matvec_bf16_qkv_multi(bq, bk, bv, bx_norm, dim,
-                                       l->wq_weight_bf16, l->wk_weight_bf16, l->wv_weight_bf16,
-                                       dim, q_dim, kv_dim, n);
+        qwen_w_qkv_multi(bq, bk, bv, bx_norm, dim, &l->wq, &l->wk, &l->wv, n);
         qwen_rms_norm_per_head(bq, l->q_norm_weight, n, n_heads, head_dim, eps);
         qwen_rms_norm_per_head(bk, l->k_norm_weight, n, n_kv_heads, head_dim, eps);
         qwen_apply_rope_neox(bq, rope_cos, rope_sin, n, n_heads, head_dim);
@@ -712,16 +679,15 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
                                   full_k, full_v, 1, pos + r + 1, n_heads, n_kv_heads,
                                   head_dim, scale, pos + r);
 
-        dec_matvec_multi(bproj, dim, battn, q_dim, l->wo_weight_bf16, &l->wo_q8, q_dim, dim, n);
+        qwen_w_matvec_multi(bproj, dim, battn, q_dim, &l->wo, n);
         qwen_add_inplace(bx, bproj, n * dim);
 
         qwen_rms_norm(bx_norm, bx, l->post_attn_norm, n, dim, eps);
-        dec_matvec_multi(bgate, 2 * inter, bx_norm, dim, l->gate_up_fused_bf16, &l->gate_up_q8,
-                         dim, 2 * inter, n);
+        qwen_w_matvec_multi(bgate, 2 * inter, bx_norm, dim, &l->gate_up, n);
         for (int r = 0; r < n; r++)
             qwen_swiglu_multiply(bgate + (size_t)r * 2 * inter, bgate + (size_t)r * 2 * inter,
                                  1, inter);
-        dec_matvec_multi(bffn, dim, bgate, 2 * inter, l->down_weight_bf16, &l->down_q8, inter, dim, n);
+        qwen_w_matvec_multi(bffn, dim, bgate, 2 * inter, &l->down, n);
         qwen_add_inplace(bx, bffn, n * dim);
     }
 

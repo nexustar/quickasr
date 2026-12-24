@@ -16,6 +16,7 @@
  * Prompt: ▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|verbatim|> <|lang|>
  */
 
+#include "quickasr_gguf.h"
 #include "cohere_asr.h"
 #include "cohere_asr_impl.h"
 #include "qwen_asr.h"
@@ -37,21 +38,6 @@
 /* ========================================================================
  * Small JSON helpers (config.json, tokenizer.json)
  * ======================================================================== */
-
-static char *read_text_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, (size_t)n, f);
-    fclose(f);
-    buf[got] = '\0';
-    if (len) *len = got;
-    return buf;
-}
 
 static const char *js_ws(const char *p, const char *end) {
     while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
@@ -190,10 +176,8 @@ static double now_ms(void) {
 }
 
 int cohere_is_model_dir(const char *model_dir) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/config.json", model_dir);
     size_t n = 0;
-    char *js = read_text_file(path, &n);
+    char *js = qa_model_text(model_dir, "config.json", &n);
     if (!js) return 0;
     const char *v = js_get(js, js + n, "model_type");
     int yes = v && strncmp(v, "\"cohere_asr_v2\"", 15) == 0;
@@ -229,37 +213,34 @@ static uint16_t *co_bf16(multi_safetensors_t *ms, const char *name) {
     safetensors_file_t *sf = NULL;
     const safetensor_t *t = co_find(ms, name, &sf);
     if (!t) return NULL;
-    if (!safetensor_is_bf16(t)) {
-        qa_log("cohere: %s is not bf16\n", name);
-        return NULL;
-    }
-    return safetensors_get_bf16_direct(sf, t);
+    uint16_t *h = safetensors_get_bf16_direct(sf, t);
+    if (!h) qa_log("cohere: %s is not bf16\n", name);
+    return h;
 }
 
-static int co_weight(multi_safetensors_t *ms, co_w_t *w, const char *name, int out, int in) {
-    w->out = out; w->in = in; w->f = NULL;
-    w->h = co_bf16(ms, name);
-    return w->h ? 0 : -1;
+static int co_weight(multi_safetensors_t *ms, qwen_w_t *w, const char *name, int out, int in) {
+    return qa_load_w(ms, name, out, in, w, "cohere");
 }
 
 /* QUICKASR_ENC_F32: f32 copies of the encoder's matrices, for an encoder on the CPU.
  * Without them every call converts the bf16 ones. Gate and up become one [2I, D] matrix. 0 on success; cohere_free() frees them either way. */
 static int co_encoder_expand_f32(co_model_t *m) {
+    if (qwen_q8_set(&m->L[0].wq.q)) return 0;   /* int8 weights stay int8 */
     m->enc_f32 = 1;
-    co_w_t *top[] = {&m->c3, &m->c6, &m->pre_out, &m->ctc_w};
+    qwen_w_t *top[] = {&m->c3, &m->c6, &m->pre_out, &m->ctc_w};
     for (int k = 0; k < 4; k++)
         if (top[k]->h && !(top[k]->f = co_bf16_to_f32(top[k]->h, (size_t)top[k]->out * top[k]->in))) return -1;
     size_t I = (size_t)m->inter, D = (size_t)m->D;
     for (int i = 0; i < m->n_layers; i++) {
         co_enc_layer_t *l = &m->L[i];
-        co_w_t *ws[] = {&l->ff1_down, &l->ff2_down, &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
+        qwen_w_t *ws[] = {&l->ff1_down, &l->ff2_down, &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
         for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++)
             if (!(ws[j]->f = co_bf16_to_f32(ws[j]->h, (size_t)ws[j]->out * ws[j]->in))) return -1;
         for (int f = 0; f < 2; f++) {
             const uint16_t *src[2] = {f ? l->ff2_gate.h : l->ff1_gate.h, f ? l->ff2_up.h : l->ff1_up.h};
             const float *b[2] = {f ? l->ff2_gate_b : l->ff1_gate_b, f ? l->ff2_up_b : l->ff1_up_b};
             float *w = (float *)malloc(2 * I * D * sizeof(float)), *wb = (float *)malloc(2 * I * sizeof(float));
-            co_w_t *gu = f ? &l->ff2_gu : &l->ff1_gu;
+            qwen_w_t *gu = f ? &l->ff2_gu : &l->ff1_gu;
             gu->f = w; gu->out = 2 * m->inter; gu->in = m->D;
             *(f ? &l->ff2_gu_b : &l->ff1_gu_b) = wb;
             if (!w || !wb) return -1;
@@ -273,16 +254,10 @@ static int co_encoder_expand_f32(co_model_t *m) {
     return 0;
 }
 
-static void co_linear(float *y, const float *x, const co_w_t *w, const float *b, int seq) {
-    if (w->f) qwen_linear(y, x, w->f, b, seq, w->in, w->out);
-    else qwen_linear_bf16(y, x, w->h, b, seq, w->in, w->out);
-}
 
 static int parse_config(co_model_t *m, const char *model_dir) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/config.json", model_dir);
     size_t n = 0;
-    char *js = read_text_file(path, &n);
+    char *js = qa_model_text(model_dir, "config.json", &n);
     if (!js) return -1;
     const char *end = js + n;
     const char *e = js_get(js, end, "encoder_config");
@@ -320,7 +295,7 @@ static int load_tokenizer(co_model_t *m, const char *model_dir) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/tokenizer.json", model_dir);
     size_t n = 0;
-    char *js = read_text_file(path, &n);
+    char *js = qa_model_text(model_dir, "tokenizer.json", &n);
     if (!js) { qa_log("cohere: cannot read %s\n", path); return -1; }
     const char *end = js + n;
     const char *model = js_get(js, end, "model");
@@ -717,7 +692,7 @@ static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, floa
     for (int stage = 0; stage < 2; stage++) {
         int H2 = (H - 1) / 2 + 1, W2 = (W - 1) / 2 + 1;
         dw3x3s2(a, b, stage ? m->c5_wt : m->c2_wt, stage ? m->c5_b : m->c2_b, H, W, C);
-        co_linear(b, a, stage ? &m->c6 : &m->c3, stage ? m->c6_b : m->c3_b, H2 * W2);
+        qwen_w_linear(b, a, stage ? &m->c6 : &m->c3, stage ? m->c6_b : m->c3_b, H2 * W2);
         silu_n(b, (size_t)H2 * W2 * C);
         H = H2; W = W2;
     }
@@ -728,7 +703,7 @@ static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, floa
             for (int c = 0; c < C; c++)
                 flat[(size_t)t * C * F + (size_t)c * F + f] = b[((size_t)t * F + f) * C + c];
     float *x = (float *)malloc((size_t)S * D * sizeof(float));
-    co_linear(x, flat, &m->pre_out, m->pre_out_b, S);
+    qwen_w_linear(x, flat, &m->pre_out, m->pre_out_b, S);
     free(a); free(b);
     PROF(P_SUB);
 
@@ -760,9 +735,9 @@ static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, floa
                 /* attention */
                 qwen_rms_norm(xn, x, l->n_att, S, D, m->eps);
                 PROF(P_NORM);
-                co_linear(q, xn, &l->wq, NULL, S);
-                co_linear(k, xn, &l->wk, NULL, S);
-                co_linear(v, xn, &l->wv, NULL, S);
+                qwen_w_linear(q, xn, &l->wq, NULL, S);
+                qwen_w_linear(k, xn, &l->wk, NULL, S);
+                qwen_w_linear(v, xn, &l->wv, NULL, S);
                 PROF(P_ATTLIN);
                 qwen_rms_norm_per_head(q, l->q_norm, S, m->n_heads, hd, m->eps);
                 qwen_rms_norm_per_head(k, l->k_norm, S, m->n_heads, hd, m->eps);
@@ -771,41 +746,41 @@ static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, floa
                 PROF(P_NORM);
                 qwen_bidirectional_attention(o, q, k, v, S, m->n_heads, hd, scale, ws, 1);
                 PROF(P_ATTCORE);
-                co_linear(q, o, &l->wo, l->wo_b, S);
+                qwen_w_linear(q, o, &l->wo, l->wo_b, S);
                 PROF(P_ATTLIN);
                 qwen_add_inplace(x, q, S * D);
                 /* convolution module */
                 qwen_rms_norm(xn, x, l->n_conv, S, D, m->eps);
                 PROF(P_NORM);
-                co_linear(g, xn, &l->pw1, l->pw1_b, S);          /* [S, 2D] */
+                qwen_w_linear(g, xn, &l->pw1, l->pw1_b, S);          /* [S, 2D] */
                 PROF(P_CONVLIN);
                 co_glu_t gl = {g, u, D};
                 co_par(glu_rows, &gl, S);
                 co_dwt_t dt = {o, u, l->dw_wt, l->dw_b, S, D, K};
                 co_par(dwt_rows, &dt, S);
                 PROF(P_CONVDW);
-                co_linear(q, o, &l->pw2, l->pw2_b, S);
+                qwen_w_linear(q, o, &l->pw2, l->pw2_b, S);
                 PROF(P_CONVLIN);
                 qwen_add_inplace(x, q, S * D);
             }
             /* feed-forward (half 0: FF1, half 1: FF2), residual * 0.5 */
             qwen_rms_norm(xn, x, half ? l->n_ff2 : l->n_ff1, S, D, m->eps);
             PROF(P_NORM);
-            const co_w_t *guw = half ? &l->ff2_gu : &l->ff1_gu;
+            const qwen_w_t *guw = half ? &l->ff2_gu : &l->ff1_gu;
             if (guw->f) {
                 /* one GEMM into u [S, 2I] (gate | up), then g = SiLU(gate) * up */
-                co_linear(u, xn, guw, half ? l->ff2_gu_b : l->ff1_gu_b, S);
+                qwen_w_linear(u, xn, guw, half ? l->ff2_gu_b : l->ff1_gu_b, S);
                 PROF(P_FFLIN);
                 co_gu_t gt = {g, u, I};
                 co_par(gu_rows, &gt, S);
             } else {
-                co_linear(g, xn, half ? &l->ff2_gate : &l->ff1_gate, half ? l->ff2_gate_b : l->ff1_gate_b, S);
-                co_linear(u, xn, half ? &l->ff2_up : &l->ff1_up, half ? l->ff2_up_b : l->ff1_up_b, S);
+                qwen_w_linear(g, xn, half ? &l->ff2_gate : &l->ff1_gate, half ? l->ff2_gate_b : l->ff1_gate_b, S);
+                qwen_w_linear(u, xn, half ? &l->ff2_up : &l->ff1_up, half ? l->ff2_up_b : l->ff1_up_b, S);
                 PROF(P_FFLIN);
                 par_silu_mul(g, g, u, S, I);
             }
             PROF(P_FFACT);
-            co_linear(o, g, half ? &l->ff2_down : &l->ff1_down, half ? l->ff2_down_b : l->ff1_down_b, S);
+            qwen_w_linear(o, g, half ? &l->ff2_down : &l->ff1_down, half ? l->ff2_down_b : l->ff1_down_b, S);
             PROF(P_FFLIN);
             for (size_t i = 0; i < (size_t)S * D; i++) x[i] += 0.5f * o[i];
             PROF(P_NORM);
@@ -834,19 +809,20 @@ static void co_dec_setup(co_model_t *m, const float *enc, int S) {
     m->S = S;
     int Hd = m->Hd, cd = m->dh * m->dhd;
     float *br = (float *)malloc((size_t)S * Hd * sizeof(float));
-    qwen_linear_nobias_bf16(br, enc, m->bridge, S, m->D, Hd);
+    qwen_w_linear(br, enc, &m->bridge, NULL, S);
     for (int li = 0; li < m->n_dec; li++) {
         co_dec_layer_t *l = &m->DL[li];
         float *K = m->ck + (size_t)li * m->s_cap * cd;
         float *V = m->cv + (size_t)li * m->s_cap * cd;
-        qwen_linear_nobias_bf16(K, br, l->ck, S, Hd, cd);
-        qwen_linear_nobias_bf16(V, br, l->cv, S, Hd, cd);
+        qwen_w_linear(K, br, &l->ck, NULL, S);
+        qwen_w_linear(V, br, &l->cv, NULL, S);
         qwen_rms_norm_per_head(K, l->ck_norm, S, m->dh, m->dhd, m->eps);
     }
     free(br);
 }
 
 #define CO_MULTI QWEN_MULTI_MAX_X
+
 
 /* Decoder over n <= CO_MULTI tokens at positions pos0..pos0+n-1 (one pass over
  * the weights); xo receives the final-normed hidden states [n, Hd]. */
@@ -876,7 +852,7 @@ static void co_dec_multi(co_model_t *m, const int *toks, int n, int pos0, float 
         co_dec_layer_t *l = &m->DL[li];
         /* self-attention */
         qwen_rms_norm(xn, x, l->self_norm, n, Hd, m->eps);
-        qwen_matvec_bf16_qkv_multi(q, k, v, xn, Hd, l->sq, l->sk, l->sv, Hd, qd, kvd, n);
+        qwen_w_qkv_multi(q, k, v, xn, Hd, &l->sq, &l->sk, &l->sv, n);
         qwen_rms_norm_per_head(q, l->sq_norm, n, m->dh, hd, m->eps);
         qwen_rms_norm_per_head(k, l->sk_norm, n, m->dkv, hd, m->eps);
         qwen_apply_rope_neox(q, cs, sn, n, m->dh, hd);
@@ -886,22 +862,22 @@ static void co_dec_multi(co_model_t *m, const int *toks, int n, int pos0, float 
         memcpy(Kc + (size_t)pos0 * kvd, k, (size_t)n * kvd * sizeof(float));
         memcpy(Vc + (size_t)pos0 * kvd, v, (size_t)n * kvd * sizeof(float));
         qwen_causal_attention(att, q, Kc, Vc, n, pos0 + n, m->dh, m->dkv, hd, scale, pos0);
-        qwen_matvec_bf16_multi(o, Hd, att, qd, l->so, qd, Hd, n);
+        qwen_w_matvec_multi(o, Hd, att, qd, &l->so, n);
         qwen_add_inplace(x, o, n * Hd);
         /* cross-attention (every query sees all S frames) */
         qwen_rms_norm(xn, x, l->cross_norm, n, Hd, m->eps);
-        qwen_matvec_bf16_multi(q, qd, xn, Hd, l->cq, Hd, qd, n);
+        qwen_w_matvec_multi(q, qd, xn, Hd, &l->cq, n);
         qwen_rms_norm_per_head(q, l->cq_norm, n, m->dh, hd, m->eps);
         qwen_causal_attention(att, q, m->ck + (size_t)li * m->s_cap * cd, m->cv + (size_t)li * m->s_cap * cd,
                               n, m->S, m->dh, m->dh, hd, scale, m->S - 1);
-        qwen_matvec_bf16_multi(o, Hd, att, qd, l->co, qd, Hd, n);
+        qwen_w_matvec_multi(o, Hd, att, qd, &l->co, n);
         qwen_add_inplace(x, o, n * Hd);
         /* SwiGLU */
         qwen_rms_norm(xn, x, l->ffn_norm, n, Hd, m->eps);
-        qwen_matvec_bf16_multi(gu, I, xn, Hd, l->gate, Hd, I, n);
-        qwen_matvec_bf16_multi(gu + (size_t)n * I, I, xn, Hd, l->up, Hd, I, n);
+        qwen_w_matvec_multi(gu, I, xn, Hd, &l->gate, n);
+        qwen_w_matvec_multi(gu + (size_t)n * I, I, xn, Hd, &l->up, n);
         qwen_silu_mul_range(gu, gu, gu + (size_t)n * I, n * I);
-        qwen_matvec_bf16_multi(o, Hd, gu, I, l->down, I, Hd, n);
+        qwen_w_matvec_multi(o, Hd, gu, I, &l->down, n);
         qwen_add_inplace(x, o, n * Hd);
     }
     qwen_rms_norm(xo, x, m->dec_norm, n, Hd, m->eps);
@@ -965,9 +941,9 @@ static const co_merge_t *merge_find(const co_model_t *m, int a, int b) {
  * the word-start marker alone being the blank. */
 static int load_align_vocab(co_model_t *m, const char *model_dir) {
     char path[1024];
-    snprintf(path, sizeof(path), "%s/alignment_tokenizer/tokenizer.json", model_dir);
+    (void)path;
     size_t n = 0;
-    char *js = read_text_file(path, &n);
+    char *js = qa_model_text(model_dir, "alignment_tokenizer/tokenizer.json", &n);
     if (!js) return -1;
     const char *end = js + n, *model = js_get(js, end, "model");
     const char *vocab = js_get(model, end, "vocab"), *merges = js_get(model, end, "merges");
@@ -1211,7 +1187,7 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
     /* log-softmax over the vocabulary, kept only for the labels used and the blank */
     int V = m->ctc_V;
     float *lg = (float *)malloc((size_t)S * V * sizeof(float));
-    co_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
+    qwen_w_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
     int T = S * split, NS = 2 * L + 1;
     float *lp = (float *)malloc((size_t)S * (L + 1) * sizeof(float));  /* [S][L labels + blank] */
     float *lse = (float *)malloc((size_t)S * sizeof(float));
@@ -1310,7 +1286,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
         F32(l->n_conv, "%s.%d.norm_conv.weight", p, i);
         F32(l->n_ff2, "%s.%d.norm_feed_forward2.weight", p, i);
         for (int f = 1; f <= 2; f++) {
-            co_w_t *gw = f == 1 ? &l->ff1_gate : &l->ff2_gate, *uw = f == 1 ? &l->ff1_up : &l->ff2_up,
+            qwen_w_t *gw = f == 1 ? &l->ff1_gate : &l->ff2_gate, *uw = f == 1 ? &l->ff1_up : &l->ff2_up,
                    *dw = f == 1 ? &l->ff1_down : &l->ff2_down;
             float **gb = f == 1 ? &l->ff1_gate_b : &l->ff2_gate_b, **ub = f == 1 ? &l->ff1_up_b : &l->ff2_up_b,
                   **db = f == 1 ? &l->ff1_down_b : &l->ff2_down_b;
@@ -1355,28 +1331,29 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     }
     const char *dp = "transf_decoder._decoder";
     BF(m->emb, "%s.embedding.token_embedding.weight", dp);
-    BF(m->bridge, "%s.encoder_bridge.weight", dp);
+    W(m->bridge, m->Hd, D, "%s.encoder_bridge.weight", dp);
     F32(m->dec_norm, "%s.final_norm.weight", dp);
+    int Hd = m->Hd, qd = m->dh * m->dhd, kvd = m->dkv * m->dhd, DI = m->dinter;
     for (int i = 0; ok && i < m->n_dec; i++) {
         co_dec_layer_t *l = &m->DL[i];
         F32(l->self_norm, "%s.layers.%d.self_norm.weight", dp, i);
         F32(l->cross_norm, "%s.layers.%d.cross_norm.weight", dp, i);
         F32(l->ffn_norm, "%s.layers.%d.ffn_norm.weight", dp, i);
-        BF(l->sq, "%s.layers.%d.self_attention.q_proj.weight", dp, i);
-        BF(l->sk, "%s.layers.%d.self_attention.k_proj.weight", dp, i);
-        BF(l->sv, "%s.layers.%d.self_attention.v_proj.weight", dp, i);
-        BF(l->so, "%s.layers.%d.self_attention.o_proj.weight", dp, i);
+        W(l->sq, qd, Hd, "%s.layers.%d.self_attention.q_proj.weight", dp, i);
+        W(l->sk, kvd, Hd, "%s.layers.%d.self_attention.k_proj.weight", dp, i);
+        W(l->sv, kvd, Hd, "%s.layers.%d.self_attention.v_proj.weight", dp, i);
+        W(l->so, Hd, qd, "%s.layers.%d.self_attention.o_proj.weight", dp, i);
         F32(l->sq_norm, "%s.layers.%d.self_attention.q_norm.weight", dp, i);
         F32(l->sk_norm, "%s.layers.%d.self_attention.k_norm.weight", dp, i);
-        BF(l->cq, "%s.layers.%d.cross_attention.q_proj.weight", dp, i);
-        BF(l->ck, "%s.layers.%d.cross_attention.k_proj.weight", dp, i);
-        BF(l->cv, "%s.layers.%d.cross_attention.v_proj.weight", dp, i);
-        BF(l->co, "%s.layers.%d.cross_attention.o_proj.weight", dp, i);
+        W(l->cq, qd, Hd, "%s.layers.%d.cross_attention.q_proj.weight", dp, i);
+        W(l->ck, qd, Hd, "%s.layers.%d.cross_attention.k_proj.weight", dp, i);
+        W(l->cv, qd, Hd, "%s.layers.%d.cross_attention.v_proj.weight", dp, i);
+        W(l->co, Hd, qd, "%s.layers.%d.cross_attention.o_proj.weight", dp, i);
         F32(l->cq_norm, "%s.layers.%d.cross_attention.q_norm.weight", dp, i);
         F32(l->ck_norm, "%s.layers.%d.cross_attention.k_norm.weight", dp, i);
-        BF(l->gate, "%s.layers.%d.ffn.gate_proj.weight", dp, i);
-        BF(l->up, "%s.layers.%d.ffn.up_proj.weight", dp, i);
-        BF(l->down, "%s.layers.%d.ffn.down_proj.weight", dp, i);
+        W(l->gate, DI, Hd, "%s.layers.%d.ffn.gate_proj.weight", dp, i);
+        W(l->up, DI, Hd, "%s.layers.%d.ffn.up_proj.weight", dp, i);
+        W(l->down, Hd, DI, "%s.layers.%d.ffn.down_proj.weight", dp, i);
     }
 #undef FAIL
 #undef F32
@@ -1451,7 +1428,7 @@ void cohere_free(void *cv) {
                        l->pw1_b, l->pw2_b, l->dw_w, l->dw_b, l->dw_wt, l->ff1_gu_b, l->ff2_gu_b};
         for (size_t j = 0; j < sizeof(fs) / sizeof(fs[0]); j++) free(fs[j]);
         if (m->enc_f32) {
-            co_w_t *ws[] = {&l->ff1_gate, &l->ff1_up, &l->ff1_down, &l->ff2_gate, &l->ff2_up, &l->ff2_down, &l->ff1_gu, &l->ff2_gu,
+            qwen_w_t *ws[] = {&l->ff1_gate, &l->ff1_up, &l->ff1_down, &l->ff2_gate, &l->ff2_up, &l->ff2_down, &l->ff1_gu, &l->ff2_gu,
                             &l->wq, &l->wk, &l->wv, &l->wo, &l->pw1, &l->pw2};
             for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) free((void *)ws[j]->f);
         }

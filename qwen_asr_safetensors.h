@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "qwen_asr_kernels.h"
 
 #define SAFETENSORS_MAX_TENSORS 4096
 #define SAFETENSORS_MAX_SHARDS 8
@@ -20,6 +21,7 @@ typedef enum {
     DTYPE_I64 = 4,
     DTYPE_BOOL = 5,
     DTYPE_I8 = 6,
+    DTYPE_Q8_0 = 7,      /* ggml Q8_0 blocks (GGUF): per 32 weights an f16 scale and 32 int8 */
     DTYPE_UNKNOWN = -1
 } safetensor_dtype_t;
 
@@ -30,6 +32,7 @@ typedef struct {
     int64_t shape[8];
     size_t data_offset;
     size_t data_size;
+    const void *ptr;     /* the data itself when set (GGUF), else at data_offset */
 } safetensor_t;
 
 typedef struct {
@@ -38,6 +41,7 @@ typedef struct {
     size_t file_size;
     size_t header_size;
     char *header_json;
+    void *owner;         /* GGUF: owns the buffers of tensors converted on demand */
     int num_tensors;
     safetensor_t tensors[SAFETENSORS_MAX_TENSORS];
 } safetensors_file_t;
@@ -46,7 +50,17 @@ typedef struct {
 typedef struct {
     safetensors_file_t *shards[SAFETENSORS_MAX_SHARDS];
     int num_shards;
+    void *gguf;          /* buffers a GGUF model needs besides its mapped files */
 } multi_safetensors_t;
+
+/* A weight matrix [out, in] for the qwen_w_* kernels: Q8_0 (GGUF) as it is,
+ * anything else as bf16. 0 on success; logs as "<what>: ..." otherwise. */
+int qa_load_w(multi_safetensors_t *ms, const char *name, int out, int in, qwen_w_t *w,
+              const char *what);
+
+/* Map a whole file read-only; NULL on failure */
+void *qa_map_file(const char *path, size_t *out_size);
+void qa_unmap_file(void *data, size_t size);
 
 /* Open a single safetensors file (memory-mapped) */
 safetensors_file_t *safetensors_open(const char *path);

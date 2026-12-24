@@ -41,6 +41,12 @@ const float *qwen_ggml_logits(qwen_ctx_t *ctx, int row);
 /* Encoder on the same device; qwen_ggml_encoder_forward mirrors
  * qwen_encoder_forward (returns malloc'd [seq, output_dim] or NULL). */
 int qwen_ggml_encoder_init(qwen_ctx_t *ctx);
+/* A weight's device tensor [ne0 = in, ne1 = out]: Q8_0 for int8 weights, else
+ * F16; and its upload. 0 on success. */
+struct ggml_context;
+struct ggml_tensor;
+struct ggml_tensor *qa_ggml_new_w(struct ggml_context *c, const qwen_w_t *w);
+int qa_ggml_upload_w(struct ggml_tensor *t, const qwen_w_t *w);
 float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len);
 #endif
 

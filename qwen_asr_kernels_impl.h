@@ -6,6 +6,11 @@
 #define QWEN_ASR_KERNELS_IMPL_H
 
 #include <stdint.h>
+#include "qwen_asr_kernels.h"
+
+/* y[i] for rows r0 + i < r1 of a Q8_0 matrix, x quantized like q8 above */
+void qwen_q80_matvec_generic(float *y, const int8_t *xq, const float *xd,
+                             const uint8_t *w0, const uint8_t *w1, int in_dim, int r0, int r1);
 
 void qwen_bf16_matvec_fused_generic(float *y, const float *x, const uint16_t *W_bf16,
                                     const float *bias, int in_dim, int out_dim);
@@ -33,7 +38,10 @@ void qwen_vec_scale_add_neon(float *dst, const float *src, float correction, int
 void qwen_q8_matvec_neon(float *y, const int8_t *xq, const float *xd,
                          const int8_t *wq, const float *wd, int in_dim, int out_dim);
 
+void qwen_q80_matvec_neon(float *y, const int8_t *xq, const float *xd,
+                          const uint8_t *w0, const uint8_t *w1, int in_dim, int r0, int r1);
 #define qwen_q8_matvec_impl qwen_q8_matvec_neon
+#define qwen_q80_matvec_impl qwen_q80_matvec_neon
 #define qwen_bf16_matvec_fused_impl qwen_bf16_matvec_fused_neon
 #define qwen_argmax_bf16_range_impl qwen_argmax_bf16_range_neon
 #define qwen_dot_f32_impl qwen_dot_f32_neon
@@ -55,7 +63,10 @@ void qwen_vec_scale_add_avx(float *dst, const float *src, float correction, int 
 void qwen_q8_matvec_avx(float *y, const int8_t *xq, const float *xd,
                         const int8_t *wq, const float *wd, int in_dim, int out_dim);
 
+void qwen_q80_matvec_avx(float *y, const int8_t *xq, const float *xd,
+                         const uint8_t *w0, const uint8_t *w1, int in_dim, int r0, int r1);
 #define qwen_q8_matvec_impl qwen_q8_matvec_avx
+#define qwen_q80_matvec_impl qwen_q80_matvec_avx
 #define qwen_bf16_matvec_fused_impl qwen_bf16_matvec_fused_avx
 #define qwen_argmax_bf16_range_impl qwen_argmax_bf16_range_avx
 #define qwen_dot_f32_impl qwen_dot_f32_avx
@@ -65,6 +76,7 @@ void qwen_q8_matvec_avx(float *y, const int8_t *xq, const float *xd,
 
 #else
 #define qwen_q8_matvec_impl qwen_q8_matvec_generic
+#define qwen_q80_matvec_impl qwen_q80_matvec_generic
 #define qwen_bf16_matvec_fused_impl qwen_bf16_matvec_fused_generic
 #define qwen_argmax_bf16_range_impl qwen_argmax_bf16_range_generic
 #define qwen_dot_f32_impl qwen_dot_f32_generic

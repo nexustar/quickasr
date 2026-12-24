@@ -4,6 +4,7 @@
  */
 
 #include "qwen_asr_safetensors.h"
+#include "quickasr_gguf.h"
 #include "quickasr_log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,7 +295,11 @@ void safetensors_close(safetensors_file_t *sf) {
     free(sf);
 }
 
+void *qa_map_file(const char *path, size_t *out_size) { return map_file(path, out_size); }
+void qa_unmap_file(void *data, size_t size) { unmap_file(data, size); }
+
 const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t) {
+    if (t->ptr) return t->ptr;
     return (const char *)sf->data + 8 + sf->header_size + t->data_offset;
 }
 
@@ -329,6 +334,20 @@ float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t) 
             for (int64_t i = 0; i < n; i++) out[i] = bf16_to_f32(src[i]);
             break;
         }
+        case DTYPE_F16: {
+            const uint16_t *src = (const uint16_t *)data;
+            for (int64_t i = 0; i < n; i++) out[i] = qa_f16_to_f32(src[i]);
+            break;
+        }
+        case DTYPE_Q8_0: {
+            const uint8_t *b = (const uint8_t *)data;
+            for (int64_t i = 0; i < n; i += 32, b += 34) {
+                uint16_t d16; memcpy(&d16, b, 2);
+                float d = qa_f16_to_f32(d16);
+                for (int j = 0; j < 32 && i + j < n; j++) out[i + j] = d * (float)(int8_t)b[2 + j];
+            }
+            break;
+        }
         default:
             free(out);
             return NULL;
@@ -341,8 +360,59 @@ int safetensor_is_bf16(const safetensor_t *t) {
 }
 
 uint16_t *safetensors_get_bf16_direct(const safetensors_file_t *sf, const safetensor_t *t) {
-    if (!sf || !t || t->dtype != DTYPE_BF16) return NULL;
-    return (uint16_t *)safetensors_data(sf, t);
+    if (!sf || !t) return NULL;
+    if (t->dtype == DTYPE_BF16) return (uint16_t *)safetensors_data(sf, t);
+    /* GGUF: a loader that wants bf16 gets the tensor converted once; the
+     * converted copy replaces the tensor's data from then on */
+    if (!sf->owner || (t->dtype != DTYPE_F32 && t->dtype != DTYPE_F16 && t->dtype != DTYPE_Q8_0))
+        return NULL;
+    float *f = safetensors_get_f32(sf, t);
+    if (!f) return NULL;
+    size_t n = (size_t)safetensor_numel(t);
+    uint16_t *b = (uint16_t *)qa_gguf_alloc(sf->owner, n * 2);
+    if (b) {
+        for (size_t i = 0; i < n; i++) {
+            uint32_t u;
+            memcpy(&u, &f[i], 4);
+            b[i] = (u & 0x7fffffff) > 0x7f800000 ? (uint16_t)((u >> 16) | 0x40)
+                                                  : (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+        }
+        safetensor_t *m = (safetensor_t *)t;
+        m->dtype = DTYPE_BF16;
+        m->ptr = b;
+        m->data_size = n * 2;
+    }
+    free(f);
+    return b;
+}
+
+int qa_load_w(multi_safetensors_t *ms, const char *name, int out, int in, qwen_w_t *w,
+              const char *what) {
+    memset(w, 0, sizeof(*w));
+    w->out = out;
+    w->in = in;
+    safetensors_file_t *sf = NULL;
+    const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
+    if (!t) {
+        qa_log("%s: weight not found: %s\n", what, name);
+        return -1;
+    }
+    if (safetensor_numel(t) != (int64_t)out * in) {
+        qa_log("%s: %s has the wrong size\n", what, name);
+        return -1;
+    }
+    if (t->dtype == DTYPE_Q8_0) {
+        w->q.blk = (const uint8_t *)safetensors_data(sf, t);
+        w->q.rows = out;
+        w->q.cols = in;
+        return 0;
+    }
+    w->h = safetensors_get_bf16_direct(sf, t);
+    if (!w->h) {
+        qa_log("%s: %s is not bf16\n", what, name);
+        return -1;
+    }
+    return 0;
 }
 
 void safetensor_print(const safetensor_t *t) {
@@ -368,6 +438,11 @@ void safetensors_print_all(const safetensors_file_t *sf) {
 multi_safetensors_t *multi_safetensors_open(const char *model_dir) {
     multi_safetensors_t *ms = calloc(1, sizeof(multi_safetensors_t));
     if (!ms) return NULL;
+
+    /* a GGUF model (llama.cpp layout): its tensors under the original names */
+    int g = qa_gguf_open(model_dir, ms);
+    if (g == 0) return ms;
+    if (g < 0) { multi_safetensors_close(ms); return NULL; }
 
     char path[4096];
 
@@ -434,6 +509,7 @@ void multi_safetensors_close(multi_safetensors_t *ms) {
     for (int i = 0; i < ms->num_shards; i++) {
         safetensors_close(ms->shards[i]);
     }
+    qa_gguf_free(ms->gguf);
     free(ms);
 }
 

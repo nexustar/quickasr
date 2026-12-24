@@ -353,7 +353,6 @@ void qwen_argmax_bf16_range_avx(const float *x, const uint16_t *W_bf16,
  * f32 attention helpers - AVX2+FMA, with AVX-512F when available
  * (operates on L1-resident head vectors)
  * ===================================================================== */
-
 float qwen_dot_f32_avx(const float *a, const float *b, int n) {
 #if defined(__AVX512F__)
     int i = 0;
@@ -557,6 +556,49 @@ void qwen_q8_matvec_avx(float *y, const int8_t *xq, const float *xd,
     }
     for (; o < out_dim; o++)
         y[o] = q8_row_avx2(xq, xd, wq + (size_t)o * in_dim, wd + (size_t)o * nb, nb);
+}
+
+static inline float q80_scale_avx(const uint8_t *p) {
+    uint16_t h;
+    memcpy(&h, p, 2);
+#ifdef __F16C__
+    return _cvtsh_ss(h);
+#else
+    return qwen_f16_to_f32(h);
+#endif
+}
+
+static void q80_rows2_avx2(const int8_t *xq, const float *xd, const uint8_t *w0,
+                           const uint8_t *w1, int nb, float *s0_out, float *s1_out) {
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = 0; b < nb; b++, w0 += QWEN_Q80_BLOCK_BYTES, w1 += QWEN_Q80_BLOCK_BYTES) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+        __m256i ax = _mm256_abs_epi8(x);
+        a0 += q8_hsum_i32(q8_dot32_avx2(ax, x, (const int8_t *)(w0 + 2))) * (q80_scale_avx(w0) * xd[b]);
+        a1 += q8_hsum_i32(q8_dot32_avx2(ax, x, (const int8_t *)(w1 + 2))) * (q80_scale_avx(w1) * xd[b]);
+    }
+    *s0_out = a0;
+    *s1_out = a1;
+}
+
+void qwen_q80_matvec_avx(float *y, const int8_t *xq, const float *xd,
+                         const uint8_t *w0, const uint8_t *w1, int in_dim, int r0, int r1) {
+    int nb = in_dim / 32;
+    size_t rb = (size_t)nb * QWEN_Q80_BLOCK_BYTES;
+    int o = r0;
+    for (; o + 1 < r1; o += 2)
+        q80_rows2_avx2(xq, xd, qwen_q80_row(w0, w1, rb, o), qwen_q80_row(w0, w1, rb, o + 1),
+                       nb, &y[o - r0], &y[o - r0 + 1]);
+    for (; o < r1; o++) {
+        const uint8_t *w = qwen_q80_row(w0, w1, rb, o);
+        float a = 0.0f;
+        for (int b = 0; b < nb; b++, w += QWEN_Q80_BLOCK_BYTES) {
+            __m256i x = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+            a += q8_hsum_i32(q8_dot32_avx2(_mm256_abs_epi8(x), x, (const int8_t *)(w + 2))) *
+                 (q80_scale_avx(w) * xd[b]);
+        }
+        y[o - r0] = a;
+    }
 }
 
 

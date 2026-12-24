@@ -36,16 +36,6 @@ static float *load_f32(multi_safetensors_t *ms, const char *name) {
     return safetensors_get_f32(sf, t);
 }
 
-static const uint16_t *load_bf16_direct(multi_safetensors_t *ms, const char *name) {
-    safetensors_file_t *sf = NULL;
-    const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
-    if (!t) {
-        qa_log("encoder: weight not found: %s\n", name);
-        return NULL;
-    }
-    return safetensors_get_bf16_direct(sf, t);
-}
-
 static float *bf16_to_f32(const uint16_t *src, size_t n) {
     float *f32 = (float *)malloc(n * sizeof(float));
     if (!f32) return NULL;
@@ -58,30 +48,28 @@ static float *bf16_to_f32(const uint16_t *src, size_t n) {
 /* QUICKASR_ENC_F32: keep f32 copies of the matrices for a CPU encoder. */
 int qa_encoder_expand_f32(qwen_encoder_t *enc, const qwen_config_t *cfg) {
     size_t d = cfg->enc_d_model, ffn = cfg->enc_ffn_dim, od = cfg->enc_output_dim;
-#define EXPAND(w, n) do { if (!((w) = bf16_to_f32(w##_bf16, (n)))) return -1; } while (0)
-    EXPAND(enc->conv_out_weight, d * QWEN_CONV_HIDDEN * 16);
-    EXPAND(enc->proj1_weight, d * d);
-    EXPAND(enc->proj2_weight, od * d);
+    (void)d; (void)ffn; (void)od;
+    /* int8 weights stay int8 */
+#define EXPAND(w) do { if ((w).h && !qwen_q8_set(&(w).q) && \
+                           !((w).f = bf16_to_f32((w).h, (size_t)(w).out * (w).in))) return -1; } while (0)
+    EXPAND(enc->conv_out);
+    EXPAND(enc->proj1);
+    EXPAND(enc->proj2);
     for (int i = 0; i < cfg->enc_layers; i++) {
         qwen_enc_layer_t *l = &enc->layers[i];
-        EXPAND(l->wq_weight, d * d);
-        EXPAND(l->wk_weight, d * d);
-        EXPAND(l->wv_weight, d * d);
-        EXPAND(l->wo_weight, d * d);
-        EXPAND(l->fc1_weight, ffn * d);
-        EXPAND(l->fc2_weight, d * ffn);
+        EXPAND(l->wq);
+        EXPAND(l->wk);
+        EXPAND(l->wv);
+        EXPAND(l->wo);
+        EXPAND(l->fc1);
+        EXPAND(l->fc2);
     }
 #undef EXPAND
     return 0;
 }
 
-/* BLAS takes only f32. Without an f32 copy the mapped bf16 weight is converted for
- * this call, into a buffer all matrices share: 0-2% more total time on an M1 Pro. */
-static void enc_linear(float *y, const float *x, const float *w, const uint16_t *w_bf16,
-                       const float *b, int seq_len, int in_dim, int out_dim) {
-    if (w) qwen_linear(y, x, w, b, seq_len, in_dim, out_dim);
-    else qwen_linear_bf16(y, x, w_bf16, b, seq_len, in_dim, out_dim);
-}
+/* BLAS takes only f32. Without an f32 copy (w.f) the mapped bf16 weight is converted
+ * for each call, into a buffer all matrices share: 0-2% more total time on an M1 Pro. */
 
 int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
                        const qwen_config_t *cfg) {
@@ -108,29 +96,27 @@ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
 
     if (!enc->conv1_weight || !enc->conv2_weight || !enc->conv3_weight) return -1;
 
-    /* Conv output projection (bf16, no bias) */
-    snprintf(name, sizeof(name), "%sconv_out.weight", pfx);
-    enc->conv_out_weight_bf16 = load_bf16_direct(ms, name);
-    if (!enc->conv_out_weight_bf16) return -1;
+    int d = cfg->enc_d_model, ffn = cfg->enc_ffn_dim, od = cfg->enc_output_dim;
+#define LOAD_W(w, out, in, ...) do { snprintf(name, sizeof(name), __VA_ARGS__); \
+        if (qa_load_w(ms, name, (out), (in), &(w), "encoder") != 0) return -1; } while (0)
+
+    /* Conv output projection (no bias) */
+    LOAD_W(enc->conv_out, d, QWEN_CONV_HIDDEN * 16, "%sconv_out.weight", pfx);
 
     /* Transformer layers */
     for (int i = 0; i < cfg->enc_layers; i++) {
         qwen_enc_layer_t *l = &enc->layers[i];
         /* Attention weights (bf16) and biases (f32) */
-        snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.weight", pfx, i);
-        l->wq_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->wq, d, d, "%slayers.%d.self_attn.q_proj.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.bias", pfx, i);
         l->wq_bias = load_f32(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.weight", pfx, i);
-        l->wk_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->wk, d, d, "%slayers.%d.self_attn.k_proj.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.bias", pfx, i);
         l->wk_bias = load_f32(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.weight", pfx, i);
-        l->wv_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->wv, d, d, "%slayers.%d.self_attn.v_proj.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.bias", pfx, i);
         l->wv_bias = load_f32(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.self_attn.out_proj.weight", pfx, i);
-        l->wo_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->wo, d, d, "%slayers.%d.self_attn.out_proj.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.self_attn.out_proj.bias", pfx, i);
         l->wo_bias = load_f32(ms, name);
 
@@ -141,12 +127,10 @@ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
         l->attn_norm_bias = load_f32(ms, name);
 
         /* FFN weights (bf16) and biases (f32) */
-        snprintf(name, sizeof(name), "%slayers.%d.fc1.weight", pfx, i);
-        l->fc1_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->fc1, ffn, d, "%slayers.%d.fc1.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.fc1.bias", pfx, i);
         l->fc1_bias = load_f32(ms, name);
-        snprintf(name, sizeof(name), "%slayers.%d.fc2.weight", pfx, i);
-        l->fc2_weight_bf16 = load_bf16_direct(ms, name);
+        LOAD_W(l->fc2, d, ffn, "%slayers.%d.fc2.weight", pfx, i);
         snprintf(name, sizeof(name), "%slayers.%d.fc2.bias", pfx, i);
         l->fc2_bias = load_f32(ms, name);
 
@@ -156,12 +140,6 @@ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
         snprintf(name, sizeof(name), "%slayers.%d.final_layer_norm.bias", pfx, i);
         l->ffn_norm_bias = load_f32(ms, name);
 
-        if (!l->wq_weight_bf16 || !l->wk_weight_bf16 ||
-            !l->wv_weight_bf16 || !l->wo_weight_bf16 ||
-            !l->fc1_weight_bf16 || !l->fc2_weight_bf16) {
-            qa_log("encoder: failed to load layer %d weights\n", i);
-            return -1;
-        }
 
     }
 
@@ -172,17 +150,15 @@ int qwen_encoder_load(qwen_encoder_t *enc, multi_safetensors_t *ms,
     enc->ln_post_bias = load_f32(ms, name);
 
     /* Projection layers */
-    snprintf(name, sizeof(name), "%s.weight", proj1);
-    enc->proj1_weight_bf16 = load_bf16_direct(ms, name);
+    LOAD_W(enc->proj1, d, d, "%s.weight", proj1);
     snprintf(name, sizeof(name), "%s.bias", proj1);
     enc->proj1_bias = load_f32(ms, name);
-    snprintf(name, sizeof(name), "%s.weight", proj2);
-    enc->proj2_weight_bf16 = load_bf16_direct(ms, name);
+    LOAD_W(enc->proj2, od, d, "%s.weight", proj2);
     snprintf(name, sizeof(name), "%s.bias", proj2);
     enc->proj2_bias = load_f32(ms, name);
 
-    if (!enc->ln_post_weight || !enc->proj1_weight_bf16 || !enc->proj2_weight_bf16)
-        return -1;
+#undef LOAD_W
+    if (!enc->ln_post_weight) return -1;
 
     return 0;
 }
@@ -303,8 +279,7 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
 
         /* Project: [w3, 7680] -> [w3, d_model] (no bias) */
         float *projected = x + (size_t)token_offset * d_model;
-        enc_linear(projected, reshaped, enc->conv_out_weight, enc->conv_out_weight_bf16, NULL,
-                   w3, conv_proj_dim, d_model);
+        qwen_w_linear(projected, reshaped, &enc->conv_out, NULL, w3);
         free(reshaped);
 
         /* Add per-chunk sinusoidal position embeddings (starting from pos 0) */
@@ -347,20 +322,16 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
         qwen_layer_norm(x_norm, x, l->attn_norm_weight, l->attn_norm_bias,
                         total_tokens, d_model, 1e-5f);
 
-        enc_linear(q, x_norm, l->wq_weight, l->wq_weight_bf16, l->wq_bias,
-                   total_tokens, d_model, d_model);
-        enc_linear(k, x_norm, l->wk_weight, l->wk_weight_bf16, l->wk_bias,
-                   total_tokens, d_model, d_model);
-        enc_linear(v, x_norm, l->wv_weight, l->wv_weight_bf16, l->wv_bias,
-                   total_tokens, d_model, d_model);
+        qwen_w_linear(q, x_norm, &l->wq, l->wq_bias, total_tokens);
+        qwen_w_linear(k, x_norm, &l->wk, l->wk_bias, total_tokens);
+        qwen_w_linear(v, x_norm, &l->wv, l->wv_bias, total_tokens);
 
         qwen_bidirectional_attention(attn_out, q, k, v,
                                       total_tokens, n_heads, head_dim, scale,
                                       window_starts, n_windows);
 
         /* Output projection + residual */
-        enc_linear(proj_out, attn_out, l->wo_weight, l->wo_weight_bf16, l->wo_bias,
-                   total_tokens, d_model, d_model);
+        qwen_w_linear(proj_out, attn_out, &l->wo, l->wo_bias, total_tokens);
         qwen_add_inplace(x, proj_out, total_tokens * d_model);
 
         /* ---- FFN ---- */
@@ -368,11 +339,9 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
                         total_tokens, d_model, 1e-5f);
 
         /* GELU FFN: fc1 -> GELU -> fc2 */
-        enc_linear(ffn_mid, x_norm, l->fc1_weight, l->fc1_weight_bf16, l->fc1_bias,
-                   total_tokens, d_model, ffn_dim);
+        qwen_w_linear(ffn_mid, x_norm, &l->fc1, l->fc1_bias, total_tokens);
         qwen_gelu(ffn_mid, total_tokens * ffn_dim);
-        enc_linear(ffn_out, ffn_mid, l->fc2_weight, l->fc2_weight_bf16, l->fc2_bias,
-                   total_tokens, ffn_dim, d_model);
+        qwen_w_linear(ffn_out, ffn_mid, &l->fc2, l->fc2_bias, total_tokens);
         qwen_add_inplace(x, ffn_out, total_tokens * d_model);
 
     }
@@ -390,13 +359,11 @@ float *qwen_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames,
 
     /* Projection: proj1 (GELU) -> proj2 */
     float *proj_mid = (float *)malloc(total_tokens * d_model * sizeof(float));
-    enc_linear(proj_mid, x, enc->proj1_weight, enc->proj1_weight_bf16, enc->proj1_bias,
-               total_tokens, d_model, d_model);
+    qwen_w_linear(proj_mid, x, &enc->proj1, enc->proj1_bias, total_tokens);
     qwen_gelu(proj_mid, total_tokens * d_model);
 
     float *enc_output = (float *)malloc(total_tokens * output_dim * sizeof(float));
-    enc_linear(enc_output, proj_mid, enc->proj2_weight, enc->proj2_weight_bf16, enc->proj2_bias,
-               total_tokens, d_model, output_dim);
+    qwen_w_linear(enc_output, proj_mid, &enc->proj2, enc->proj2_bias, total_tokens);
     free(proj_mid);
 
     /* Clean up */

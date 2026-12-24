@@ -75,15 +75,12 @@ typedef struct {
  * ======================================================================== */
 
 typedef struct {
-    /* Self-attention (ALL have biases). The *_weight matrices are f32 copies of the
-     * mapped *_weight_bf16, made by qa_encoder_expand_f32() if qa_enc_f32(), else NULL. */
-    float *wq_weight;          /* [d_model, d_model] */
+    /* Self-attention (ALL have biases). With qa_enc_f32(), qa_encoder_expand_f32()
+     * adds f32 copies of the bf16 matrices (w.f). */
+    qwen_w_t wq, wk, wv, wo;   /* [d_model, d_model] */
     float *wq_bias;            /* [d_model] */
-    float *wk_weight;          /* [d_model, d_model] */
     float *wk_bias;            /* [d_model] */
-    float *wv_weight;          /* [d_model, d_model] */
     float *wv_bias;            /* [d_model] */
-    float *wo_weight;          /* [d_model, d_model] */
     float *wo_bias;            /* [d_model] */
 
     /* Pre-attention LayerNorm (with bias) */
@@ -91,17 +88,14 @@ typedef struct {
     float *attn_norm_bias;     /* [d_model] */
 
     /* FFN: GELU(fc1(x)) -> fc2 (ALL have biases) */
-    float *fc1_weight;         /* [ffn_dim, d_model] */
+    qwen_w_t fc1;              /* [ffn_dim, d_model] */
     float *fc1_bias;           /* [ffn_dim] */
-    float *fc2_weight;         /* [d_model, ffn_dim] */
+    qwen_w_t fc2;              /* [d_model, ffn_dim] */
     float *fc2_bias;           /* [d_model] */
 
     /* Pre-FFN LayerNorm (with bias) */
     float *ffn_norm_weight;    /* [d_model] */
     float *ffn_norm_bias;      /* [d_model] */
-
-    const uint16_t *wq_weight_bf16, *wk_weight_bf16, *wv_weight_bf16, *wo_weight_bf16;
-    const uint16_t *fc1_weight_bf16, *fc2_weight_bf16;
 } qwen_enc_layer_t;
 
 typedef struct {
@@ -114,7 +108,7 @@ typedef struct {
     float *conv3_bias;         /* [480] */
 
     /* Conv output projection */
-    float *conv_out_weight;    /* [d_model, 7680] */
+    qwen_w_t conv_out;         /* [d_model, 7680] */
 
     /* Transformer layers */
     qwen_enc_layer_t layers[QWEN_MAX_ENC_LAYERS];
@@ -124,12 +118,10 @@ typedef struct {
     float *ln_post_bias;       /* [d_model] */
 
     /* Projection layers */
-    float *proj1_weight;       /* [d_model, d_model] */
+    qwen_w_t proj1;            /* [d_model, d_model] */
     float *proj1_bias;         /* [d_model] */
-    float *proj2_weight;       /* [output_dim, d_model] */
+    qwen_w_t proj2;            /* [output_dim, d_model] */
     float *proj2_bias;         /* [output_dim] */
-
-    const uint16_t *conv_out_weight_bf16, *proj1_weight_bf16, *proj2_weight_bf16;
 } qwen_encoder_t;
 
 /* ========================================================================
@@ -138,10 +130,10 @@ typedef struct {
 
 typedef struct {
     /* Self-attention (NO biases in decoder) */
-    uint16_t *wq_weight_bf16;  /* [n_heads*head_dim, hidden] */
-    uint16_t *wk_weight_bf16;  /* [n_kv_heads*head_dim, hidden] */
-    uint16_t *wv_weight_bf16;  /* [n_kv_heads*head_dim, hidden] */
-    uint16_t *wo_weight_bf16;  /* [hidden, n_heads*head_dim] */
+    qwen_w_t wq;               /* [n_heads*head_dim, hidden] */
+    qwen_w_t wk;               /* [n_kv_heads*head_dim, hidden] */
+    qwen_w_t wv;               /* [n_kv_heads*head_dim, hidden] */
+    qwen_w_t wo;               /* [hidden, n_heads*head_dim] */
 
     /* Per-head Q/K RMSNorm */
     float *q_norm_weight;      /* [head_dim] = [128] */
@@ -152,16 +144,14 @@ typedef struct {
     float *post_attn_norm;     /* [hidden] */
 
     /* SwiGLU MLP (NO biases) */
-    uint16_t *gate_weight_bf16; /* [intermediate, hidden] */
-    uint16_t *up_weight_bf16;   /* [intermediate, hidden] */
-    uint16_t *down_weight_bf16; /* [hidden, intermediate] */
+    qwen_w_t gate;             /* [intermediate, hidden]; unset in q8-1 models */
+    qwen_w_t up;               /* [intermediate, hidden]; unset in q8-1 models */
+    qwen_w_t down;             /* [hidden, intermediate] */
 
-    /* Fused gate+up weight for single-token matvec [2*intermediate, hidden]
-     * (qa_decoder_fuse_gate_up(), CPU decoder only) */
-    uint16_t *gate_up_fused_bf16;
-
-    /* int8 weights of a `quickasr quantize` model; the bf16 ones above are then NULL */
-    qwen_q8_t wq_q8, wk_q8, wv_q8, wo_q8, gate_up_q8, down_q8;
+    /* gate and up with their rows interleaved [2*intermediate, hidden], for the
+     * CPU decoder: fused in q8-1 files, two Q8_0 matrices read in turn, or for
+     * bf16 a heap copy (qa_decoder_fuse_gate_up()) */
+    qwen_w_t gate_up;
 } qwen_dec_layer_t;
 
 typedef struct {
