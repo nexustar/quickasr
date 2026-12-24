@@ -179,7 +179,7 @@ Current streaming behavior in `qwen_transcribe_stream()`:
 - Encoder cache for completed local-attention windows
 - Re-encode only current partial tail window
 - Decoder prefill reuse by longest unchanged embedding prefix
-- Rolled-back tokens from the previous step checked in one decoder pass (draft reuse)
+- Rolled-back tokens from the previous step are a draft, checked up to 16 per decoder pass; where the step goes another way, the draft is picked up again at the nearest two matching tokens (`quickasr_draft.h`, shared with Cohere)
 - Prefix rollback policy for token stability
 - Text is committed, and fed back as prefix, only once two consecutive steps decoded it the same
 - Held text (after the last agreed point) is decoded again each step: the step token limit includes it, and a periodic reset waits for it to be committed
@@ -203,4 +203,4 @@ Debug/env switch:
 - `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
 - `QUICKASR_ENC_F32=1` keeps f32 copies of the encoder weights for a CPU encoder instead of converting them in every call (a little faster, more memory)
 - `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
-- `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a one-pass draft (debug/regression only; output is identical either way)
+- `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a draft (debug/regression only; output is identical either way)

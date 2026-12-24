@@ -12,6 +12,7 @@
 #include "qwen_asr_safetensors.h"
 #include "qwen_asr_audio.h"
 #include "qwen_asr_tokenizer.h"
+#include "quickasr_draft.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1862,7 +1863,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     result[0] = '\0';
 
     /* Single-token decoder input buffer reused across all chunks. */
-    float *tmp_embed = (float *)malloc(dim * sizeof(float));
+    float *tmp_embed = (float *)malloc((size_t)QWEN_MULTI_MAX_X * dim * sizeof(float));
     if (!tmp_embed) {
         free(raw_tokens);
         free(stable_text_tokens);
@@ -2743,28 +2744,20 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         int loop_breaks = 0;
         int force_recovery = 0;
 
-        /* The previous step already decoded the tokens after this prefix. If the
-         * first new token matches, run them as one batch; steps that feed them
-         * take their prediction from it instead of a single-token forward. */
+        /* The previous step already decoded the tokens after this prefix: a draft
+         * of this step's. The tokens it has after the current one run in one batch
+         * with it, and the steps that turn out to feed them take their prediction
+         * from there. A wrong guess is nearly free on a GPU, but on the CPU a batch
+         * costs over half as much per token as single steps: so where this step
+         * went another way, the draft is picked up again only after two matching
+         * tokens, with a small batch first. */
         const int *draft = raw_tokens + n_prefix_tokens_full;
-        int n_draft = n_raw_tokens - n_prefix_tokens_full;
-        if (n_draft > QWEN_MULTI_MAX_X) n_draft = QWEN_MULTI_MAX_X;
-        if (n_draft > step_cap) n_draft = step_cap;
-        int draft_pred[QWEN_MULTI_MAX_X];
-        int draft_used = 0, draft_live = 0;
-        int draft_kv_base = ctx->kv_cache_len;
-        if (use_draft && n_draft >= 2 && token == draft[0]) {
-            float *draft_embeds = (float *)malloc((size_t)n_draft * dim * sizeof(float));
-            if (draft_embeds) {
-                for (int i = 0; i < n_draft; i++)
-                    tok_embed_bf16_to_f32(draft_embeds + (size_t)i * dim,
-                                          ctx->decoder.tok_embeddings_bf16, draft[i], dim);
-                draft_live = qwen_decoder_forward_batch(ctx, draft_embeds, n_draft,
-                                                        draft_pred) == 0;
-                free(draft_embeds);
-            }
-            ctx->kv_cache_len = draft_kv_base;
-        }
+        int n_draft = use_draft ? n_raw_tokens - n_prefix_tokens_full : 0;
+        int draft_next = 0;                       /* draft index expected next */
+        int batch_max = QWEN_MULTI_MAX_X;         /* adapts to how much of the draft holds */
+        int batch[QWEN_MULTI_MAX_X], batch_pred[QWEN_MULTI_MAX_X];
+        int n_batch = 0, batch_used = 0;          /* rows run, rows taken */
+        int draft_passes = 0, draft_rows = 0, draft_used = 0;
 
         while (n_generated < step_cap) {
             if (qa_should_stop(ctx)) break;
@@ -2773,12 +2766,39 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 
             chunk_tokens[n_chunk_tokens++] = token;
 
-            if (draft_live && draft_used < n_draft && token == draft[draft_used]) {
-                ctx->kv_cache_len = draft_kv_base + draft_used + 1;
-                qwen_decoder_select_batch_row(draft_used);
-                token = draft_pred[draft_used++];
+            if (batch_used >= n_batch || token != batch[batch_used]) {
+                if (n_batch > 0) batch_max = qa_draft_batch_size(n_batch, batch_used, QWEN_MULTI_MAX_X);
+                n_batch = batch_used = 0;
+                int prev = n_chunk_tokens >= 2 ? chunk_tokens[n_chunk_tokens - 2] : -1;
+                int next = qa_draft_follow(draft, n_draft, draft_next, prev, token, 0);
+                if (next >= 0) {
+                    if (next != draft_next + 1) batch_max = QA_DRAFT_BATCH_MIN;
+                    draft_next = next;
+                    batch[n_batch++] = token;
+                    while (n_batch < batch_max && next < n_draft && n_generated + n_batch <= step_cap)
+                        batch[n_batch++] = draft[next++];
+                }
+                if (n_batch >= 2) {
+                    int kv_base = ctx->kv_cache_len;
+                    for (int i = 0; i < n_batch; i++)
+                        tok_embed_bf16_to_f32(tmp_embed + (size_t)i * dim,
+                                              ctx->decoder.tok_embeddings_bf16, batch[i], dim);
+                    if (qwen_decoder_forward_batch(ctx, tmp_embed, n_batch, batch_pred) != 0) n_batch = 0;
+                    ctx->kv_cache_len = kv_base;
+                    draft_passes++;
+                    draft_rows += n_batch;
+                } else {
+                    n_batch = 0;
+                }
             } else {
-                draft_live = 0;
+                draft_next++;
+                draft_used++;
+            }
+            if (batch_used < n_batch) {
+                ctx->kv_cache_len++;
+                qwen_decoder_select_batch_row(batch_used);
+                token = batch_pred[batch_used++];
+            } else {
                 tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
                 token = qwen_decoder_forward(ctx, tmp_embed);
             }
@@ -2808,7 +2828,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             }
         }
         if (n_draft >= 2 && qwen_verbose >= 2)
-            qa_log("  Draft: %d of %d previous tokens reused\n", draft_used, n_draft);
+            qa_log("  Draft: %d of %d previous tokens reused, %d batches of %d rows\n",
+                   draft_used, n_draft, draft_passes, draft_rows);
         if (loop_breaks > 0 && qwen_verbose >= 2)
             qa_log("  Loop reset applied (%d)\n", loop_breaks);
         if (loop_breaks > 0 && !force_recovery)

@@ -209,7 +209,7 @@ comma := ,
 $(TARGET): $(OBJS) main.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
 
-%.o: %.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h
+%.o: %.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h quickasr_draft.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # GPU build on macOS: links in ggml's pre-compiled Metal shaders

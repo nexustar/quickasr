@@ -21,6 +21,7 @@
 #include "qwen_asr.h"
 #include "qwen_asr_kernels.h"
 #include "qwen_asr_safetensors.h"
+#include "quickasr_draft.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -1742,30 +1743,14 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
         /* accept the pending token */
         ids[n_out++] = pending;
         seq[len] = pending;
-        int aligned = 0;
-        if (draft) {
-            if (dp < n_draft && draft[dp] == pending) { dp++; aligned = 1; }
-            else {
-                /* realign: nearest k with draft[k] == pending, preferring one whose previous token
-                 * also matches; none: skip the draft this round and try again next token */
-                int found = -1, fd = 1 << 30;
-                for (int pass = 0; pass < 2 && found < 0; pass++) {
-                    for (int k2 = 0; k2 < n_draft; k2++) {
-                        if (draft[k2] != pending) continue;
-                        int d = k2 > dp ? k2 - dp : dp - k2;
-                        if (pass == 0 && !(n_out >= 2 && k2 > 0 && draft[k2 - 1] == ids[n_out - 2])) continue;
-                        if (pass == 1 && d > 16 && n_out > 1) continue;
-                        if (d < fd) { fd = d; found = k2; }
-                    }
-                }
-                if (found >= 0) { dp = found + 1; aligned = 1; }
-            }
-        }
+        int next = draft ? qa_draft_follow(draft, n_draft, dp, n_out >= 2 ? ids[n_out - 2] : -1, pending, 1)
+                         : -1;
+        if (next >= 0) dp = next;
         if (em) co_emit_progress(m, em, ids, n_out, 0);
         /* batch: the pending token, then draft tokens that would follow it */
         int nb = 1;
         toks[0] = pending;
-        if (aligned)
+        if (next >= 0)
             while (nb < nb_max && dp + nb - 1 < n_draft && len + nb < CO_MAX_LEN) { toks[nb] = draft[dp + nb - 1]; nb++; }
         double tp0 = co_prof_on > 0 ? now_ms() : 0;
         co_batch(m, toks, nb, len, xo, best);
@@ -1790,12 +1775,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
             break;
         }
         len += r + 1;
-        if (nb > 1) {
-            /* r draft tokens held: next time ask for a bit more than that */
-            nb_max = r + 1 == nb ? nb * 2 : 2 * r + 4;
-            if (nb_max > CO_MULTI) nb_max = CO_MULTI;
-            if (nb_max < 4) nb_max = 4;
-        }
+        if (nb > 1) nb_max = qa_draft_batch_size(nb, r + 1, CO_MULTI);
         /* In a stream a loop is stopped as it starts: the decoder goes back to the end of
          * its first round and on with the best token that does not go round again (what
          * follows the loop then comes from a clean context); a second loop ends the text. */
