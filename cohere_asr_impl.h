@@ -113,7 +113,7 @@ typedef struct {
 /* GPU (cohere_ggml.c). init: 0 ok, -1 no GPU, -2 no such device. encode: mel
  * [T, 128] -> S, cross-attention K/V kept for decode, optional CTC hidden [S, D]
  * (malloc'd). decode: n tokens at pos0.. -> each row's greedy token. */
-int co_gpu_init(co_model_t *m);
+int co_gpu_init(co_model_t *m, void *safetensors);   /* multi_safetensors_t* */
 void co_gpu_free(co_model_t *m);
 int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid);
 int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best);

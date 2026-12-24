@@ -45,6 +45,7 @@ typedef struct {
     struct ggml_context *probe_ctx;
     struct ggml_cgraph *probe;
 
+    qa_ggml_files_t *files;
     struct ggml_context *wctx;
     ggml_backend_buffer_t wbuf;
     struct ggml_tensor *c0w, *c0b, *c2w, *c2b, *c3w, *c3b, *c5w, *c5b, *c6w, *c6b;
@@ -151,6 +152,7 @@ void co_gpu_free(co_model_t *m) {
     if (g->sctx) ggml_free(g->sctx);
     if (g->wbuf) ggml_backend_buffer_free(g->wbuf);
     if (g->wctx) ggml_free(g->wctx);
+    qa_ggml_files_free(g->files);
     if (g->cpu) ggml_backend_free(g->cpu);
     if (g->dev) ggml_backend_free(g->dev);
     free(g->meta);
@@ -159,7 +161,7 @@ void co_gpu_free(co_model_t *m) {
     m->gpu = NULL;
 }
 
-int co_gpu_init(co_model_t *m) {
+int co_gpu_init(co_model_t *m, void *safetensors) {
     qa_ggml_setup();
     ggml_backend_dev_t dev;
     if (strcasecmp(qwen_device, "gpu") == 0) {
@@ -183,6 +185,8 @@ int co_gpu_init(co_model_t *m) {
     g_threads(g->cpu);
     if (qwen_verbose >= 1) qa_log("GPU: %s\n", ggml_backend_name(g->dev));
 
+    g->files = qa_ggml_files_new(g->dev, safetensors);
+    if (!g->files) { co_gpu_free(m); return -1; }
     int D = m->D, C = m->sub_ch, I = m->inter, K = m->ksize, hd = m->hd;
     int Hd = m->Hd, kvd = m->dkv * m->dhd, cd = m->dh * m->dhd;
     size_t n_t = 32 + (size_t)m->n_layers * 40 + (size_t)m->n_dec * 24;
@@ -196,11 +200,11 @@ int co_gpu_init(co_model_t *m) {
     g->c2b = ggml_new_tensor_4d(c, F32, 1, 1, C, 1);
     g->c5w = ggml_new_tensor_4d(c, F32, 3, 3, 1, C);
     g->c5b = ggml_new_tensor_4d(c, F32, 1, 1, C, 1);
-    g->c3w = qa_ggml_new_w(c, &m->c3);
+    g->c3w = qa_ggml_new_w(g->files, c, &m->c3);
     g->c3b = ggml_new_tensor_1d(c, F32, C);
-    g->c6w = qa_ggml_new_w(c, &m->c6);
+    g->c6w = qa_ggml_new_w(g->files, c, &m->c6);
     g->c6b = ggml_new_tensor_1d(c, F32, C);
-    g->pre_out = qa_ggml_new_w(c, &m->pre_out);
+    g->pre_out = qa_ggml_new_w(g->files, c, &m->pre_out);
     g->pre_out_b = ggml_new_tensor_1d(c, F32, D);
     g->final_norm = ggml_new_tensor_1d(c, F32, D);
     for (int i = 0; i < m->n_layers; i++) {
@@ -211,29 +215,29 @@ int co_gpu_init(co_model_t *m) {
         G->n_conv = ggml_new_tensor_1d(c, F32, D);
         G->n_ff2 = ggml_new_tensor_1d(c, F32, D);
         for (int f = 0; f < 2; f++) {
-            G->ff_gate[f] = qa_ggml_new_w(c, f ? &l->ff2_gate : &l->ff1_gate);
-            G->ff_up[f] = qa_ggml_new_w(c, f ? &l->ff2_up : &l->ff1_up);
+            G->ff_gate[f] = qa_ggml_new_w(g->files, c, f ? &l->ff2_gate : &l->ff1_gate);
+            G->ff_up[f] = qa_ggml_new_w(g->files, c, f ? &l->ff2_up : &l->ff1_up);
             G->ff_gate_b[f] = ggml_new_tensor_1d(c, F32, I);
             G->ff_up_b[f] = ggml_new_tensor_1d(c, F32, I);
-            G->ff_down[f] = qa_ggml_new_w(c, f ? &l->ff2_down : &l->ff1_down);
+            G->ff_down[f] = qa_ggml_new_w(g->files, c, f ? &l->ff2_down : &l->ff1_down);
             G->ff_down_b[f] = ggml_new_tensor_1d(c, F32, D);
         }
-        G->wq = qa_ggml_new_w(c, &l->wq);
-        G->wk = qa_ggml_new_w(c, &l->wk);
-        G->wv = qa_ggml_new_w(c, &l->wv);
-        G->wo = qa_ggml_new_w(c, &l->wo);
+        G->wq = qa_ggml_new_w(g->files, c, &l->wq);
+        G->wk = qa_ggml_new_w(g->files, c, &l->wk);
+        G->wv = qa_ggml_new_w(g->files, c, &l->wv);
+        G->wo = qa_ggml_new_w(g->files, c, &l->wo);
         G->wo_b = ggml_new_tensor_1d(c, F32, D);
         G->q_norm = ggml_new_tensor_1d(c, F32, hd);
         G->k_norm = ggml_new_tensor_1d(c, F32, hd);
-        G->pw1 = qa_ggml_new_w(c, &l->pw1);
+        G->pw1 = qa_ggml_new_w(g->files, c, &l->pw1);
         G->pw1_b = ggml_new_tensor_1d(c, F32, 2 * D);
-        G->pw2 = qa_ggml_new_w(c, &l->pw2);
+        G->pw2 = qa_ggml_new_w(g->files, c, &l->pw2);
         G->pw2_b = ggml_new_tensor_1d(c, F32, D);
         G->dw_wt = ggml_new_tensor_2d(c, F32, K, D);        /* [K, D]: ggml_ssm_conv's layout */
         G->dw_b = ggml_new_tensor_1d(c, F32, D);
     }
     g->emb = ggml_new_tensor_2d(c, F16, Hd, m->vocab);
-    g->bridge = qa_ggml_new_w(c, &m->bridge);
+    g->bridge = qa_ggml_new_w(g->files, c, &m->bridge);
     g->dec_norm = ggml_new_tensor_1d(c, F32, Hd);
     for (int i = 0; i < m->n_dec; i++) {
         gdec_layer_t *G = &g->DL[i];
@@ -241,29 +245,29 @@ int co_gpu_init(co_model_t *m) {
         G->self_norm = ggml_new_tensor_1d(c, F32, Hd);
         G->cross_norm = ggml_new_tensor_1d(c, F32, Hd);
         G->ffn_norm = ggml_new_tensor_1d(c, F32, Hd);
-        G->sq = qa_ggml_new_w(c, &dl->sq);
-        G->sk = qa_ggml_new_w(c, &dl->sk);
-        G->sv = qa_ggml_new_w(c, &dl->sv);
-        G->so = qa_ggml_new_w(c, &dl->so);
+        G->sq = qa_ggml_new_w(g->files, c, &dl->sq);
+        G->sk = qa_ggml_new_w(g->files, c, &dl->sk);
+        G->sv = qa_ggml_new_w(g->files, c, &dl->sv);
+        G->so = qa_ggml_new_w(g->files, c, &dl->so);
         G->sq_norm = ggml_new_tensor_1d(c, F32, m->dhd);
         G->sk_norm = ggml_new_tensor_1d(c, F32, m->dhd);
-        G->cq = qa_ggml_new_w(c, &dl->cq);
-        G->ck = qa_ggml_new_w(c, &dl->ck);
-        G->cv = qa_ggml_new_w(c, &dl->cv);
-        G->co = qa_ggml_new_w(c, &dl->co);
+        G->cq = qa_ggml_new_w(g->files, c, &dl->cq);
+        G->ck = qa_ggml_new_w(g->files, c, &dl->ck);
+        G->cv = qa_ggml_new_w(g->files, c, &dl->cv);
+        G->co = qa_ggml_new_w(g->files, c, &dl->co);
         G->cq_norm = ggml_new_tensor_1d(c, F32, m->dhd);
         G->ck_norm = ggml_new_tensor_1d(c, F32, m->dhd);
-        G->gate = qa_ggml_new_w(c, &dl->gate);
-        G->up = qa_ggml_new_w(c, &dl->up);
-        G->down = qa_ggml_new_w(c, &dl->down);
+        G->gate = qa_ggml_new_w(g->files, c, &dl->gate);
+        G->up = qa_ggml_new_w(g->files, c, &dl->up);
+        G->down = qa_ggml_new_w(g->files, c, &dl->down);
     }
     g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
     if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); co_gpu_free(m); return -1; }
 
     int bad = up_f16_from_f32(g->c0w, m->c0_w) | up_f32(g->c0b, m->c0_b) | up_f32(g->c2w, m->c2_w) |
               up_f32(g->c2b, m->c2_b) | up_f32(g->c5w, m->c5_w) | up_f32(g->c5b, m->c5_b) |
-              qa_ggml_upload_w(g->c3w, &m->c3) | up_f32(g->c3b, m->c3_b) | qa_ggml_upload_w(g->c6w, &m->c6) | up_f32(g->c6b, m->c6_b) |
-              qa_ggml_upload_w(g->pre_out, &m->pre_out) | up_f32(g->pre_out_b, m->pre_out_b) |
+              qa_ggml_upload_w(g->files, g->c3w, &m->c3) | up_f32(g->c3b, m->c3_b) | qa_ggml_upload_w(g->files, g->c6w, &m->c6) | up_f32(g->c6b, m->c6_b) |
+              qa_ggml_upload_w(g->files, g->pre_out, &m->pre_out) | up_f32(g->pre_out_b, m->pre_out_b) |
               up_f32(g->final_norm, m->final_norm);
     for (int i = 0; i < m->n_layers && !bad; i++) {
         co_enc_layer_t *l = &m->L[i];
@@ -271,29 +275,29 @@ int co_gpu_init(co_model_t *m) {
         bad |= up_f32(G->n_ff1, l->n_ff1) | up_f32(G->n_att, l->n_att) | up_f32(G->n_conv, l->n_conv) |
                up_f32(G->n_ff2, l->n_ff2);
         for (int f = 0; f < 2; f++) {
-            bad |= qa_ggml_upload_w(G->ff_gate[f], f ? &l->ff2_gate : &l->ff1_gate) |
-                   qa_ggml_upload_w(G->ff_up[f], f ? &l->ff2_up : &l->ff1_up) |
+            bad |= qa_ggml_upload_w(g->files, G->ff_gate[f], f ? &l->ff2_gate : &l->ff1_gate) |
+                   qa_ggml_upload_w(g->files, G->ff_up[f], f ? &l->ff2_up : &l->ff1_up) |
                    up_f32(G->ff_gate_b[f], f ? l->ff2_gate_b : l->ff1_gate_b) |
                    up_f32(G->ff_up_b[f], f ? l->ff2_up_b : l->ff1_up_b);
-            bad |= qa_ggml_upload_w(G->ff_down[f], f ? &l->ff2_down : &l->ff1_down) |
+            bad |= qa_ggml_upload_w(g->files, G->ff_down[f], f ? &l->ff2_down : &l->ff1_down) |
                    up_f32(G->ff_down_b[f], f ? l->ff2_down_b : l->ff1_down_b);
         }
-        bad |= qa_ggml_upload_w(G->wq, &l->wq) | qa_ggml_upload_w(G->wk, &l->wk) | qa_ggml_upload_w(G->wv, &l->wv) | qa_ggml_upload_w(G->wo, &l->wo) |
+        bad |= qa_ggml_upload_w(g->files, G->wq, &l->wq) | qa_ggml_upload_w(g->files, G->wk, &l->wk) | qa_ggml_upload_w(g->files, G->wv, &l->wv) | qa_ggml_upload_w(g->files, G->wo, &l->wo) |
                up_f32(G->wo_b, l->wo_b) | up_f32(G->q_norm, l->q_norm) | up_f32(G->k_norm, l->k_norm) |
-               qa_ggml_upload_w(G->pw1, &l->pw1) | up_f32(G->pw1_b, l->pw1_b) | qa_ggml_upload_w(G->pw2, &l->pw2) |
+               qa_ggml_upload_w(g->files, G->pw1, &l->pw1) | up_f32(G->pw1_b, l->pw1_b) | qa_ggml_upload_w(g->files, G->pw2, &l->pw2) |
                up_f32(G->pw2_b, l->pw2_b) | up_f32(G->dw_wt, l->dw_w) | up_f32(G->dw_b, l->dw_b);
     }
-    bad |= up_f16_from_bf16(g->emb, m->emb) | qa_ggml_upload_w(g->bridge, &m->bridge) | up_f32(g->dec_norm, m->dec_norm);
+    bad |= up_f16_from_bf16(g->emb, m->emb) | qa_ggml_upload_w(g->files, g->bridge, &m->bridge) | up_f32(g->dec_norm, m->dec_norm);
     for (int i = 0; i < m->n_dec && !bad; i++) {
         co_dec_layer_t *l = &m->DL[i];
         gdec_layer_t *G = &g->DL[i];
         bad |= up_f32(G->self_norm, l->self_norm) | up_f32(G->cross_norm, l->cross_norm) |
-               up_f32(G->ffn_norm, l->ffn_norm) | qa_ggml_upload_w(G->sq, &l->sq) | qa_ggml_upload_w(G->sk, &l->sk) |
-               qa_ggml_upload_w(G->sv, &l->sv) | qa_ggml_upload_w(G->so, &l->so) | up_f32(G->sq_norm, l->sq_norm) |
-               up_f32(G->sk_norm, l->sk_norm) | qa_ggml_upload_w(G->cq, &l->cq) | qa_ggml_upload_w(G->ck, &l->ck) |
-               qa_ggml_upload_w(G->cv, &l->cv) | qa_ggml_upload_w(G->co, &l->co) | up_f32(G->cq_norm, l->cq_norm) |
-               up_f32(G->ck_norm, l->ck_norm) | qa_ggml_upload_w(G->gate, &l->gate) |
-               qa_ggml_upload_w(G->up, &l->up) | qa_ggml_upload_w(G->down, &l->down);
+               up_f32(G->ffn_norm, l->ffn_norm) | qa_ggml_upload_w(g->files, G->sq, &l->sq) | qa_ggml_upload_w(g->files, G->sk, &l->sk) |
+               qa_ggml_upload_w(g->files, G->sv, &l->sv) | qa_ggml_upload_w(g->files, G->so, &l->so) | up_f32(G->sq_norm, l->sq_norm) |
+               up_f32(G->sk_norm, l->sk_norm) | qa_ggml_upload_w(g->files, G->cq, &l->cq) | qa_ggml_upload_w(g->files, G->ck, &l->ck) |
+               qa_ggml_upload_w(g->files, G->cv, &l->cv) | qa_ggml_upload_w(g->files, G->co, &l->co) | up_f32(G->cq_norm, l->cq_norm) |
+               up_f32(G->ck_norm, l->ck_norm) | qa_ggml_upload_w(g->files, G->gate, &l->gate) |
+               qa_ggml_upload_w(g->files, G->up, &l->up) | qa_ggml_upload_w(g->files, G->down, &l->down);
     }
     if (bad) { qa_log("ggml: weight upload failed\n"); co_gpu_free(m); return -1; }
 

@@ -12,6 +12,7 @@
 #define _GNU_SOURCE   /* dladdr */
 #include "qwen_asr_ggml.h"
 #include "qwen_asr_kernels.h"
+#include "qwen_asr_safetensors.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -42,6 +43,7 @@ typedef struct {
     struct ggml_context *probe_ctx;
     struct ggml_cgraph *probe;      /* empty graph, see compute() */
 
+    qa_ggml_files_t *files;
     struct ggml_context *wctx;
     ggml_backend_buffer_t wbuf;
     struct ggml_tensor *tok_emb;    /* [dim, vocab] f16, tied lm_head */
@@ -145,14 +147,92 @@ static int upload_q8(struct ggml_tensor *t, const qwen_q8_t *w, int first_row, i
     return 0;
 }
 
-struct ggml_tensor *qa_ggml_new_w(struct ggml_context *c, const qwen_w_t *w) {
-    return ggml_new_tensor_2d(c, qwen_q8_set(&w->q) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, w->in, w->out);
+struct qa_ggml_files {
+    multi_safetensors_t *ms;
+    ggml_backend_buffer_t buf[SAFETENSORS_MAX_SHARDS];   /* a file used in place, or NULL */
+    size_t in_place;
+};
+
+qa_ggml_files_t *qa_ggml_files_new(ggml_backend_t dev, void *safetensors) {
+    qa_ggml_files_t *f = (qa_ggml_files_t *)calloc(1, sizeof(*f));
+    if (!f) return NULL;
+    f->ms = (multi_safetensors_t *)safetensors;
+    ggml_backend_dev_t d = ggml_backend_get_device(dev);
+    struct ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(d, &props);
+    const char *copy = getenv("QUICKASR_GPU_COPY");
+    if (!f->ms || !props.caps.buffer_from_host_ptr || (copy && copy[0] == '1')) return f;
+    for (int i = 0; i < f->ms->num_shards; i++) {
+        safetensors_file_t *sf = f->ms->shards[i];
+        size_t biggest = 0;
+        for (int k = 0; k < sf->num_tensors; k++) {
+            const safetensor_t *t = &sf->tensors[k];
+            if (t->dtype == DTYPE_Q8_0 && t->ptr && t->data_size > biggest) biggest = t->data_size;
+        }
+        if (biggest) f->buf[i] = ggml_backend_dev_buffer_from_host_ptr(d, sf->data, sf->file_size, biggest);
+    }
+    return f;
 }
 
-int qa_ggml_upload_w(struct ggml_tensor *t, const qwen_w_t *w) {
+void qa_ggml_files_free(qa_ggml_files_t *f) {
+    if (!f) return;
+    if (qwen_verbose >= 2 && f->in_place)
+        qa_log("ggml: %.0f MB of weights used in place\n", f->in_place / 1048576.0);
+    for (int i = 0; i < SAFETENSORS_MAX_SHARDS; i++)
+        if (f->buf[i]) ggml_backend_buffer_free(f->buf[i]);
+    free(f);
+}
+
+/* The file [p, p + n) lies in, or -1 */
+static int files_shard(const qa_ggml_files_t *f, const void *p, size_t n) {
+    for (int i = 0; f && f->ms && p && i < f->ms->num_shards; i++) {
+        const char *base = (const char *)f->ms->shards[i]->data;
+        size_t size = f->ms->shards[i]->file_size;
+        if (base && (const char *)p >= base && (size_t)((const char *)p - base) <= size &&
+            n <= size - (size_t)((const char *)p - base))
+            return i;
+    }
+    return -1;
+}
+
+/* Copied to the device: the file pages are not needed any more, unless the
+ * file is used in place too (its mapping then backs a device buffer). */
+static void files_drop(qa_ggml_files_t *f, const void *p, size_t n) {
+    int s = files_shard(f, p, n);
+    if (s >= 0 && !f->buf[s]) multi_safetensors_drop(f->ms, p, n);
+}
+
+static void files_drop_q8(qa_ggml_files_t *f, const qwen_q8_t *q) {
+    size_t nb = (size_t)q->cols / QWEN_Q8_BLOCK;
+    if (q->blk && !q->blk2) files_drop(f, q->blk, (size_t)q->rows * nb * QWEN_Q80_BLOCK_BYTES);
+    if (q->qs) files_drop(f, q->qs, (size_t)q->rows * q->cols);
+    if (q->d) files_drop(f, q->d, (size_t)q->rows * nb * sizeof(float));
+}
+
+struct ggml_tensor *qa_ggml_new_w(qa_ggml_files_t *f, struct ggml_context *c, const qwen_w_t *w) {
+    int q8 = qwen_q8_set(&w->q);
+    struct ggml_tensor *t = ggml_new_tensor_2d(c, q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, w->in, w->out);
+    if (t && q8 && w->q.blk && !w->q.blk2 && w->q.rows == w->out) {
+        int s = files_shard(f, w->q.blk, ggml_nbytes(t));
+        if (s >= 0 && f->buf[s] &&
+            ggml_backend_tensor_alloc(f->buf[s], t, (void *)w->q.blk) == GGML_STATUS_SUCCESS)
+            f->in_place += ggml_nbytes(t);
+    }
+    return t;
+}
+
+int qa_ggml_upload_w(qa_ggml_files_t *f, struct ggml_tensor *t, const qwen_w_t *w) {
     if (t->ne[0] != w->in || t->ne[1] != w->out) return -1;
-    if (qwen_q8_set(&w->q)) return t->type == GGML_TYPE_Q8_0 ? upload_q8(t, &w->q, 0, 1) : -1;
-    return t->type == GGML_TYPE_F16 && w->h ? upload_bf16(t, w->h) : -1;
+    if (qwen_q8_set(&w->q)) {
+        if (t->type != GGML_TYPE_Q8_0) return -1;
+        if (t->data == (const void *)w->q.blk) return 0;   /* used in place */
+        if (upload_q8(t, &w->q, 0, 1)) return -1;
+        files_drop_q8(f, &w->q);
+        return 0;
+    }
+    if (t->type != GGML_TYPE_F16 || !w->h || upload_bf16(t, w->h)) return -1;
+    files_drop(f, w->h, (size_t)w->in * w->out * sizeof(uint16_t));
+    return 0;
 }
 
 static int kv_alloc(gdec_t *g, const qwen_config_t *cfg, int kv_max) {
@@ -361,6 +441,8 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     int inter = cfg->dec_intermediate;
     int hd = cfg->dec_head_dim;
 
+    g->files = qa_ggml_files_new(g->dev, ctx->safetensors);
+    if (!g->files) { free(g); return -1; }
     struct ggml_init_params p = { (size_t)(16 * cfg->dec_layers + 4) * ggml_tensor_overhead(), NULL, true };
     g->wctx = ggml_init(p);
     struct ggml_context *c = g->wctx;
@@ -369,15 +451,19 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     for (int i = 0; i < cfg->dec_layers; i++) {
         gdec_layer_t *L = &g->layers[i];
         const qwen_dec_layer_t *l = &dec->layers[i];
-        L->wq = qa_ggml_new_w(c, &l->wq);
-        L->wk = qa_ggml_new_w(c, &l->wk);
-        L->wv = qa_ggml_new_w(c, &l->wv);
-        L->wo = qa_ggml_new_w(c, &l->wo);
+        L->wq = qa_ggml_new_w(g->files, c, &l->wq);
+        L->wk = qa_ggml_new_w(g->files, c, &l->wk);
+        L->wv = qa_ggml_new_w(g->files, c, &l->wv);
+        L->wo = qa_ggml_new_w(g->files, c, &l->wo);
         /* q8-1 files hold gate and up fused, rows interleaved */
-        enum ggml_type gt = l->gate_up.q.qs ? GGML_TYPE_Q8_0 : qwen_q8_set(&l->gate.q) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-        L->gate = ggml_new_tensor_2d(c, gt, dim, inter);
-        L->up = ggml_new_tensor_2d(c, gt, dim, inter);
-        L->down = qa_ggml_new_w(c, &l->down);
+        if (l->gate_up.q.qs) {
+            L->gate = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, dim, inter);
+            L->up = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, dim, inter);
+        } else {
+            L->gate = qa_ggml_new_w(g->files, c, &l->gate);
+            L->up = qa_ggml_new_w(g->files, c, &l->up);
+        }
+        L->down = qa_ggml_new_w(g->files, c, &l->down);
         L->q_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, hd);
         L->k_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, hd);
         L->in_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, dim);
@@ -391,13 +477,14 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     for (int i = 0; i < cfg->dec_layers && !bad; i++) {
         qwen_dec_layer_t *l = &dec->layers[i];
         gdec_layer_t *L = &g->layers[i];
-        bad |= qa_ggml_upload_w(L->wq, &l->wq) | qa_ggml_upload_w(L->wk, &l->wk) |
-               qa_ggml_upload_w(L->wv, &l->wv) | qa_ggml_upload_w(L->wo, &l->wo) |
-               qa_ggml_upload_w(L->down, &l->down);
-        if (l->gate_up.q.qs)
+        bad |= qa_ggml_upload_w(g->files, L->wq, &l->wq) | qa_ggml_upload_w(g->files, L->wk, &l->wk) |
+               qa_ggml_upload_w(g->files, L->wv, &l->wv) | qa_ggml_upload_w(g->files, L->wo, &l->wo) |
+               qa_ggml_upload_w(g->files, L->down, &l->down);
+        if (l->gate_up.q.qs) {
             bad |= upload_q8(L->gate, &l->gate_up.q, 0, 2) | upload_q8(L->up, &l->gate_up.q, 1, 2);
-        else
-            bad |= qa_ggml_upload_w(L->gate, &l->gate) | qa_ggml_upload_w(L->up, &l->up);
+            if (!bad) files_drop_q8(g->files, &l->gate_up.q);
+        } else
+            bad |= qa_ggml_upload_w(g->files, L->gate, &l->gate) | qa_ggml_upload_w(g->files, L->up, &l->up);
         ggml_backend_tensor_set(L->q_norm, l->q_norm_weight, 0, (size_t)hd * sizeof(float));
         ggml_backend_tensor_set(L->k_norm, l->k_norm_weight, 0, (size_t)hd * sizeof(float));
         ggml_backend_tensor_set(L->in_norm, l->input_norm, 0, (size_t)dim * sizeof(float));
@@ -453,6 +540,7 @@ void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
     ggml_free(g->wctx);
     if (g->ebuf) ggml_backend_buffer_free(g->ebuf);
     if (g->ectx) ggml_free(g->ectx);
+    qa_ggml_files_free(g->files);
     ggml_backend_free(g->cpu);
     ggml_backend_free(g->dev);
     free(g->meta);
@@ -635,20 +723,20 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
     g->c1b = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, 1, ch, 1);
     g->c2b = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, 1, ch, 1);
     g->c3b = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, 1, ch, 1);
-    g->conv_out = qa_ggml_new_w(c, &enc->conv_out);
+    g->conv_out = qa_ggml_new_w(g->files, c, &enc->conv_out);
     g->ln_post_w = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
     g->ln_post_b = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
-    g->p1w = qa_ggml_new_w(c, &enc->proj1);
+    g->p1w = qa_ggml_new_w(g->files, c, &enc->proj1);
     g->p1b = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
-    g->p2w = qa_ggml_new_w(c, &enc->proj2);
+    g->p2w = qa_ggml_new_w(g->files, c, &enc->proj2);
     g->p2b = ggml_new_tensor_1d(c, GGML_TYPE_F32, od);
     for (int i = 0; i < cfg->enc_layers; i++) {
-        g->enc[i].wq = qa_ggml_new_w(c, &enc->layers[i].wq);
-        g->enc[i].wk = qa_ggml_new_w(c, &enc->layers[i].wk);
-        g->enc[i].wv = qa_ggml_new_w(c, &enc->layers[i].wv);
-        g->enc[i].wo = qa_ggml_new_w(c, &enc->layers[i].wo);
-        g->enc[i].fc1 = qa_ggml_new_w(c, &enc->layers[i].fc1);
-        g->enc[i].fc2 = qa_ggml_new_w(c, &enc->layers[i].fc2);
+        g->enc[i].wq = qa_ggml_new_w(g->files, c, &enc->layers[i].wq);
+        g->enc[i].wk = qa_ggml_new_w(g->files, c, &enc->layers[i].wk);
+        g->enc[i].wv = qa_ggml_new_w(g->files, c, &enc->layers[i].wv);
+        g->enc[i].wo = qa_ggml_new_w(g->files, c, &enc->layers[i].wo);
+        g->enc[i].fc1 = qa_ggml_new_w(g->files, c, &enc->layers[i].fc1);
+        g->enc[i].fc2 = qa_ggml_new_w(g->files, c, &enc->layers[i].fc2);
         g->enc[i].bq = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
         g->enc[i].bk = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
         g->enc[i].bv = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
@@ -664,8 +752,8 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
     if (!g->ebuf) return -1;
 
     int bad = upload_f32_as_f16(g->c1w, enc->conv1_weight) | upload_f32_as_f16(g->c2w, enc->conv2_weight) |
-              upload_f32_as_f16(g->c3w, enc->conv3_weight) | qa_ggml_upload_w(g->conv_out, &enc->conv_out) |
-              qa_ggml_upload_w(g->p1w, &enc->proj1) | qa_ggml_upload_w(g->p2w, &enc->proj2);
+              upload_f32_as_f16(g->c3w, enc->conv3_weight) | qa_ggml_upload_w(g->files, g->conv_out, &enc->conv_out) |
+              qa_ggml_upload_w(g->files, g->p1w, &enc->proj1) | qa_ggml_upload_w(g->files, g->p2w, &enc->proj2);
     upload_f32(g->c1b, enc->conv1_bias);
     upload_f32(g->c2b, enc->conv2_bias);
     upload_f32(g->c3b, enc->conv3_bias);
@@ -675,9 +763,9 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
     upload_f32(g->p2b, enc->proj2_bias);
     for (int i = 0; i < cfg->enc_layers && !bad; i++) {
         qwen_enc_layer_t *l = &enc->layers[i];
-        bad |= qa_ggml_upload_w(g->enc[i].wq, &l->wq) | qa_ggml_upload_w(g->enc[i].wk, &l->wk) |
-               qa_ggml_upload_w(g->enc[i].wv, &l->wv) | qa_ggml_upload_w(g->enc[i].wo, &l->wo) |
-               qa_ggml_upload_w(g->enc[i].fc1, &l->fc1) | qa_ggml_upload_w(g->enc[i].fc2, &l->fc2);
+        bad |= qa_ggml_upload_w(g->files, g->enc[i].wq, &l->wq) | qa_ggml_upload_w(g->files, g->enc[i].wk, &l->wk) |
+               qa_ggml_upload_w(g->files, g->enc[i].wv, &l->wv) | qa_ggml_upload_w(g->files, g->enc[i].wo, &l->wo) |
+               qa_ggml_upload_w(g->files, g->enc[i].fc1, &l->fc1) | qa_ggml_upload_w(g->files, g->enc[i].fc2, &l->fc2);
         upload_f32(g->enc[i].bq, l->wq_bias);
         upload_f32(g->enc[i].bk, l->wk_bias);
         upload_f32(g->enc[i].bv, l->wv_bias);

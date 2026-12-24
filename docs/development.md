@@ -203,4 +203,5 @@ Debug/env switch:
 - `QWEN_STREAM_NO_GATE_RESET=1` keeps the speech gate but without the pause reset after two skipped steps (debug/A-B only)
 - `QUICKASR_ENC_F32=1` keeps f32 copies of the encoder weights for a CPU encoder instead of converting them in every call (a little faster, more memory)
 - `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
+- `QUICKASR_GPU_COPY=1` copies every weight to the GPU; by default Metal uses the Q8_0 matrices of a GGUF file straight from its mapping (debug/A-B only; output is identical either way)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a draft (debug/regression only; output is identical either way)

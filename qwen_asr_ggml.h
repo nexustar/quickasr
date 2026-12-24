@@ -41,12 +41,22 @@ const float *qwen_ggml_logits(qwen_ctx_t *ctx, int row);
 /* Encoder on the same device; qwen_ggml_encoder_forward mirrors
  * qwen_encoder_forward (returns malloc'd [seq, output_dim] or NULL). */
 int qwen_ggml_encoder_init(qwen_ctx_t *ctx);
-/* A weight's device tensor [ne0 = in, ne1 = out]: Q8_0 for int8 weights, else
- * F16; and its upload. 0 on success. */
+/* The weights' way from the mapped model files (multi_safetensors_t) to the
+ * device. Where it can use host memory in place (Metal on Apple silicon), a
+ * Q8_0 matrix of a GGUF file is used straight from the mapping; the rest is
+ * copied, and the file pages it came from are dropped from memory. Off with
+ * QUICKASR_GPU_COPY=1, which copies everything. */
+typedef struct qa_ggml_files qa_ggml_files_t;
+struct ggml_backend;
 struct ggml_context;
 struct ggml_tensor;
-struct ggml_tensor *qa_ggml_new_w(struct ggml_context *c, const qwen_w_t *w);
-int qa_ggml_upload_w(struct ggml_tensor *t, const qwen_w_t *w);
+qa_ggml_files_t *qa_ggml_files_new(struct ggml_backend *dev, void *safetensors);
+void qa_ggml_files_free(qa_ggml_files_t *f);
+/* A weight's device tensor [ne0 = in, ne1 = out]: Q8_0 for int8 weights, else
+ * F16. Call before allocating the context's other tensors: one used in place
+ * already has its memory. Then its upload, 0 on success. */
+struct ggml_tensor *qa_ggml_new_w(qa_ggml_files_t *f, struct ggml_context *c, const qwen_w_t *w);
+int qa_ggml_upload_w(qa_ggml_files_t *f, struct ggml_tensor *t, const qwen_w_t *w);
 float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len);
 #endif
 

@@ -1393,7 +1393,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     m->no_repeat_ngram = nr && *nr ? atoi(nr) : 6;
     if (qwen_device && strcasecmp(qwen_device, "cpu") != 0) {
 #ifdef USE_GGML
-        int rc = co_gpu_init(m);
+        int rc = co_gpu_init(m, ms);
         if (rc == -2) { cohere_free(m); return NULL; }
         if (rc != 0) qa_log("qa_load: no usable GPU, running on the CPU\n");
 #else

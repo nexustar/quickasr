@@ -57,7 +57,43 @@ static void unmap_file(void *data, size_t size) {
     (void)size;
     UnmapViewOfFile(data);
 }
+
+static void drop_range(void *base, size_t off, size_t n) {
+    /* Unlocking pages that are not locked takes them out of the working set */
+    VirtualUnlock((char *)base + off, n);
+}
+
+static size_t page_size(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize;
+}
 #else
+#if !defined(__linux__)
+#include <pthread.h>
+/* madvise does not take clean file pages out of a process here (macOS), but
+ * mapping a range of the file afresh over itself does; for that, a mapping
+ * keeps its file open. */
+#define KEPT_FDS 64
+static struct { void *data; int fd; } kept_fd[KEPT_FDS];
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void keep_fd(void *data, int fd) {
+    pthread_mutex_lock(&kept_lock);
+    for (int i = 0; i < KEPT_FDS && fd >= 0; i++)
+        if (!kept_fd[i].data) { kept_fd[i].data = data; kept_fd[i].fd = fd; fd = -1; }
+    pthread_mutex_unlock(&kept_lock);
+    if (fd >= 0) close(fd);
+}
+
+static void forget_fd(void *data) {
+    pthread_mutex_lock(&kept_lock);
+    for (int i = 0; i < KEPT_FDS; i++)
+        if (kept_fd[i].data == data) { close(kept_fd[i].fd); kept_fd[i].data = NULL; }
+    pthread_mutex_unlock(&kept_lock);
+}
+#endif
+
 static void *map_file(const char *path, size_t *out_size) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
@@ -70,16 +106,53 @@ static void *map_file(const char *path, size_t *out_size) {
         free(buf);
     }
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) { close(fd); return NULL; }
+#ifdef __linux__
     close(fd);
-    if (data == MAP_FAILED) return NULL;
+#else
+    keep_fd(data, fd);
+#endif
     *out_size = size;
     return data;
 }
 
 static void unmap_file(void *data, size_t size) {
+#ifndef __linux__
+    forget_fd(data);
+#endif
     munmap(data, size);
 }
+
+static void drop_range(void *base, size_t off, size_t n) {
+#ifdef __linux__
+    madvise((char *)base + off, n, MADV_DONTNEED);
+#else
+    pthread_mutex_lock(&kept_lock);
+    for (int i = 0; i < KEPT_FDS; i++) {
+        struct stat st;
+        if (kept_fd[i].data != base || fstat(kept_fd[i].fd, &st) != 0 || (size_t)st.st_size < off + n) continue;
+        mmap((char *)base + off, n, PROT_READ, MAP_PRIVATE | MAP_FIXED, kept_fd[i].fd, (off_t)off);
+        break;
+    }
+    pthread_mutex_unlock(&kept_lock);
 #endif
+}
+
+static size_t page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+#endif
+
+void multi_safetensors_drop(multi_safetensors_t *ms, const void *p, size_t n) {
+    for (int i = 0; ms && p && i < ms->num_shards; i++) {
+        safetensors_file_t *sf = ms->shards[i];
+        const char *base = (const char *)sf->data;
+        if (!base || (const char *)p < base) continue;
+        size_t off = (size_t)((const char *)p - base);
+        if (off > sf->file_size || n > sf->file_size - off) continue;
+        size_t pg = page_size(), a = (off + pg - 1) / pg * pg, b = (off + n) / pg * pg;
+        if (b > a) drop_range(sf->data, a, b - a);
+        return;
+    }
+}
 
 /* ========================================================================
  * Minimal JSON parser for safetensors header

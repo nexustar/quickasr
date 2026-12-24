@@ -70,6 +70,12 @@ void safetensors_close(safetensors_file_t *sf);
 multi_safetensors_t *multi_safetensors_open(const char *model_dir);
 void multi_safetensors_close(multi_safetensors_t *ms);
 
+/* Bytes [p, p + n) of a mapped model file are no longer needed in memory (the
+ * GPU has its own copy): let the OS take the whole pages among them out of the
+ * process. They are read from the file again if touched. Anything outside the
+ * mapped files is left alone. */
+void multi_safetensors_drop(multi_safetensors_t *ms, const void *p, size_t n);
+
 /* Find a tensor by name across all shards */
 const safetensor_t *multi_safetensors_find(const multi_safetensors_t *ms,
                                             const char *name,
