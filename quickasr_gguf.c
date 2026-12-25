@@ -1,12 +1,17 @@
 /*
  * quickasr_gguf.c - GGUF models in the llama.cpp layout
  *
- * A model directory holds two files, as llama.cpp converts them: the text
- * model (the decoder) and the mmproj (the audio encoder). Their tensors become
- * shards of a multi_safetensors_t under the original names, so the loaders do
- * not change; F32, F16, BF16 and Q8_0 tensors are supported. The files the
+ * A model is two files, as llama.cpp converts them: the text model (the
+ * decoder) and the mmproj (the audio encoder). Their tensors become shards of
+ * a multi_safetensors_t under the original names, so the loaders do not
+ * change; F32, F16, BF16 and Q8_0 tensors are supported. The files the
  * loaders read besides the weights (config.json, tokenizers) are rebuilt from
  * the metadata by qa_model_text().
+ *
+ * A directory may hold several of each (a whole repository with every
+ * precision): the largest usable model is taken, with the largest mmproj that
+ * fits it. A .gguf path names the model itself, and --mmproj or
+ * QUICKASR_MMPROJ the mmproj.
  */
 
 #include "quickasr_gguf.h"
@@ -16,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* ======================================================================== *
  * GGUF reader
@@ -237,46 +243,172 @@ static void pair_close(gpair_t *gp) {
     gp->text = gp->mm = NULL;
 }
 
-/* 1: no .gguf in dir, 0: opened, -1: error */
-static int pair_open(const char *dir, gpair_t *gp) {
+static char g_mmproj[4096];
+
+void qa_gguf_set_mmproj(const char *path) {
+    snprintf(g_mmproj, sizeof(g_mmproj), "%s", path ? path : "");
+}
+
+static int is_gguf_file(const char *p) {
+    size_t n = strlen(p);
+    struct stat st;
+    return n > 5 && strcmp(p + n - 5, ".gguf") == 0 && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int g_family(const gfile_t *g) {
+    if (g_str_is(g, "general.architecture", "qwen3vl")) return FAM_QWEN;
+    if (g_str_is(g, "general.architecture", "cohere_asr_v2")) return FAM_COHERE;
+    return FAM_NONE;
+}
+
+/* Why quickasr cannot use the file as a model or an mmproj, NULL if it can. */
+static const char *g_unusable(const gfile_t *g, char *buf, size_t cap) {
+    static const struct { uint32_t t; const char *name; } names[] = {
+        {2, "Q4_0"}, {3, "Q4_1"}, {6, "Q5_0"}, {7, "Q5_1"}, {9, "Q8_1"}, {10, "Q2_K"},
+        {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"}, {14, "Q6_K"}, {15, "Q8_K"}};
+    const char *type;
+    size_t len;
+    if (g_num(g, "split.count", 0) > 1) return "is one part of a split model";
+    if (!g->mmproj && g_str(g, "general.type", &type, &len) == 0 &&
+        !(len == 5 && memcmp(type, "model", 5) == 0)) {
+        snprintf(buf, cap, "is not a model (general.type %.*s)", (int)len, type);
+        return buf;
+    }
+    if (g->nt == 0) return "has no weights";
+    for (uint64_t i = 0; i < g->nt; i++) {
+        uint32_t t = g->ti[i].type;
+        if (t == GT_F32 || t == GT_F16 || t == GT_BF16 || t == GT_Q8_0) continue;
+        const char *name = NULL;
+        for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++)
+            if (names[k].t == t) name = names[k].name;
+        if (name) snprintf(buf, cap, "has %s weights (F32, F16, BF16 and Q8_0 are read)", name);
+        else snprintf(buf, cap, "has weights of type %u (F32, F16, BF16 and Q8_0 are read)", t);
+        return buf;
+    }
+    if (!g->mmproj && g_family(g) == FAM_NONE) return "is not a Qwen3-ASR or Cohere Transcribe model";
+    return NULL;
+}
+
+/* Whether mm is the audio encoder of the model text. */
+static int g_fits(const gfile_t *text, const gfile_t *mm) {
+    int fam = g_family(text);
+    double dim = g_num(text, fam == FAM_QWEN ? "qwen3vl.embedding_length" : "cohere_asr_v2.embedding_length", 0);
+    double proj = g_num(mm, "clip.audio.projection_dim", 0);
+    if (dim > 0 && proj > 0 && dim != proj) return 0;
+    const char *other = fam == FAM_QWEN ? "cohere_asr_v2" : "qwen3a";
+    return !g_str_is(mm, "clip.projector_type", other) && !g_str_is(mm, "clip.audio.projector_type", other);
+}
+
+#define PAIR_MAX_FILES 64
+
+typedef struct {
+    gfile_t *g;
+    char path[4096];
+    char why[96];       /* "": usable */
+} gcand_t;
+
+static int cand_order(const void *a, const void *b) {
+    const gcand_t *x = (const gcand_t *)a, *y = (const gcand_t *)b;
+    size_t sx = x->g ? x->g->size : 0, sy = y->g ? y->g->size : 0;
+    if (sx != sy) return sx > sy ? -1 : 1;      /* the largest first */
+    return strcmp(x->path, y->path);
+}
+
+static void cand_open(gcand_t *c, const char *path) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->path, sizeof(c->path), "%s", path);
+    c->g = g_open(path);
+    char buf[96];
+    const char *why = c->g ? g_unusable(c->g, buf, sizeof(buf)) : "cannot be read";
+    if (why) snprintf(c->why, sizeof(c->why), "%s", why);
+}
+
+/* The model and its mmproj for spec, a directory or a .gguf model file.
+ * 1: no GGUF model there, 0: opened, -1: error (logged). With notes, the
+ * files passed over are logged too. */
+static int pair_open(const char *spec, gpair_t *gp, int notes) {
     memset(gp, 0, sizeof(*gp));
+    char dir[4096];
+    const char *model = NULL;   /* the file name of a model given by path */
+    if (is_gguf_file(spec)) {
+        snprintf(dir, sizeof(dir), "%s", spec);
+        char *cut = strrchr(dir, '/');
+#ifdef _WIN32
+        char *cut2 = strrchr(dir, '\\');
+        if (cut2 && (!cut || cut2 > cut)) cut = cut2;
+#endif
+        if (cut) { model = spec + (cut - dir) + 1; *cut = '\0'; }
+        else { model = spec; snprintf(dir, sizeof(dir), "."); }
+    } else {
+        snprintf(dir, sizeof(dir), "%s", spec);
+    }
+    const char *mm_path = g_mmproj[0] ? g_mmproj : getenv("QUICKASR_MMPROJ");
+    if (mm_path && !*mm_path) mm_path = NULL;
+
     DIR *d = opendir(dir);
     if (!d) return 1;
+    gcand_t *c = (gcand_t *)calloc(PAIR_MAX_FILES + 1, sizeof(gcand_t));
+    if (!c) { closedir(d); return -1; }
+    int n = 0;
     struct dirent *e;
-    int found = 0, err = 0;
-    while ((e = readdir(d)) != NULL) {
-        size_t n = strlen(e->d_name);
-        if (e->d_name[0] == '.' || n < 6 || strcmp(e->d_name + n - 5, ".gguf") != 0) continue;
-        found++;
+    while ((e = readdir(d)) != NULL && n < PAIR_MAX_FILES) {
+        size_t len = strlen(e->d_name);
+        if (e->d_name[0] == '.' || len < 6 || strcmp(e->d_name + len - 5, ".gguf") != 0) continue;
+        if (model && strcmp(e->d_name, model) != 0 && mm_path) continue;   /* both are given */
         char path[4096];
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        gfile_t *g = g_open(path);
-        if (!g) { err = 1; continue; }
-        gfile_t **slot = g->mmproj ? &gp->mm : &gp->text;
-        if (*slot) {
-            qa_log("gguf: two %s files in %s: %s and %s\n", g->mmproj ? "mmproj" : "model", dir,
-                   (*slot)->path, g->path);
-            g_close(g);
-            err = 1;
-            continue;
+        cand_open(&c[n], path);
+        if (mm_path && c[n].g && c[n].g->mmproj) { g_close(c[n].g); continue; }   /* that one alone */
+        if (model && strcmp(e->d_name, model) == 0) {
+            if (c[n].g && c[n].g->mmproj && !c[n].why[0])
+                snprintf(c[n].why, sizeof(c[n].why), "is an mmproj file, not the model");
+        } else if (model && c[n].g && !c[n].g->mmproj && !c[n].why[0]) {
+            snprintf(c[n].why, sizeof(c[n].why), "is not the model asked for");
         }
-        *slot = g;
+        n++;
     }
     closedir(d);
-    if (!found) return 1;
-    if (!err && (!gp->text || !gp->mm)) {
-        qa_log("gguf: %s needs the model and its mmproj file\n", dir);
-        err = 1;
+    if (n == 0) { free(c); return 1; }
+    qsort(c, (size_t)n, sizeof(gcand_t), cand_order);
+    if (mm_path) {
+        cand_open(&c[n], mm_path);
+        if (c[n].g && !c[n].g->mmproj && !c[n].why[0])
+            snprintf(c[n].why, sizeof(c[n].why), "is not an mmproj file");
+        n++;
     }
-    if (!err) {
-        if (g_str_is(gp->text, "general.architecture", "qwen3vl")) gp->fam = FAM_QWEN;
-        else if (g_str_is(gp->text, "general.architecture", "cohere_asr_v2")) gp->fam = FAM_COHERE;
-        else {
-            qa_log("gguf: %s is not a Qwen3-ASR or Cohere Transcribe model\n", gp->text->path);
-            err = 1;
+
+    /* the largest usable model that has an mmproj, with its largest one */
+    int ti = -1, mi = -1, models = 0;
+    for (int i = 0; i < n && ti < 0; i++) {
+        if (!c[i].g || c[i].g->mmproj || c[i].why[0]) continue;
+        models++;
+        for (int j = 0; j < n; j++) {
+            if (!c[j].g || !c[j].g->mmproj || c[j].why[0] || !g_fits(c[i].g, c[j].g)) continue;
+            ti = i;
+            mi = j;
+            break;
         }
     }
-    if (err) { pair_close(gp); return -1; }
+    int err = ti < 0;
+    if (err) {
+        if (models) qa_log("gguf: %s has no mmproj file that fits its model\n", dir);
+        else qa_log("gguf: %s has no model file quickasr can use\n", dir);
+    }
+    for (int i = 0; i < n; i++) {
+        if (i == ti || i == mi || !(err || notes)) continue;
+        const char *why = c[i].why[0] ? c[i].why : !err ? "is not used"
+                        : !c[i].g->mmproj ? "has no mmproj that fits"
+                        : models ? "does not fit the model" : NULL;
+        if (why) qa_log("gguf: %s %s\n", c[i].path, why);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!err && i == ti) gp->text = c[i].g;
+        else if (!err && i == mi) gp->mm = c[i].g;
+        else g_close(c[i].g);
+    }
+    free(c);
+    if (err) return -1;
+    gp->fam = g_family(gp->text);
     return 0;
 }
 
@@ -552,7 +684,7 @@ bad:
 
 int qa_gguf_open(const char *model_dir, multi_safetensors_t *ms) {
     gpair_t gp;
-    int r = pair_open(model_dir, &gp);
+    int r = pair_open(model_dir, &gp, qwen_verbose >= 1);
     if (r != 0) return r;
     owner_t *ow = (owner_t *)calloc(1, sizeof(*ow));
     ms->gguf = ow;
@@ -739,7 +871,7 @@ char *qa_model_text(const char *model_dir, const char *rel, size_t *len) {
         return s;
     }
     gpair_t gp;
-    if (pair_open(model_dir, &gp) != 0) return NULL;
+    if (pair_open(model_dir, &gp, 0) != 0) return NULL;
     sbuf_t b = {0};
     int r = gp.fam == FAM_QWEN ? qwen_file(&b, &gp, rel) : cohere_file(&b, &gp, rel);
     pair_close(&gp);

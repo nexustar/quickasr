@@ -281,8 +281,8 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
     if (p.enc_window_sec < 1.0f || p.enc_window_sec > 8.0f)
         return fail(QUICKASR_ERR_INVALID, "enc_window_sec must be in [1, 8], got %g", p.enc_window_sec);
     struct stat st;
-    if (stat(model_dir, &st) != 0 || !S_ISDIR(st.st_mode))
-        return fail(QUICKASR_ERR_INVALID, "no model directory %s", model_dir);
+    if (stat(model_dir, &st) != 0 || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)))
+        return fail(QUICKASR_ERR_INVALID, "no model directory or .gguf file %s", model_dir);
 
     quickasr_model *m = (quickasr_model *)calloc(1, sizeof(*m));
     const char *dev = nonempty(p.device);

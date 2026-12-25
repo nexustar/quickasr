@@ -9,6 +9,7 @@
 #include "qwen_asr_audio.h"
 #include "qwen_asr_kernels.h"
 #include "quickasr_models.h"
+#include "quickasr_gguf.h"
 #include "quickasr_proc.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -128,8 +129,13 @@ static void usage(const char *prog) {
     fprintf(o, "  -m <model>    A model name, downloaded on first use: 0.6b (default), 1.7b\n");
     fprintf(o, "                (int8 copies), 0.6b-bf16, 1.7b-bf16 (original weights), cohere-nano,\n");
     fprintf(o, "                cohere (Cohere Transcribe 2); small = 0.6b, large = 1.7b. Or a model\n");
-    fprintf(o, "                directory. Default: $QUICKASR_MODEL, else 0.6b (quickasr models)\n");
-    fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json)\n");
+    fprintf(o, "                directory or .gguf file. Default: $QUICKASR_MODEL, else 0.6b\n");
+    fprintf(o, "                (quickasr models)\n");
+    fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json),\n");
+    fprintf(o, "                or with a GGUF model and its mmproj file: of several, the largest\n");
+    fprintf(o, "                that quickasr reads. Or the .gguf file of the model itself\n");
+    fprintf(o, "  --mmproj <f>  The mmproj file of a GGUF model (default: $QUICKASR_MMPROJ, else the\n");
+    fprintf(o, "                largest one beside the model that fits it)\n");
     fprintf(o, "\nOptions:\n");
     fprintf(o, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
     fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1\n");
@@ -172,8 +178,9 @@ static void usage(const char *prog) {
     fprintf(o, "  --silent      No status output (only final transcription on stdout)\n");
     fprintf(o, "                 with -i + --stream, uses non-interactive final refinement\n");
     fprintf(o, "  -h            Short help; --help-all: this list\n");
-    fprintf(o, "\nEnvironment: QUICKASR_MODEL (default -m), QUICKASR_CACHE (where models are\n");
-    fprintf(o, "downloaded), HF_ENDPOINT (a Hugging Face mirror, e.g. https://hf-mirror.com)\n");
+    fprintf(o, "\nEnvironment: QUICKASR_MODEL (default -m), QUICKASR_MMPROJ (default --mmproj),\n");
+    fprintf(o, "QUICKASR_CACHE (where models are downloaded), HF_ENDPOINT (a Hugging Face mirror,\n");
+    fprintf(o, "e.g. https://hf-mirror.com)\n");
 }
 
 /* quickasr download [model...] [--silent] */
@@ -283,6 +290,8 @@ int main(int argc, char **argv) {
             model_dir = argv[++i];
         } else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) {
             model_spec = argv[++i];
+        } else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) {
+            qa_gguf_set_mmproj(argv[++i]);
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
             if (input_wav) {
                 fprintf(stderr, "Error: one input file at a time (got %s and %s)\n", input_wav, argv[i + 1]);

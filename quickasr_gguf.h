@@ -14,9 +14,12 @@
 #include "qwen_asr_safetensors.h"
 #include "qwen_asr_kernels.h"
 
-/* Open the .gguf files of model_dir as the shards of ms.
- * 1: no .gguf there, 0: opened, -1: error (logged). */
+/* Open the model and the mmproj of model_dir as the shards of ms. model_dir is a
+ * directory, where the largest files quickasr can use are taken, or the .gguf
+ * file of the model. 1: no .gguf there, 0: opened, -1: error (logged). */
 int qa_gguf_open(const char *model_dir, multi_safetensors_t *ms);
+/* The mmproj file to use (NULL: $QUICKASR_MMPROJ, else the one beside the model). */
+void qa_gguf_set_mmproj(const char *path);
 void qa_gguf_free(void *owner);
 /* a zeroed buffer freed with the owner; NULL on failure */
 void *qa_gguf_alloc(void *owner, size_t bytes);

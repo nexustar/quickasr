@@ -291,13 +291,14 @@ static int download(const model_t *m, const char *dir, int verbose) {
 int qa_model_dir(const char *spec, int dl, int verbose, char *out, size_t cap) {
     if (!spec || !*spec) spec = getenv("QUICKASR_MODEL");
     if (!spec || !*spec) spec = QA_DEFAULT_MODEL;
-    if (is_dir(spec)) {
+    size_t sl = strlen(spec);
+    if (is_dir(spec) || (sl > 5 && strcmp(spec + sl - 5, ".gguf") == 0 && is_file(spec))) {
         if (snprintf(out, cap, "%s", spec) >= (int)cap) return -1;
         return 0;
     }
     const model_t *m = find_model(spec);
     if (!m) {
-        qa_log("Unknown model \"%s\": not a directory, nor one of %s\n", spec, qa_model_names());
+        qa_log("Unknown model \"%s\": not a directory or .gguf file, nor one of %s\n", spec, qa_model_names());
         return -1;
     }
     char root[4096];

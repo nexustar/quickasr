@@ -140,7 +140,8 @@ typedef struct {
 QUICKASR_API void quickasr_model_params_init(quickasr_model_params *p, size_t struct_size);
 
 /* Load a model directory (Qwen3-ASR 0.6B / 1.7B, their int8 copies, or
- * Cohere Transcribe 2). params may be NULL for the defaults. */
+ * Cohere Transcribe 2), or the .gguf file of a model, whose mmproj file is
+ * $QUICKASR_MMPROJ or beside it. params may be NULL for the defaults. */
 QUICKASR_API int quickasr_model_load(const char *model_dir, const quickasr_model_params *params,
                                      quickasr_model **out_model);
 
