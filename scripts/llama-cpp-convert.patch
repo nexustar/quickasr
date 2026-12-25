@@ -1,0 +1,76 @@
+diff --git a/conversion/cohere_asr.py b/conversion/cohere_asr.py
+index 332eb55..7a97e8f 100644
+--- a/conversion/cohere_asr.py
++++ b/conversion/cohere_asr.py
+@@ -121,6 +121,23 @@ class CohereAsrV2AudioModel(MmprojModel):
+         self.gguf_writer.add_audio_attention_layernorm_eps(enc["rms_norm_eps"])
+         self.gguf_writer.add_audio_subsampling_factor(enc["subsampling_factor"])
+         self.gguf_writer.add_audio_conv_kernel_size(enc["conv_kernel_size"])
++        # the word timestamp (CTC) head and its tokenizer
++        al = self.global_config.get("alignment_head_config")
++        tok_path = self.dir_model / "alignment_tokenizer" / "tokenizer.json"
++        if al is not None and tok_path.is_file():
++            self.gguf_writer.add_uint32("clip.audio.ctc.layer", al["word_timestamp_layer"])
++            self.gguf_writer.add_uint32("clip.audio.ctc.boundary_layer", al["word_boundary_layer"])
++            with open(tok_path, encoding="utf-8") as f:
++                tok = json.load(f)
++            vocab = dict(tok["model"]["vocab"])
++            for t in tok.get("added_tokens", []):
++                vocab.setdefault(t["content"], t["id"])
++            pieces = [""] * (max(vocab.values()) + 1)
++            for piece, i in vocab.items():
++                pieces[i] = piece
++            merges = [m if isinstance(m, str) else " ".join(m) for m in tok["model"]["merges"]]
++            self.gguf_writer.add_array("clip.audio.ctc.tokens", pieces)
++            self.gguf_writer.add_array("clip.audio.ctc.merges", merges)
+ 
+     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+         # the checkpoint stores fb and window in bf16, the reference recomputes them in f32
+@@ -133,6 +150,8 @@ class CohereAsrV2AudioModel(MmprojModel):
+         yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_WINDOW, suffix=""), torch.hann_window(fe["win_length"], periodic=False)
+ 
+     def tensor_force_quant(self, name, new_name, bid, n_dims):
++        if new_name.startswith("a.ctc."):
++            return gguf.GGMLQuantizationType.BF16 if n_dims >= 2 and not new_name.endswith(".bias") else gguf.GGMLQuantizationType.F32
+         if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
+             return gguf.GGMLQuantizationType.F32
+         return super().tensor_force_quant(name, new_name, bid, n_dims)
+@@ -143,11 +162,20 @@ class CohereAsrV2AudioModel(MmprojModel):
+         # the decoder goes to the text model, aux_ctc is the word timestamp head (not supported)
+         if name == "transf_decoder._decoder.encoder_bridge.weight":
+             return name, gen
++        if name.startswith("aux_ctc."):
++            return name, gen
+         if not name.startswith("encoder.") or name.endswith(".num_batches_tracked"):
+             return None
+         return name, gen
+ 
+     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name.startswith("aux_ctc.heads."):
++            part = name.split(".net.1.", 1)[1]
++            yield f"a.ctc.out.{part}", data_torch.squeeze(-1) if part == "weight" else data_torch
++            return
++        if name.startswith("aux_ctc.boundary_head."):
++            yield "a.ctc.boundary." + name[len("aux_ctc.boundary_head."):], data_torch
++            return
+         # fold running_mean, running_var and eps into weight and bias
+         if ".conv.batch_norm." in name:
+             assert bid is not None
+diff --git a/conversion/qwen3vl.py b/conversion/qwen3vl.py
+index ecffdae..731b43f 100644
+--- a/conversion/qwen3vl.py
++++ b/conversion/qwen3vl.py
+@@ -386,6 +386,13 @@ class Qwen3OmniMoeTextModel(Qwen3VLMoeTextModel):
+ class Qwen3ASRTextModel(Qwen3VLTextModel):
+     model_arch = gguf.MODEL_ARCH.QWEN3VL
+ 
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        # the checkpoint stores lm_head although it is tied to embed_tokens (same bytes);
++        # without output.weight the loader uses token_embd
++        if name.startswith("lm_head."):
++            return
++        yield from super().modify_tensors(data_torch, name, bid)
++
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         self.gguf_writer.add_num_deepstack_layers(0)

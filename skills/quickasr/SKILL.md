@@ -26,7 +26,7 @@ rather than taking all of it into context.
     default detects it.
   - `-m 1.7b`: more accurate (2.8 GB download, about half as fast). Use it for noisy
     or accented audio, or when the 0.6b transcript looks wrong.
-  - `-m cohere-nano` (0.9 GB): much better on Japanese, several times faster, and splits
+  - `-m cohere-nano` (0.5 GB): much better on Japanese, several times faster, and splits
     long recordings by itself; only ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi,
     zh, and no `--prompt`.
   - `-S 30`: for recordings over about 10 minutes, which are otherwise slow and

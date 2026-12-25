@@ -33,7 +33,7 @@ static float *load_f32(multi_safetensors_t *ms, const char *name) {
     return safetensors_get_f32(sf, t);
 }
 
-/* A `quickasr quantize` weight: "<base>.q8" (I8) + "<base>.q8d" (F32 block scales). */
+/* A q8-1 weight: "<base>.q8" (I8) + "<base>.q8d" (F32 block scales). */
 static int load_q8(multi_safetensors_t *ms, const char *base, int rows, int cols, qwen_q8_t *w) {
     char name[512];
     safetensors_file_t *sf = NULL;
@@ -83,7 +83,7 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
     int kv_dim = cfg->dec_kv_heads * cfg->dec_head_dim;
     int inter = cfg->dec_intermediate;
 
-    /* Models from `quickasr quantize` hold int8 weights instead of the bf16 ones */
+    /* q8-1 models (earlier releases) hold int8 weights instead of the bf16 ones */
     safetensors_file_t *q8_sf = NULL;
     snprintf(name, sizeof(name), "%slayers.0.self_attn.q_proj.q8", pfx);
     int q8 = multi_safetensors_find(ms, name, &q8_sf) != NULL;

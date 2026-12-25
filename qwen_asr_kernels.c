@@ -903,31 +903,6 @@ static void q8_quantize_f32(int8_t *q, float *d, const float *v, int n) {
     }
 }
 
-typedef struct {
-    int8_t *qs;
-    float *d;
-    const float *src;
-    int rows;
-    int cols;
-} q8_convert_task_t;
-
-static void q8_convert_worker(int tid, int n_threads, void *arg) {
-    q8_convert_task_t *t = (q8_convert_task_t *)arg;
-    int chunk = (t->rows + n_threads - 1) / n_threads;
-    int start = tid * chunk;
-    int end = start + chunk < t->rows ? start + chunk : t->rows;
-    for (int r = start; r < end; r++)
-        q8_quantize_f32(t->qs + (size_t)r * t->cols,
-                        t->d + (size_t)r * (t->cols / QWEN_Q8_BLOCK),
-                        t->src + (size_t)r * t->cols, t->cols);
-}
-
-void qwen_q8_from_f32(int8_t *qs, float *d, const float *src, int rows, int cols) {
-    q8_convert_task_t task = { qs, d, src, rows, cols };
-    if (tp.n_threads <= 1) q8_convert_worker(0, 1, &task);
-    else parallel_for(q8_convert_worker, &task);
-}
-
 /* Activation quantized once per matvec call, shared by all threads. */
 static int8_t *q8_act_q = NULL;
 static float *q8_act_d = NULL;

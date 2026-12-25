@@ -1416,7 +1416,8 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     }
     if (qwen_verbose >= 1)
         qa_log("Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",
-               m->n_layers, m->D, m->enc_f32 ? "f32" : "bf16", m->n_dec, m->Hd, m->vocab);
+               m->n_layers, m->D, m->enc_f32 ? "f32" : qwen_q8_set(&m->L[0].wq.q) ? "8-bit" : "bf16",
+               m->n_dec, m->Hd, m->vocab);
     return m;
 }
 

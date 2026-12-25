@@ -50,21 +50,36 @@ static const char *const FILES_COHERE[] = {
     "tokenizer.json", "tokenizer_config.json", "alignment_tokenizer/tokenizer.json",
     "alignment_tokenizer/tokenizer_config.json", "model.safetensors", NULL};
 
+static const char *const FILES_GGUF_06[] = {
+    "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-BF16.gguf", NULL};
+static const char *const FILES_GGUF_17[] = {
+    "Qwen3-ASR-1.7B-Q8_0.gguf", "mmproj-Qwen3-ASR-1.7B-BF16.gguf", NULL};
+static const char *const FILES_GGUF_NANO[] = {
+    "cohere-transcribe-2.0-nano-Q8_0.gguf", "mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf", NULL};
+static const char *const FILES_GGUF_2B[] = {
+    "cohere-transcribe-2.0-Q8_0.gguf", "mmproj-cohere-transcribe-2.0-Q8_0.gguf", NULL};
+
+/* The Q8_0 GGUF models of the quickasr Hugging Face org, then the original weights. */
 static const model_t MODELS[] = {
-    {"0.6b", "small", "quickasr/Qwen3-ASR-0.6B-q8", "qwen3-asr-0.6b-q8", "Qwen3-ASR-0.6B int8", "", 1.2, FILES_ONE},
-    {"1.7b", "large", "quickasr/Qwen3-ASR-1.7B-q8", "qwen3-asr-1.7b-q8", "Qwen3-ASR-1.7B int8",
-     "more accurate, about half as fast", 2.8, FILES_ONE},
+    {"0.6b", "small", "quickasr/Qwen3-ASR-0.6B-GGUF", "qwen3-asr-0.6b-gguf", "Qwen3-ASR-0.6B", "", 1.2, FILES_GGUF_06},
+    {"1.7b", "large", "quickasr/Qwen3-ASR-1.7B-GGUF", "qwen3-asr-1.7b-gguf", "Qwen3-ASR-1.7B",
+     "more accurate, about half as fast", 2.8, FILES_GGUF_17},
+    {"cohere-nano", NULL, "quickasr/cohere-transcribe-2.0-nano-GGUF", "cohere-transcribe-2.0-nano-gguf",
+     "Cohere Transcribe 2 Nano", "14 languages, fast, splits long audio itself", 0.5, FILES_GGUF_NANO},
+    {"cohere", "cohere-2b", "quickasr/cohere-transcribe-2.0-GGUF", "cohere-transcribe-2.0-gguf",
+     "Cohere Transcribe 2 (2B)", "for a GPU: slow on the CPU", 2.3, FILES_GGUF_2B},
     {"0.6b-bf16", NULL, "Qwen/Qwen3-ASR-0.6B", "qwen3-asr-0.6b", "Qwen3-ASR-0.6B", "original bf16 weights", 1.9, FILES_ONE},
     {"1.7b-bf16", NULL, "Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "Qwen3-ASR-1.7B", "original bf16 weights", 4.7, FILES_TWO},
-    {"cohere-nano", NULL, "CohereLabs/cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano",
-     "Cohere Transcribe 2 Nano", "14 languages, fast, splits long audio itself", 0.9, FILES_COHERE},
-    {"cohere", "cohere-2b", "CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0",
-     "Cohere Transcribe 2 (2B)", "for a GPU: slow on the CPU", 4.3, FILES_COHERE},
+    {"cohere-nano-bf16", NULL, "CohereLabs/cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano",
+     "Cohere Transcribe 2 Nano", "original bf16 weights", 0.9, FILES_COHERE},
+    {"cohere-bf16", NULL, "CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0",
+     "Cohere Transcribe 2 (2B)", "original bf16 weights", 4.3, FILES_COHERE},
 };
 #define N_MODELS ((int)(sizeof(MODELS) / sizeof(MODELS[0])))
 
 const char *qa_model_names(void) {
-    return "0.6b (default), 1.7b, 0.6b-bf16, 1.7b-bf16, cohere-nano, cohere (small = 0.6b, large = 1.7b)";
+    return "0.6b (default), 1.7b, cohere-nano, cohere (small = 0.6b, large = 1.7b); "
+           "the original weights: 0.6b-bf16, 1.7b-bf16, cohere-nano-bf16, cohere-bf16";
 }
 
 static const model_t *find_model(const char *name) {
@@ -332,7 +347,9 @@ void qa_models_print(FILE *out) {
                 have_root && complete(m, dir) ? "downloaded" : "-", m->desc,
                 m->note[0] ? ", " : "", m->note, is_def ? " [default]" : "");
     }
-    fprintf(out, "-m also takes a model directory: any Qwen3-ASR or Cohere Transcribe 2 download.\n"
+    fprintf(out, "The first four are 8-bit (GGUF Q8_0): as accurate as the original weights, less memory.\n"
+                 "-m also takes a model directory or .gguf file: any Qwen3-ASR or Cohere Transcribe 2\n"
+                 "download.\n"
                  "Cohere models: Arabic, Chinese, Dutch, English, French, German, Greek, Italian,\n"
                  "Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no --prompt.\n");
 }

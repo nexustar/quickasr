@@ -117,20 +117,17 @@ static void usage(const char *prog) {
     fprintf(o, "       %s download [model...] [--silent]\n", prog);
     fprintf(o, "         Download models (default: 0.6b) and print their directories\n");
     fprintf(o, "       %s models\n", prog);
-    fprintf(o, "         List the model names, their sizes, and which are downloaded\n");
-    fprintf(o, "       %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
-    fprintf(o, "         Write an int8 copy of a model to out_dir: smaller, uses less\n");
-    fprintf(o, "         memory. Use it with -d like any model.\n\n");
+    fprintf(o, "         List the model names, their sizes, and which are downloaded\n\n");
     fprintf(o, "Input:\n");
     fprintf(o, "  <file>, -i <file>  Audio or video file: WAV (PCM or float, any rate and channels),\n");
     fprintf(o, "                anything else through ffmpeg, which must then be installed\n");
     fprintf(o, "  --stdin, -    Read audio from stdin (auto-detect WAV or raw s16le 16kHz mono)\n");
     fprintf(o, "\nModel:\n");
-    fprintf(o, "  -m <model>    A model name, downloaded on first use: 0.6b (default), 1.7b\n");
-    fprintf(o, "                (int8 copies), 0.6b-bf16, 1.7b-bf16 (original weights), cohere-nano,\n");
-    fprintf(o, "                cohere (Cohere Transcribe 2); small = 0.6b, large = 1.7b. Or a model\n");
-    fprintf(o, "                directory or .gguf file. Default: $QUICKASR_MODEL, else 0.6b\n");
-    fprintf(o, "                (quickasr models)\n");
+    fprintf(o, "  -m <model>    A model name, downloaded on first use: 0.6b (default), 1.7b,\n");
+    fprintf(o, "                cohere-nano, cohere (Cohere Transcribe 2), all 8-bit (GGUF Q8_0);\n");
+    fprintf(o, "                small = 0.6b, large = 1.7b; <name>-bf16 for the original weights.\n");
+    fprintf(o, "                Or a model directory or .gguf file. Default: $QUICKASR_MODEL, else\n");
+    fprintf(o, "                0.6b (quickasr models)\n");
     fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json),\n");
     fprintf(o, "                or with a GGUF model and its mmproj file: of several, the largest\n");
     fprintf(o, "                that quickasr reads. Or the .gguf file of the model itself\n");
@@ -211,45 +208,11 @@ static int download_main(int argc, char **argv, const char *prog) {
     return 0;
 }
 
-/* quickasr quantize <model_dir> <out_dir> [-t <n>] [--silent] */
-static int quantize_main(int argc, char **argv, const char *prog) {
-    const char *dirs[2] = { NULL, NULL };
-    int n_dirs = 0, n_threads = 0, verbosity = 1;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-            n_threads = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--silent") == 0) {
-            verbosity = 0;
-        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
-            return 0;
-        } else if (argv[i][0] != '-') {
-            if (n_dirs == 2) {
-                fprintf(stderr, "Error: quantize takes two directories, got another: %s\n", argv[i]);
-                return 1;
-            }
-            dirs[n_dirs++] = argv[i];
-        } else {
-            fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            return 1;
-        }
-    }
-    if (n_dirs != 2) {
-        fprintf(stderr, "Usage: %s quantize <model_dir> <out_dir> [-t <n>] [--silent]\n", prog);
-        return 1;
-    }
-    qwen_verbose = verbosity;
-    qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
-    return qwen_quantize_model(dirs[0], dirs[1]) == 0 ? 0 : 1;
-}
-
 int main(int argc, char **argv) {
 #ifdef _WIN32
     /* Transcripts are UTF-8 */
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    if (argc > 1 && strcmp(argv[1], "quantize") == 0)
-        return quantize_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && strcmp(argv[1], "download") == 0)
         return download_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && strcmp(argv[1], "models") == 0) {

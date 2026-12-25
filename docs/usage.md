@@ -13,26 +13,66 @@ quickasr recording.wav -d my-model  # a model directory
 
 | `-m` | Model | Download |
 |---|---|---|
-| `0.6b` (`small`, default) | Qwen3-ASR-0.6B, int8 | 1.2 GB |
-| `1.7b` (`large`) | Qwen3-ASR-1.7B, int8: more accurate, about half as fast | 2.8 GB |
-| `0.6b-bf16`, `1.7b-bf16` | the original Qwen weights | 1.9 GB, 4.7 GB |
-| `cohere-nano` | Cohere Transcribe 2 Nano: 14 languages, fast, splits long audio itself ([cohere.md](cohere.md)) | 0.9 GB |
-| `cohere` (`cohere-2b`) | Cohere Transcribe 2 (2B): for a GPU, slow on the CPU | 4.3 GB |
+| `0.6b` (`small`, default) | Qwen3-ASR-0.6B | 1.2 GB |
+| `1.7b` (`large`) | Qwen3-ASR-1.7B: more accurate, about half as fast | 2.8 GB |
+| `cohere-nano` | Cohere Transcribe 2 Nano: 14 languages, fast, splits long audio itself ([below](#cohere-transcribe-2)) | 0.5 GB |
+| `cohere` (`cohere-2b`) | Cohere Transcribe 2 (2B): for a GPU, slow on the CPU | 2.3 GB |
+| `0.6b-bf16`, `1.7b-bf16`, `cohere-nano-bf16`, `cohere-bf16` | the original weights | 1.9, 4.7, 0.9, 4.3 GB |
+
+The first four are 8-bit (GGUF Q8_0, from the
+[quickasr organization](https://huggingface.co/quickasr) on Hugging Face): as accurate as
+the original weights, with less memory ([performance.md](performance.md)).
 
 Named models are fetched from Hugging Face with `curl` the first time they are used
 (an interrupted download resumes; two processes wait for one another) into
 `~/.cache/quickasr/models` (`$XDG_CACHE_HOME/quickasr`; Windows:
 `%LOCALAPPDATA%\quickasr`). `quickasr models` lists them and what is downloaded,
 `quickasr download <model>` fetches one ahead of time and prints its directory.
-`-m` also takes a directory, like `-d`: any Qwen3-ASR or Cohere Transcribe 2 download.
+`-m` also takes a directory or a `.gguf` file, like `-d`: any Qwen3-ASR or Cohere
+Transcribe 2 download.
 
-Environment: `QUICKASR_MODEL` sets the default for `-m`, `QUICKASR_CACHE` the cache
+`-d` and `-m` read these model formats:
+- The official Hugging Face repositories (safetensors, BF16), and fine-tunes in the same
+  layout: Qwen3-ASR (also the transformers-native `-hf` repositories) and Cohere
+  Transcribe 2.
+- GGUF as llama.cpp converts them: a directory with the model and its `mmproj` file, BF16
+  or Q8_0 (for example [ggml-org/Qwen3-ASR-0.6B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF)).
+  Q8_0 scores like the original weights and needs less memory
+  ([performance.md](performance.md)). A Cohere GGUF without the CTC head (llama.cpp's
+  converter leaves it out) runs, but streams with a cruder cut of its window
+  ([MODEL.md](../MODEL.md)).
+
+  A directory may hold several models and mmproj files, as a whole repository with every
+  precision does. quickasr then takes the largest model it can read (F32, F16, BF16 and
+  Q8_0 weights; Q4 and the like are passed over) and the largest mmproj file that fits
+  it, so BF16 before Q8_0; `--debug` shows which. To choose yourself, download only the
+  pair you want, or give the files: `-m <model.gguf>` (or `-d`) and
+  `--mmproj <mmproj.gguf>`. Without `--mmproj` the mmproj is looked for beside the model.
+
+Environment: `QUICKASR_MODEL` sets the default for `-m`, `QUICKASR_MMPROJ` the one for
+`--mmproj`, `QUICKASR_CACHE` the cache
 directory, `HF_ENDPOINT` a Hugging Face mirror (e.g. `https://hf-mirror.com`).
 
 Input: WAV files are read directly (PCM 8/16/24/32-bit or float, any sample rate and
 channel count). Other audio and video formats (mp3, m4a, mp4, ogg, flac, ...) are
 decoded with `ffmpeg`, which must then be installed. `--stdin` (or `-`) reads a WAV
 or raw s16le 16 kHz mono stream.
+
+### Cohere Transcribe 2
+
+[Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (456M parameters) and
+[2B](https://huggingface.co/CohereLabs/cohere-transcribe-2.0): ar, de, el, en, es, fr, it,
+ja, ko, nl, pl, pt, vi, zh. The model type is detected from the model files; the options
+are those of Qwen3-ASR, with these differences:
+
+- `--device gpu` runs the encoder and decoder through ggml; the CTC alignment and the
+  stream logic stay on the CPU.
+- `--language` takes a code (`ja`) or an English name (`Japanese`); without it the model
+  detects the language. `--prompt` is not supported.
+- Offline mode splits audio longer than 30 s at quiet points into chunks of up to 35 s, as
+  the reference implementation does; `-S` is not used.
+- Streaming works differently inside and takes fewer options:
+  [streaming.md](streaming.md#how-cohere-transcribe-2-streams).
 
 ## Normal Mode (Default)
 
@@ -122,10 +162,12 @@ make gpu
 
 With a `make gpu` build, `--device gpu` runs the encoder and decoder on the GPU through
 ggml; the streaming logic is the same as on the CPU. On an Apple M1 Pro (14-core GPU) it
-is 1.6-3.3x faster than the CPU path (see [performance.md](performance.md)), and a
-real-time stream leaves the CPU almost idle (5-8% of one core).
-The device holds an f16 copy of the weights, so memory use is higher (about 1.4 GB for
-0.6B, 1.2-2.9 GB for 1.7B), and loading 1.7B takes about 4 s longer.
+is 1.4-1.7x faster than the CPU path offline and about twice as fast with `--stream` (see
+[performance.md](performance.md)), and a real-time stream leaves the CPU almost idle (5-7%
+of one core; 20% for Cohere 2B).
+Q8_0 weights are used on the device as they are (on Apple silicon read straight from the
+model file, without a copy), others as f16; [performance.md](performance.md) has the
+memory use.
 
 The shaders ship compiled, but the system still turns each one into code for the GPU the
 first time it is used (after an update that changed them, or when it dropped its cache),
@@ -153,40 +195,9 @@ Notes:
   list); with several, name one (e.g. `--device Vulkan1`). With no GPU, or no Vulkan
   driver on Linux and Windows, `--device gpu` prints a notice and runs on the CPU; a
   name that matches no GPU is an error.
-- The first run compiles the GPU shaders, which takes 10-20 s on macOS; the system caches
-  the result, so later runs start in about a second.
 - `cpu` is this program's own CPU path, not ggml's CPU backend, which is 1.5-2.5x slower
   here (M1 Pro, same output).
 - Without a `make gpu` build, `--device gpu` prints a notice and runs on the CPU.
-- Vulkan (Linux, Windows) has not been benchmarked yet.
-
-## Int8 Models (`quickasr quantize`)
-
-```bash
-./quickasr quantize qwen3-asr-0.6b qwen3-asr-0.6b-q8
-./quickasr -d qwen3-asr-0.6b-q8 -i audio.wav --stream
-```
-
-This writes a new model directory; the source model is left as it is. Any model
-quickasr can read works as a source, fine-tunes included, in F32 or BF16. An int8 model is
-detected from its weights, so it needs no option at run time.
-
-The decoder's weights are int8, used straight from the mapped file, so a process starts
-sooner and uses less memory; [performance.md](performance.md) has the numbers. The
-encoder and the token embeddings, which are also the output layer, keep their precision.
-Text can differ slightly from the source model.
-
-On a GPU device (`--device`) the int8 decoder weights are uploaded as ggml Q8_0, so they
-also take about half the GPU memory; the encoder and the token embeddings stay f16 there.
-
-Int8 copies of the official models are published as
-[quickasr/Qwen3-ASR-0.6B-q8](https://huggingface.co/quickasr/Qwen3-ASR-0.6B-q8) and
-[quickasr/Qwen3-ASR-1.7B-q8](https://huggingface.co/quickasr/Qwen3-ASR-1.7B-q8), the same
-files `quickasr quantize` writes:
-
-```bash
-./download_model.sh --model small --q8     # into qwen3-asr-0.6b-q8/
-```
 
 ## Language (`--language`)
 

@@ -80,17 +80,28 @@ binaries go to the tag's GitHub release as `quickasr-<version>-<platform>.tar.gz
 binary, which downloads its default model like a first use.
 
 
-## Publishing An Int8 Model
+## Converting A Model To GGUF
+
+The Q8_0 models are made with llama.cpp's converter and `scripts/llama-cpp-convert.patch`
+(made against llama.cpp `868803e`), which keeps Cohere's CTC head and its tokenizer in the
+mmproj and leaves out Qwen3-ASR's `lm_head` (the same bytes as the token embeddings, which
+the loaders use when there is no `output.weight`). `<src>` is a full download of the
+official repository or a fine-tune in that layout:
 
 ```bash
-./quickasr quantize <source> <out>
-./asr_regression.py --binary ./quickasr --model-dir <out> --stream-cache-model-dir <0.6b-out>
+git -C llama.cpp apply quickasr/scripts/llama-cpp-convert.patch
+# decoder: matrices Q8_0, token embeddings BF16
+python llama.cpp/convert_hf_to_gguf.py <src> --outtype bf16 --outfile text-bf16.gguf
+llama-quantize --token-embedding-type bf16 text-bf16.gguf <out>/<name>-Q8_0.gguf Q8_0
+# encoder: BF16 for Qwen3-ASR, Q8_0 for Cohere
+python llama.cpp/convert_hf_to_gguf.py <src> --mmproj --outtype bf16 --outfile <out>/mmproj-<name>-BF16.gguf
+python llama.cpp/convert_hf_to_gguf.py <src> --mmproj --outtype q8_0 --outfile <out>/mmproj-<name>-Q8_0.gguf
 ```
 
-`<out>` holds everything a model repository needs except a model card, which should name
-the source model and its revision, state that the weights were modified, and keep its
-license. An int8 model only runs on quickasr, so state the format (`q8-1`, see
-[MODEL.md](../MODEL.md)) and the first quickasr release that reads it.
+`<out>` then holds the two files quickasr and llama.cpp need. Check it with
+`./asr_regression.py --binary ./quickasr --model-dir <out>` (Cohere: `--cohere-check-only`).
+A model card should name the source model and its revision, state that the weights were
+modified, and keep its license.
 
 ## Regression Tests
 
@@ -205,3 +216,30 @@ Debug/env switch:
 - `QUICKASR_GPU_FAIL_AT=n` makes the n-th GPU computation fail (tests that path)
 - `QUICKASR_GPU_COPY=1` copies every weight to the GPU; by default Metal uses the Q8_0 matrices of a GGUF file straight from its mapping (debug/A-B only; output is identical either way)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a draft (debug/regression only; output is identical either way)
+
+
+## Cohere internals
+
+`cohere_asr.c` (CPU) and `cohere_ggml.c` (GPU); the stream loop is described in
+[streaming.md](streaming.md#how-cohere-transcribe-2-streams).
+
+Environment variables (for experiments, not needed in normal use):
+
+| Variable | |
+|---|---|
+| `QUICKASR_COHERE_NO_REPEAT_NGRAM` | no-repeat n-gram size for decoding (default 6, `0` off): the third time an n-gram comes up it is ruled out, which stops loops on repeated interjections; a character written as several byte tokens counts once. Not in the reference |
+| `QUICKASR_COHERE_CLEAN=1` | clean transcript (fillers removed) instead of verbatim |
+| `QUICKASR_ENC_F32=1` | keep f32 copies of the encoder weights on the CPU: a little faster, more memory (Qwen3-ASR too; `QUICKASR_COHERE_ENC_F32` still works) |
+| `QUICKASR_COHERE_TRIM`, `QUICKASR_COHERE_OVERLAP` | streaming window length before a cut (15 s) and context kept (3 s) |
+| `QUICKASR_COHERE_PROF=1` | time per stage, printed at exit |
+| `QUICKASR_COHERE_DUMP=<dir>` | write the mel, encoder output and CTC hidden state of each clip (f32) |
+| `QUICKASR_COHERE_TIMES=1` | offline: print the CTC end time of each character |
+
+`--debug` prints every streaming step (window, hypothesis, committed bytes, cuts).
+
+Reference checks: the mel spectrogram and encoder output match transformers (fp32)
+within 1e-4 (its dither aside: noise of the same level, but not the same numbers), and with
+the n-gram ban off the offline text matches token for token, except where the model wavers
+with the noise in the reference too. The word end times are those of the reference's CTC
+head; its word boundary head, which refines them to 10 ms, is not used.
+`./asr_regression.py --cohere-check-only --model-dir <nano dir>` checks silence and word times.

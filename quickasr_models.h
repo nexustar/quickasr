@@ -1,9 +1,9 @@
 /*
  * quickasr_models.h - model names, the model cache, and downloading (CLI)
  *
- * `-m 0.6b` (the default), `1.7b` (int8 copies from the quickasr Hugging Face
- * org), `0.6b-bf16`, `1.7b-bf16` (the original Qwen weights) or `cohere-nano`,
- * `cohere` (Cohere Transcribe 2) are kept in
+ * `-m 0.6b` (the default), `1.7b`, `cohere-nano`, `cohere` (Q8_0 GGUF from the
+ * quickasr Hugging Face org) and `0.6b-bf16`, `1.7b-bf16`, `cohere-nano-bf16`,
+ * `cohere-bf16` (the original weights) are kept in
  * <cache>/models/ and downloaded with curl on first use. The cache is
  * $QUICKASR_CACHE, else $XDG_CACHE_HOME/quickasr or ~/.cache/quickasr
  * (Windows: %LOCALAPPDATA%\quickasr); $HF_ENDPOINT picks a Hugging Face

@@ -4,7 +4,13 @@
 ./quickasr -d qwen3-asr-0.6b -i long_recording.wav --stream
 ```
 
-Streaming mode processes audio in **2-second chunks** with rollback text conditioning:
+Text comes out while the audio arrives. Qwen3-ASR and Cohere Transcribe 2 take the same
+options and write the same output, but decode differently: Qwen3-ASR below, Cohere in
+[How Cohere Transcribe 2 streams](#how-cohere-transcribe-2-streams).
+
+## How Qwen3-ASR streams
+
+Audio is processed in **2-second chunks** with rollback text conditioning:
 
 1. Audio arrives chunk by chunk.
 2. Encoder uses local windows (`--enc-window-sec`, default `8s`); completed windows are cached, only the current partial tail window is re-encoded.
@@ -23,6 +29,8 @@ This keeps encoder recomputation under control. For long streams, a **sliding wi
 - **Decoder prefix capping**: only the most recent ~150 tokens of previously decoded text are fed as decoder prefix context. Internal token history is still tracked for streaming commit/dedup decisions, while only the capped tail is embedded into the decoder input.
 
 These limits activate automatically when the stream is long enough to exceed them. For short files or live sessions under ~40 s, they have no effect.
+
+## Output
 
 `--stream --silent` streams the same way and prints only the final text.
 
@@ -45,16 +53,18 @@ With `--stream-json` (unless `--silent`) the stream also logs to stderr, one lin
 [stream 128.0s] 12.0s of input not decoded yet
 ```
 
-Default stream settings:
+## Settings
+
+Defaults (the ones marked Qwen3-ASR do not apply to Cohere):
 - `chunk_size`: 2s (`--stream-chunk-sec`, range `1..8`)
-- `encoder_window`: 8s (`--enc-window-sec`, range `1..8`)
-- `rollback`: 5 tokens
-- `unfixed_chunks`: 2
-- `max_new_tokens`: 32 (`--stream-max-new-tokens`)
-- `past_text`: `auto` by default (effectively `yes` for `--stream`, `no` otherwise)
 - `idle_flush`: 800 ms (`--stream-idle-flush-ms`, `0` disables; live stdin only)
 - `pause_reset`: 3000 ms (`--stream-pause-reset-ms`, `0` disables; live stdin only)
-- `speech_gate`: 0.5 (`--speech-gate`, `0` disables; with `--language` only)
+- `encoder_window`: 8s (`--enc-window-sec`, range `1..8`; Qwen3-ASR)
+- `rollback`: 5 tokens (Qwen3-ASR)
+- `unfixed_chunks`: 2 (Qwen3-ASR)
+- `max_new_tokens`: 32 (`--stream-max-new-tokens`; Qwen3-ASR)
+- `past_text`: `auto` by default (effectively `yes` for `--stream`, `no` otherwise; Qwen3-ASR)
+- `speech_gate`: 0.5 (`--speech-gate`, `0` disables; with `--language` only; Qwen3-ASR)
 
 Streaming tuning:
 
@@ -81,19 +91,89 @@ delay before a word is shown (180 s of Chinese speech):
 
 | Model, device | `--stream-chunk-sec 2` (default) | `--stream-chunk-sec 1` |
 |---|---|---|
-| 0.6B, CPU | 28% busy, shown after 1.4 s | 48% busy, shown after 0.7 s |
-| 0.6B, GPU | 14% busy, shown after 1.1 s | 22% busy, shown after 0.5 s |
-| 1.7B, CPU | 60% busy, shown after 2.0 s | 96% busy, shown after 1.5 s; falls behind on English |
-| 1.7B, GPU | 25% busy, shown after 1.3 s | 38% busy, shown after 0.6 s |
+| Qwen3-ASR 0.6B, CPU | 26% busy, shown after 1.3 s | 44% busy, shown after 0.8 s |
+| Qwen3-ASR 0.6B, GPU | 15% busy, shown after 1.1 s | 24% busy, shown after 0.5 s |
+| Qwen3-ASR 1.7B, CPU | 52% busy, shown after 1.8 s | 87% busy, shown after 1.2 s; on English 96% busy and no sooner |
+| Qwen3-ASR 1.7B, GPU | 23% busy, shown after 1.2 s | 38% busy, shown after 0.6 s |
+| Cohere Nano, CPU | 12% busy, shown after 1.0 s | 23% busy, shown after 0.5 s |
+| Cohere Nano, GPU | 9% busy, shown after 0.9 s | 16% busy, shown after 0.4 s |
+| Cohere 2B, CPU | 44% busy, shown after 1.6 s | 79% busy, shown after 1.0 s |
+| Cohere 2B, GPU | 24% busy, shown after 1.2 s | 44% busy, shown after 0.7 s |
 
-Use 1 s when there is headroom (the GPU, or 0.6B on a fast CPU); raise it on slower
+(8-bit models; all the numbers are in [performance.md](performance.md).)
+
+Use 1 s when there is headroom (the GPU, or a small model on a fast CPU); raise it on slower
 hardware once the busy share approaches 100% and text starts to lag behind the audio.
 Prefer raising `--stream-chunk-sec` over lowering `--enc-window-sec`, which also shrinks
 the model's attention context. Larger chunks cost some accuracy on long natural speech:
 on 10 TED talks (1.7B, GPU) the word error rate was 2.06% with 2 s chunks and 2.21% with
 4 s chunks.
 
+## How Cohere Transcribe 2 streams
+
+`--skip-silence` has no effect: the model writes nothing for silence and for most noise
+without speech.
+
+The encoder attends over the whole input, so nothing is cached between steps: every chunk
+the window `[b, t]` is decoded from scratch. To keep that cheap, the previous step's tokens
+are used as a draft and checked up to 16 at a time; the output is the same as token-by-token
+greedy decoding.
+
+1. The tokens already committed inside the window are forced on the decoder, which goes
+   on after them. Committed text is never decoded a second time, so there is nothing to
+   match against it and no seam where a word could come out twice or go missing.
+2. What follows is compared with the continuations of earlier steps (the last four
+   different ones since the last commit), punctuation ignored, and the longest common
+   prefix is committed, in whole tokens (whole words for languages with spaces, and never
+   part of a character that is written as several byte tokens). The rest is the
+   provisional tail.
+3. When people talk over each other the decoder wavers on a word at every step and no
+   prefix is ever common. Text that ends 6 s or more before the window does is therefore
+   also committed where the continuation agrees loosely with an earlier one: up to a point
+   where three characters in a row are the same in both, with three fifths of the text
+   before it, in either, made of such runs in the same order.
+4. A decoder loop ("you talk to people, you talk about it, you talk ...") gets past the
+   n-gram ban when a word in it varies; a word said a few times over crosstalk sets one
+   off. Text of which half the characters, through 64 of them, repeat the one a fixed
+   distance (up to 20) before is taken as one. The decoder looks for it every 8 tokens:
+   it goes back to the end of the first round and on with its next best token there, so
+   that what follows is decoded from a clean context; a second loop ends the text. A
+   loop that only shows with the text before it is removed afterwards, the first round
+   and what follows it stay.
+5. Character times come from the model's CTC head (`aux_ctc`) by forced alignment of the
+   hypothesis, split into the labels of the head's own BPE vocabulary as the reference
+   does: word by word, or token by token in Chinese and Japanese. The characters of a
+   label share its frames; one without a piece of its own is aligned as its UTF-8 bytes.
+   Times of committed text are capped at the previous step's window end, since that step
+   already had the text.
+6. Once the window is longer than 15 s, its start moves to where a committed token ends,
+   3 s before the end of the committed text, and the tokens before the cut leave the forced
+   prefix: the model keeps some audio, and its text, before the new speech. (A model
+   without the CTC head is cut at a quiet point instead, once the text decoded up to that
+   point is that of the first committed tokens.)
+7. The decoder sometimes leaves speech out of a long window: it ends early or jumps
+   ahead. The times show that as 3 s or more between two characters (or after the last
+   one, or after the committed text, whose end time is known) with speech in between.
+   Where the text ends early, the decoder goes on from it on the same audio and has to
+   write a letter next instead of ending, at least three characters in all. Where it
+   jumps ahead, the window is decoded again from a few tokens before the gap, with those
+   forced. Either way the new text replaces the rest when it holds more and the CTC head
+   finds it no worse a fit for the audio (its alignment score may drop by 2 for each
+   character added).
+8. A pause (no audio for `--stream-idle-flush-ms`) commits the tail. Its final punctuation
+   is committed too but not forced: the decoder ends any audio with a period, and writes
+   on from the last word when the sentence goes on after the pause.
+9. A window that reaches 25 s without a cut commits everything and starts over.
+
+Known weak spots: on chaotic audio (several people talking at once over music) the
+decoder still skips speech, and gaps under 3 s are not looked for; text committed by
+loose agreement is the newer step's reading of a passage the model was not sure of. Over
+loud babble with nobody speaking to the microphone the model itself writes sentences
+that were not said, offline as well.
+
 ## Monitor Mode (`--monitor`)
+
+Qwen3-ASR only.
 
 ```bash
 ./quickasr -d qwen3-asr-0.6b -i audio.wav --stream --monitor

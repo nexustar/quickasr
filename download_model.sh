@@ -9,7 +9,7 @@
 #
 # Options:
 #   --model small|large   Choose 0.6B (small) or 1.7B (large)
-#   --q8                  Int8 copy (quickasr/Qwen3-ASR-*-q8, made by `quickasr quantize`)
+#   --q8                  8-bit GGUF (quickasr/Qwen3-ASR-*-GGUF: the model and its mmproj file)
 #   --dir DIR             Override output directory
 
 set -e
@@ -52,8 +52,8 @@ choose_model_interactive() {
     echo "Select model size to download:"
     echo "  1) small (Qwen3-ASR-0.6B)"
     echo "  2) large (Qwen3-ASR-1.7B)"
-    echo "  3) small int8 (Qwen3-ASR-0.6B-q8)"
-    echo "  4) large int8 (Qwen3-ASR-1.7B-q8)"
+    echo "  3) small 8-bit (Qwen3-ASR-0.6B-GGUF, Q8_0)"
+    echo "  4) large 8-bit (Qwen3-ASR-1.7B-GGUF, Q8_0)"
     echo ""
     while true; do
         read -r -p "Enter choice [1-4]: " ans
@@ -118,19 +118,17 @@ case "$MODEL_CHOICE" in
         ;;
 esac
 
-# Int8 copies (quickasr only): one model.safetensors whatever the size
+# 8-bit GGUF: the model (decoder) and its mmproj (audio encoder)
 if [[ "$Q8" == 1 ]]; then
     case "$MODEL_ID" in
-        Qwen/Qwen3-ASR-0.6B) MODEL_ID="quickasr/Qwen3-ASR-0.6B-q8"; Q8_DIR="qwen3-asr-0.6b-q8" ;;
-        Qwen/Qwen3-ASR-1.7B) MODEL_ID="quickasr/Qwen3-ASR-1.7B-q8"; Q8_DIR="qwen3-asr-1.7b-q8" ;;
+        Qwen/Qwen3-ASR-0.6B) NAME="Qwen3-ASR-0.6B"; Q8_DIR="qwen3-asr-0.6b-gguf" ;;
+        Qwen/Qwen3-ASR-1.7B) NAME="Qwen3-ASR-1.7B"; Q8_DIR="qwen3-asr-1.7b-gguf" ;;
     esac
+    MODEL_ID="quickasr/${NAME}-GGUF"
     if [[ -z "$USER_DIR" ]]; then MODEL_DIR="$Q8_DIR"; fi
     FILES=(
-        "config.json"
-        "generation_config.json"
-        "model.safetensors"
-        "vocab.json"
-        "merges.txt"
+        "${NAME}-Q8_0.gguf"
+        "mmproj-${NAME}-BF16.gguf"
     )
 fi
 

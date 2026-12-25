@@ -345,27 +345,41 @@ Both layouts are detected automatically at load time.
 
 ---
 
-### Int8 models (`quickasr quantize`)
+### Int8 safetensors of earlier releases (q8-1)
 
-A plain safetensors file with `"quickasr_format":"q8-1"` in `__metadata__`, in either
-naming layout. `qwen_asr_quantize.c` writes it, and the decoder recognizes it by
-`<dec>layers.0.self_attn.q_proj.q8`, where `<dec>` is `thinker.model.` or
-`model.language_model.`.
+Releases before GGUF support shipped int8 models as safetensors with
+`"quickasr_format":"q8-1"` in `__metadata__`. They are still read (`qwen_asr_decoder.c`),
+no longer written: each decoder matrix is a `<name>.q8` tensor (I8, gate and up fused as
+`mlp.gate_up.q8` with their rows interleaved) and a `<name>.q8d` tensor (F32, one scale
+per 32 weights).
 
-| Tensor | Type | Shape |
-|---|---|---|
-| `<dec>layers.N.self_attn.{q,k,v,o}_proj.q8` | I8 | as the `.weight` it replaces |
-| `<dec>layers.N.mlp.down_proj.q8` | I8 | as the `.weight` it replaces |
-| `<dec>layers.N.mlp.gate_up.q8` | I8 | `[2*inter, hidden]`, gate and up rows interleaved |
-| each of the above with `.q8d` | F32 | `[rows, cols/32]`, one scale per 32 weights |
+### GGUF models (llama.cpp layout)
 
-Each block of 32 weights is `q = round(v / d)` with `d = max|v| / 127`. Those tensors
-replace the seven linear weights of each layer, and the duplicate `lm_head.weight` is
-dropped. Everything else is copied, including `embed_tokens.weight`, which must be BF16 at
-run time (F32 is converted) and stays the bf16 lm_head: an int8 head flips near-tied
-logits and drops phrases.
-Tensors are sorted by descending element size so that `.q8d` is aligned in the mapped
-file. Bump `QWEN_Q8_FORMAT` when the layout changes.
+Two `.gguf` files, as llama.cpp's `convert_hf_to_gguf.py` writes them: the text model
+(decoder, `general.architecture` `qwen3vl` or `cohere_asr_v2`) and the mmproj (encoder,
+`general.type` `mmproj`). They are told apart by this metadata, not by their names. Of
+several in a directory, `pair_open()` takes the largest model it can use and the largest
+mmproj that fits it (same embedding size, same family); files with other tensor types,
+adapters, importance matrices and split models are passed over. A model given as a
+`.gguf` path, and `--mmproj` / `QUICKASR_MMPROJ`, are used as given.
+
+`quickasr_gguf.c` maps every tensor back to its original name (tables at the top of the
+file) and adds both files as shards of the `multi_safetensors_t`, so the loaders see the
+same names as for safetensors. The files the loaders read besides the weights
+(`config.json`, the tokenizers, for Cohere also the CTC tokenizer) are rebuilt from the
+GGUF metadata by `qa_model_text()`.
+
+- Tensor types: F32, F16, BF16 and Q8_0. Q8_0 blocks (one f16 scale per 32 int8) are used
+  as they are by the CPU kernels and by ggml, and on Metal read straight from the mapping.
+- Qwen: a text model without `output.weight` uses `token_embd` as the output layer, as
+  llama.cpp does. The batch norm of the encoder is folded into the depthwise conv by the
+  converter.
+- Cohere's CTC head (`aux_ctc`, word times for streaming) is not converted by llama.cpp.
+  Our converter patch writes it into the mmproj as `a.ctc.out.*` and `a.ctc.boundary.*`
+  (BF16), with the keys `clip.audio.ctc.layer`, `clip.audio.ctc.boundary_layer`,
+  `clip.audio.ctc.tokens` and `clip.audio.ctc.merges`. llama.cpp ignores them. A Cohere
+  GGUF without them runs, but streams with the fallback cut at quiet points (see
+  docs/streaming.md).
 
 ## Decode Schedule
 

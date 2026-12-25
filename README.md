@@ -1,6 +1,6 @@
 # quickasr
 
-quickasr is a speech-to-text runtime for consumer hardware (laptops, desktops, small ARM boards), focused on latency, streaming latency above all: how soon text appears after it is spoken. It currently runs the [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) models (0.6B and 1.7B). The core is plain C with no dependencies beyond the C standard library and a BLAS implementation (Accelerate on macOS, OpenBLAS on Linux and Windows); `make gpu` adds an optional GPU path (Metal, Vulkan) through ggml.
+quickasr is a speech-to-text runtime for consumer hardware (laptops, desktops, small ARM boards), focused on latency, streaming latency above all: how soon text appears after it is spoken. It runs the [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) models (0.6B and 1.7B) and [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Nano and 2B). It runs on the CPU and on the GPU (Metal on macOS, Vulkan elsewhere). The CPU path is plain C with no dependencies beyond the C standard library and a BLAS implementation (Accelerate on macOS, OpenBLAS on Linux and Windows); the GPU path uses ggml.
 
 quickasr started as a fork of [antirez/qwen-asr](https://github.com/antirez/qwen-asr).
 
@@ -8,33 +8,37 @@ quickasr started as a fork of [antirez/qwen-asr](https://github.com/antirez/qwen
 
 Reference machine: **Apple M1 Pro** (16 GB). Compare yours with it to see what will run.
 
-Speed is how many seconds of audio one second of computing transcribes: at 10x, a minute of
-audio takes 6 s. For live audio anything above 1x keeps up. Measured with
+The numbers are for the 8-bit models (GGUF Q8_0), the recommended ones. Speed is how many
+seconds of audio one second of computing transcribes: at 10x, a minute of audio takes 6 s.
+For live audio anything above 1x keeps up. Measured with
 `samples/night_of_the_living_dead_1968/119s_theres_supposed_to_be_another_broadcast.wav`
 (119 s, in the repository), model loading excluded. Latency is how long after a word is
 spoken it first shows, with speech fed in real time (180 s each of AISHELL-1 and
-LibriSpeech test speech), streaming in the default 2 s chunks.
+LibriSpeech test speech), streaming in the default 2 s chunks. Memory is the most the
+process used while streaming, model included (on the GPU, with the weights Metal reads
+straight from the model file); offline needs less.
 
-| | Offline | Streaming | Live latency, p50 (Chinese / English) |
-|---|---|---|---|
-| Qwen3-ASR 0.6B, CPU | 14.7x | 4.3x | 1.35 / 1.58 s |
-| Qwen3-ASR 0.6B, GPU | 24.8x | 10.1x | 1.11 / 1.30 s |
-| Qwen3-ASR 1.7B, CPU | 7.1x | 1.9x | 1.96 / 2.22 s |
-| Qwen3-ASR 1.7B, GPU | 11.8x | 4.9x | 1.29 / 1.46 s |
-| Cohere Transcribe 2 Nano, CPU | 61x | 9.9x | 0.98 / 1.17 s |
-| Cohere Transcribe 2 Nano, GPU | 89x | 18.3x | 0.93 / 1.08 s |
-| Cohere Transcribe 2 2B, CPU | 17.7x | 2.3x | 1.65 / 1.74 s |
-| Cohere Transcribe 2 2B, GPU | 29x | 5.0x | 1.26 / 1.37 s |
+| | Offline | Streaming | Live latency, p50 (Chinese / English) | Memory |
+|---|---|---|---|---|
+| Qwen3-ASR 0.6B, CPU | 17.9x | 4.5x | 1.29 / 1.53 s | 1.5 GB |
+| Qwen3-ASR 0.6B, GPU | 27.0x | 9.4x | 1.09 / 1.31 s | 1.3 GB |
+| Qwen3-ASR 1.7B, CPU | 9.5x | 2.1x | 1.77 / 2.02 s | 3.2 GB |
+| Qwen3-ASR 1.7B, GPU | 16.0x | 5.1x | 1.23 / 1.43 s | 2.8 GB |
+| Cohere Transcribe 2 Nano, CPU | 63x | 9.0x | 0.95 / 1.13 s | 0.9 GB |
+| Cohere Transcribe 2 Nano, GPU | 88x | 16.7x | 0.89 / 1.06 s | 0.7 GB |
+| Cohere Transcribe 2 2B, CPU | 18.6x | 2.2x | 1.59 / 1.71 s | 2.6 GB |
+| Cohere Transcribe 2 2B, GPU | 29.4x | 4.9x | 1.23 / 1.35 s | 2.4 GB |
 
 Offline is in segments of about 30 s (`-S 30` for Qwen3-ASR; Cohere models always split at
 quiet points). Streaming decodes the recent audio again at every chunk to keep the text
 stable, so it costs more than offline. Halving the chunk (`--stream-chunk-sec 1`) about
-halves the latency and doubles the work: Nano on the GPU goes from 18.3x to 10.1x and from
-1.08 s to 0.56 s (English), Qwen3-ASR 1.7B on the GPU from 4.9x to 3.2x and from 1.29 s to
-0.62 s. A setup with speed to spare can show text sooner that way.
+halves the latency and doubles the work: Nano on the GPU goes from 16.7x to 9.3x and from
+1.06 s to 0.53 s (English), Qwen3-ASR 1.7B on the GPU from 5.1x to 3.2x and from
+1.43 s to 0.84 s. A setup with speed to spare can show text sooner that way.
 
-All numbers, how they were measured and memory use are in
-[docs/performance.md](docs/performance.md) and [docs/cohere.md](docs/cohere.md).
+The original weights (BF16) are as accurate, take up to twice the memory, and are somewhat
+slower on the CPU. All numbers, how they were measured and memory use are in
+[docs/performance.md](docs/performance.md).
 
 ## Which Model?
 
@@ -42,19 +46,24 @@ Error rates when streaming (GPU, 2 s chunks, language set; lower is better):
 
 | | Qwen3-ASR 0.6B | Qwen3-ASR 1.7B | Cohere Nano | Cohere 2B |
 |---|---|---|---|---|
-| Japanese conversations (CER) | 14.3% | 11.1% | 8.5% | **7.2%** |
-| Japanese, FLEURS (CER) | 9.6% | 6.0% | 5.3% | **3.3%** |
-| Korean, FLEURS (CER) | 4.9% | 3.7% | 3.1% | **2.2%** |
-| Chinese, FLEURS (CER) | 10.1% | 9.1% | 9.8% | **8.0%** |
-| Chinese, AISHELL-1 (CER) | 1.9% | **1.2%** | 4.2% | 2.7% |
+| Japanese conversations (CER) | 14.3% | 10.8% | 8.1% | **6.6%** |
+| Japanese, FLEURS (CER) | 9.5% | 6.3% | 5.2% | **3.1%** |
+| Korean, FLEURS (CER) | 5.3% | 3.7% | 3.0% | **2.1%** |
+| Chinese, FLEURS (CER) | 10.1% | 9.4% | 9.8% | **7.8%** |
+| Chinese, AISHELL-1 (CER) | 1.9% | **1.2%** | 4.0% | 2.5% |
 | Cantonese, FLEURS (CER) | 6.9% | **5.5%** | not supported | not supported |
-| English, LibriSpeech (WER) | 3.2% | 2.9% | 2.9% | **2.8%** |
-| German / Spanish / French, FLEURS (WER) | 6.8 / 6.1 / 10.0% | 4.0 / 5.0 / 9.2% | 4.9 / 4.6 / 6.3% | **3.8 / 3.8 / 5.0%** |
+| English, LibriSpeech (WER) | 3.2% | 2.9% | 2.9% | **2.7%** |
+| German / Spanish / French, FLEURS (WER) | 5.9 / 6.1 / 9.9% | **3.9** / 4.9 / 9.4% | 5.0 / 4.6 / 6.5% | 4.0 / **3.9** / **5.1**% |
+| Download, Q8_0 | 1.2 GB | 2.8 GB | 0.5 GB | 2.3 GB |
+
+All columns are the Q8_0 models. They score like the original weights: run both ways, the
+gap on these sets is at most about one point, in either direction.
 
 - **Japanese, Korean**: Cohere. Nano is the light choice and beats Qwen3-ASR 1.7B; 2B is
   the most accurate, on a GPU.
-- **English, German, Spanish, French**: Cohere 2B on a GPU. Nano is the light choice here
-  too: level with Qwen3-ASR 1.7B in English, ahead in Spanish and French, behind in German.
+- **English, German, Spanish, French**: Cohere 2B on a GPU (in German Qwen3-ASR 1.7B is
+  level with it). Nano is the light choice here too: level with Qwen3-ASR 1.7B in English,
+  ahead in Spanish and French, behind in German.
 - **Chinese**: Qwen3-ASR 1.7B or Cohere 2B; Nano falls behind on read Mandarin.
 - **Cantonese and the other languages only Qwen3-ASR has**: Qwen3-ASR, 1.7B where the
   machine allows it.
@@ -83,15 +92,14 @@ make gpu        # CPU plus --device gpu (Metal on macOS, Vulkan elsewhere; needs
                 # and on macOS the Metal Toolchain: xcodebuild -downloadComponent MetalToolchain)
 ```
 
-The model is downloaded on first use (the int8 copy of
-[0.6B](https://huggingface.co/quickasr/Qwen3-ASR-0.6B-q8), 1.2 GB) into
-`~/.cache/quickasr`; `-m 1.7b` picks the [1.7B](https://huggingface.co/quickasr/Qwen3-ASR-1.7B-q8)
-one, more accurate and about half as fast. `quickasr models` lists them, and
-`quickasr download 1.7b` fetches one ahead of time. `-d <dir>` takes a model directory
-instead, e.g. from `./download_model.sh` (interactive, original bf16 weights too).
+The model is downloaded on first use (Qwen3-ASR 0.6B) into `~/.cache/quickasr`;
+`-m 1.7b` picks the 1.7B one, more accurate and about half as fast. `quickasr models`
+lists them, and `quickasr download 1.7b` fetches one ahead of time. `-d <dir>` takes a
+model directory instead: an official Hugging Face download or a GGUF model with its
+mmproj file ([docs/usage.md](docs/usage.md#models-and-input)).
 
 quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages), on the CPU or
-the GPU: `-m cohere-nano` (0.9 GB) or `-m cohere` (4.3 GB); see [docs/cohere.md](docs/cohere.md).
+the GPU: `-m cohere-nano` or `-m cohere`; see [docs/usage.md](docs/usage.md#cohere-transcribe-2).
 ```bash
 quickasr --stdin --stream -m cohere-nano --language ja
 ```
@@ -137,8 +145,7 @@ Common options:
 | `--speech-gate <p>` | With `--stream` and `--language`: skip steps the model itself calls speech-free, so noise is not written as text (default `0.5`, `0` turns it off) |
 | `--silent` / `--debug` | Only the text on stdout / verbose diagnostics on stderr |
 
-`quickasr -h` shows the common options, `quickasr --help-all` every one. `./quickasr quantize <model_dir> <out_dir>` writes an
-int8 copy of a model, smaller and lighter on memory, on the CPU and the GPU.
+`quickasr -h` shows the common options, `quickasr --help-all` every one.
 
 ## From AI Agents
 
@@ -153,13 +160,12 @@ Other agents: tell them to run `npx -y quickasr <file> --silent` and read stdout
 
 ## Documentation
 
-- [docs/streaming.md](docs/streaming.md): how streaming works, defaults, `--stream-json` and its event log, picking `--stream-chunk-sec`, `--monitor`
-- [docs/usage.md](docs/usage.md): offline and segmented modes, `--past-text`, silence skipping, GPU devices, int8 models, language, prompt, stdin
+- [docs/streaming.md](docs/streaming.md): how streaming works (Qwen3-ASR and Cohere), defaults, `--stream-json` and its event log, picking `--stream-chunk-sec`, `--monitor`
+- [docs/usage.md](docs/usage.md): models and their formats (GGUF too), Cohere's differences, offline and segmented modes, `--past-text`, silence skipping, GPU devices, language, prompt, stdin
 - [docs/performance.md](docs/performance.md): all benchmarks and memory use
 - [docs/c-api.md](docs/c-api.md): the C library (`quickasr.h`, `make lib`) for embedding quickasr
-- [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests
-- [docs/cohere.md](docs/cohere.md): Cohere Transcribe 2 models, results, how their streaming works
-- [MODEL.md](MODEL.md): model architecture and weight format
+- [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests, debug switches
+- [MODEL.md](MODEL.md): model architecture and weight formats (safetensors, GGUF)
 
 ## License
 

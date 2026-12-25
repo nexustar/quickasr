@@ -65,7 +65,7 @@ void qwen_argmax_matvec_bf16_multi(const float *x, int ldx, const uint16_t *W_bf
                                    int in_dim, int out_dim, int nx, int *best);
 
 /* Int8 weights, row-major, one scale per 32; pointers into the mapped file.
- * Either q8-1 (quickasr quantize): qs and d apart, f32 scales; or Q8_0 (GGUF):
+ * Either q8-1 (int8 safetensors of earlier releases): qs and d apart, f32 scales; or Q8_0 (GGUF):
  * blk, per 32 values a f16 scale and the 32 values. With blk2 set, the rows of
  * blk and blk2 interleave (fused gate and up): row 2r is blk's r, 2r+1 blk2's. */
 #define QWEN_Q8_BLOCK 32
@@ -129,9 +129,6 @@ void qwen_w_qkv(float *q, float *k, float *v, const float *x,
 void qwen_w_matvec_multi(float *y, int ldy, const float *x, int ldx, const qwen_w_t *w, int nx);
 void qwen_w_qkv_multi(float *q, float *k, float *v, const float *x, int ldx,
                       const qwen_w_t *wq, const qwen_w_t *wk, const qwen_w_t *wv, int nx);
-
-/* Quantize a f32 [rows, cols] matrix (quickasr quantize). */
-void qwen_q8_from_f32(int8_t *qs, float *d, const float *src, int rows, int cols);
 
 /* seq=1: x is quantized to int8 blocks and dotted with int8 weights;
  * seq>1: weights are dequantized to f32 and multiplied with BLAS. */

@@ -1,150 +1,174 @@
 # Performance and Memory
 
 Measured on an **Apple M1 Pro** (6 performance + 2 efficiency cores, 14-core GPU, 16 GB)
-with a `make gpu` build and the default threads (the 6 performance cores). Times are the
-`Inference` line of the summary (model loading excluded), median of 3 runs. The offline
-and whole-file streaming tables use the clips in `samples/`.
+with a `make gpu` build and the default threads (the 6 performance cores). Unless a table
+says otherwise the models are the 8-bit GGUF files (Q8_0); [Model formats](#model-formats)
+compares them with the original weights.
 
-## Real-time Streaming Latency
+- [Live streaming latency](#live-streaming-latency): audio fed in real time
+- [Files](#files): how fast a recording is transcribed
+- [Memory](#memory)
+- [Model formats](#model-formats): Q8_0 and the original BF16 weights
+
+The README's table is taken from this page: file speed offline (`-S 30` for Qwen3-ASR)
+and with `--stream`, the *shown* p50 at 2 s chunks, and the `--stream` memory.
+
+## Live Streaming Latency
 
 The main use case: audio fed to `--stdin --stream --stream-json` at 1x, 180 s each of
 Chinese (AISHELL-1 test) and English (LibriSpeech test-clean) speech, built and scored
 with the scripts in [bench/](../bench/README.md) (the audio is downloaded, not in the
-repository). Latency is the time from the end of a
-word in the audio to its appearance: *shown* counts the provisional `tail`, *committed*
-only final text. Seconds, p50 / p90:
+repository). Latency is the time from the end of a word in the audio to its appearance:
+*shown* counts the provisional `tail`, *committed* only final text. Seconds, p50 / p90:
 
 | Model, device, chunk | zh shown | zh committed | en shown | en committed | busy (zh / en) | CER zh / WER en |
 |---|---|---|---|---|---|---|
-| 0.6B, CPU, 2 s | 1.35 / 2.24 | 3.99 / 5.42 | 1.58 / 2.57 | 3.69 / 5.14 | 28% / 32% | 2.7% / 2.5% |
-| 0.6B, GPU, 2 s | 1.11 / 1.94 | 3.74 / 5.03 | 1.30 / 2.27 | 3.37 / 4.75 | 14% / 17% | 2.5% / 2.5% |
-| 1.7B, CPU, 2 s | 1.96 / 2.93 | 4.72 / 6.02 | 2.22 / 3.27 | 4.34 / 5.74 | 60% / 66% | 1.1% / 2.5% |
-| 1.7B, GPU, 2 s | 1.29 / 2.17 | 4.01 / 5.78 | 1.46 / 2.48 | 3.54 / 5.04 | 25% / 29% | 1.1% / 1.8% |
-| 0.6B, CPU, 1 s | 0.74 / 1.37 | 3.12 / 4.27 | 1.00 / 1.73 | 2.39 / 3.29 | 48% / 53% | 2.5% / 1.8% |
-| 0.6B, GPU, 1 s | 0.52 / 1.12 | 2.89 / 4.07 | 0.73 / 1.45 | 2.11 / 3.06 | 22% / 26% | 2.5% / 2.5% |
-| 1.7B, GPU, 1 s | 0.62 / 1.21 | 3.18 / 4.30 | 0.83 / 1.57 | 2.27 / 3.14 | 38% / 44% | 0.9% / 1.8% |
-| 1.7B, CPU, 1 s | 1.52 / 2.74 | 4.27 / 5.85 | 4.87 / 9.60 | 6.55 / 11.37 | 96% / 104% | 0.9% / 1.8% |
+| Qwen3-ASR 0.6B, CPU, 2 s | 1.29 / 2.14 | 3.95 / 5.45 | 1.53 / 2.49 | 3.60 / 4.85 | 26% / 30% | 2.7% / 2.0% |
+| Qwen3-ASR 0.6B, GPU, 2 s | 1.09 / 1.92 | 3.83 / 5.34 | 1.31 / 2.28 | 3.42 / 4.68 | 15% / 18% | 2.2% / 2.0% |
+| Qwen3-ASR 1.7B, CPU, 2 s | 1.77 / 2.66 | 4.54 / 6.06 | 2.02 / 3.08 | 4.10 / 5.36 | 52% / 58% | 1.1% / 1.4% |
+| Qwen3-ASR 1.7B, GPU, 2 s | 1.23 / 2.17 | 4.06 / 5.53 | 1.43 / 2.44 | 3.51 / 4.74 | 23% / 27% | 1.1% / 1.4% |
+| Cohere Nano, CPU, 2 s | 0.95 / 1.87 | 3.06 / 4.00 | 1.13 / 2.07 | 3.60 / 4.73 | 12% / 12% | 3.4% / 1.6% |
+| Cohere Nano, GPU, 2 s | 0.89 / 1.81 | 2.99 / 3.95 | 1.06 / 2.02 | 3.54 / 4.67 | 9% / 9% | 3.4% / 1.6% |
+| Cohere 2B, CPU, 2 s | 1.59 / 2.49 | 3.75 / 4.83 | 1.71 / 2.68 | 4.18 / 5.28 | 44% / 42% | 2.5% / 1.6% |
+| Cohere 2B, GPU, 2 s | 1.23 / 2.12 | 3.36 / 4.42 | 1.35 / 2.30 | 3.80 / 4.89 | 24% / 24% | 2.5% / 1.6% |
+| Qwen3-ASR 0.6B, CPU, 1 s | 0.75 / 1.35 | 3.16 / 4.21 | 0.92 / 1.64 | 2.33 / 3.22 | 44% / 48% | 2.2% / 2.0% |
+| Qwen3-ASR 0.6B, GPU, 1 s | 0.53 / 1.12 | 2.90 / 4.00 | 0.72 / 1.41 | 2.11 / 3.01 | 24% / 26% | 2.7% / 2.0% |
+| Qwen3-ASR 1.7B, CPU, 1 s | 1.17 / 1.85 | 3.85 / 5.05 | 2.13 / 3.34 | 3.64 / 4.96 | 87% / 96% | 0.9% / 2.0% |
+| Qwen3-ASR 1.7B, GPU, 1 s | 0.62 / 1.25 | 3.23 / 4.30 | 0.84 / 1.60 | 2.28 / 3.15 | 38% / 43% | 1.8% / 1.4% |
+| Cohere Nano, CPU, 1 s | 0.45 / 1.08 | 1.52 / 2.22 | 0.61 / 1.34 | 2.05 / 2.92 | 23% / 24% | 3.6% / 1.6% |
+| Cohere Nano, GPU, 1 s | 0.38 / 1.04 | 1.47 / 2.17 | 0.53 / 1.24 | 1.96 / 2.83 | 16% / 17% | 3.6% / 1.6% |
+| Cohere 2B, CPU, 1 s | 0.99 / 1.64 | 2.05 / 2.72 | 1.13 / 1.91 | 2.60 / 3.47 | 79% / 78% | 1.8% / 1.6% |
+| Cohere 2B, GPU, 1 s | 0.65 / 1.29 | 1.70 / 2.36 | 0.80 / 1.55 | 2.25 / 3.14 | 44% / 44% | 1.8% / 1.6% |
 
-*busy* is compute time as a share of the audio duration. Everything keeps up except 1.7B
-on the CPU with 1 s chunks, which runs at the limit and on English falls behind, so its
-latency grows over the stream.
-Committed text trails the shown text: the last 5 tokens (rollback) stay open, text is
-committed only once two steps decoded it the same, and the first chunks are not
-committed at all. A pause commits everything at once. Word end times come from segment timestamps interpolated per character, so the
-latencies are approximate.
+*busy* is compute time as a share of the audio duration. Everything keeps up; Qwen3-ASR
+1.7B on the CPU with 1 s chunks runs at the limit, and on English shows text no sooner
+than with 2 s chunks. The error rates are those of these two 180 s streams only, where
+two or three errors are half a point; the README compares the models on larger sets.
 
-### Int8 Models (`quickasr quantize`)
+Committed text trails the shown text. Qwen3-ASR keeps the last 5 tokens open (rollback),
+commits text only once two steps decoded it the same, and commits nothing during the first
+chunks. Cohere commits what its last steps agree on. A pause commits everything at once.
+Word end times come from segment timestamps interpolated per character, so the latencies
+are approximate.
 
-Same streams and machine, CPU, 2 s chunks, 180 s each. Peak RSS includes mapped pages.
+With `--device gpu` the CPU has little to do: 0.05-0.07 s of CPU time per second of audio
+for Qwen3-ASR and Cohere Nano, 0.20 s for Cohere 2B (the CTC alignment and the stream
+logic stay on the CPU), against 0.3-1.8 s on the CPU path.
 
-| Model | Format | err zh / en | CPU s per s of audio (zh / en) | shown p50 zh / en | Peak RSS |
-|---|---|---|---|---|---|
-| 0.6B | bf16 | 2.68% / 2.48% | 0.73 / 0.92 | 1.33 / 1.57 | 3.0 GB |
-| 0.6B | int8 | 2.46% / 2.48% | 0.64 / 0.80 | 1.33 / 1.55 | 2.3 GB |
-| 1.7B | bf16 | 1.12% / 2.48% | 1.76 / 2.10 | 2.00 / 2.30 | 7.0 GB |
-| 1.7B | int8 | 1.12% / 2.48% | 1.49 / 1.80 | 1.88 / 2.15 | 4.5 GB |
+## Files
 
-The model files are 1.18 GB (0.6B) and 2.84 GB (1.7B). The output layer stays bf16; an
-int8 one was 2-4% faster but flips near-tied tokens. On an x86-64 VM (AVX2), 0.6B int8
-took as long as bf16 on 180 s of offline audio and peaked 0.65 GB lower (2.97 vs 3.6 GB).
-The quantized file is byte-identical whether it is written on ARM or x86-64.
+`119s_theres_supposed_to_be_another_broadcast.wav` (119 s, in `samples/`), times faster
+than real time, from the `Inference` line of the summary (model loading excluded), mean of
+2 runs:
 
-With `--device gpu` (Metal, same streams, real time) the int8 decoder runs as ggml Q8_0:
+| | Qwen3-ASR 0.6B | Qwen3-ASR 1.7B | Cohere Nano | Cohere 2B |
+|---|---|---|---|---|
+| CPU, offline | 15.8x (`-S 0`), 17.9x (`-S 30`) | 9.1x, 9.5x | 63x | 18.6x |
+| GPU, offline | 25.8x (`-S 0`), 27.0x (`-S 30`) | 15.8x, 16.0x | 88x | 29.4x |
+| CPU, `--stream` | 4.5x | 2.1x | 9.0x | 2.2x |
+| GPU, `--stream` | 9.4x | 5.1x | 16.7x | 4.9x |
 
-| Model | Format | err zh / en | busy zh / en | shown p50 zh / en | Peak RSS |
-|---|---|---|---|---|---|
-| 0.6B | bf16 | 2.68% / 2.48% | 15% / 18% | 1.09 / 1.31 | 4.2 GB |
-| 0.6B | int8 | 2.68% / 2.48% | 16% / 17% | 1.08 / 1.25 | 3.1 GB |
-| 1.7B | bf16 | 1.12% / 1.81% | 24% / 30% | 1.24 / 1.42 | 7.6 / 8.4 GB |
-| 1.7B | int8 | 1.12% / 1.81% | 23% / 28% | 1.22 / 1.38 | 6.8 GB |
+Cohere splits long audio itself (chunks of up to 35 s), so it has no `-S`. For recordings,
+offline mode is several times faster than `--stream`, which decodes its window again at
+every chunk. With 1 s chunks `--stream` costs nearly twice as much (Cohere Nano on the GPU
+9.3x, Qwen3-ASR 1.7B on the GPU 3.2x).
 
-The GPU is as fast either way; int8 saves the f16 copy of the decoder weights. On 66
-Japanese conversation clips (bandad, 1.7B, 4 s chunks) the character error rate was
-11.1% (bf16) and 11.1% (int8) on the CPU, 11.3% and 10.9% on the GPU.
+Speed depends on the audio: on the other two clips of that directory (45 s and 89 s)
+Qwen3-ASR 0.6B on the GPU runs at 40x and 16x with `-S 0`.
 
-## Offline Mode (Full + Segmented)
+Cohere scores better streaming than offline on long conversations: on 66 Japanese clips
+(93 min) Nano has a character error rate of 8.9% offline and 8.1% with `--stream`. The
+streaming windows are shorter, and speech the decoder leaves out of a window is decoded
+again ([streaming.md](streaming.md#how-cohere-transcribe-2-streams)), which offline mode
+does not do.
 
-| Setup | Audio | 0.6B CPU | 0.6B GPU | 1.7B CPU | 1.7B GPU |
-|-------|-------|----------|----------|----------|----------|
-| `samples/jfk.wav -S 0` | 11.0 s | 0.89 s (12.4x) | 0.51 s (21.6x) | 1.91 s (5.8x) | 1.21 s (9.1x) |
-| `45s_dont_be_afraid_of_me.wav -S 30 -W 3` | 45.0 s | 2.09 s (21.5x) | 1.12 s (40.2x) | 4.16 s (10.8x) | 2.54 s (17.7x) |
-| `89s_ill_come_back_down_as_soon_as.wav -S 30 -W 3` | 88.9 s | 8.88 s (10.0x) | 5.43 s (16.4x) | 18.81 s (4.7x) | 11.62 s (7.7x) |
+## Memory
 
-(x = times faster than real time.)
+Peak memory of the process on the 119 s file, model included. On the CPU this is the peak
+resident size: the model file is mapped and its pages count. On the GPU it is the peak
+memory footprint plus the weights Metal reads straight from the model file (0.4 GB for
+Qwen3-ASR 0.6B and Cohere Nano, 1.4 GB for Qwen3-ASR 1.7B, 2.1 GB for Cohere 2B), which
+macOS does not count as the process's.
 
-## Streaming Mode, Whole File (interactive `--stream`, 45 s clip)
+| | Qwen3-ASR 0.6B | Qwen3-ASR 1.7B | Cohere Nano | Cohere 2B |
+|---|---|---|---|---|
+| CPU, offline | 1.4 GB (`-S 30`) | 3.1 GB (`-S 30`) | 0.7 GB | 2.5 GB |
+| CPU, `--stream` | 1.5 GB | 3.2 GB | 0.9 GB | 2.6 GB |
+| GPU, offline | 1.2 GB (`-S 30`) | 2.8 GB (`-S 30`) | 0.6 GB | 2.3 GB |
+| GPU, `--stream` | 1.3 GB | 2.8 GB | 0.7 GB | 2.4 GB |
 
-| Setup | 0.6B | 1.7B |
-|-------|------|------|
-| CPU, encoder cache on (default) | 7.37 s (6.1x) | 13.22 s (3.4x) |
-| CPU, encoder cache off (`QWEN_STREAM_NO_ENC_CACHE=1`, single run) | 14.46 s (3.1x) | 24.50 s (1.8x) |
-| GPU | 2.90 s (15.5x) | 4.06 s (11.1x) |
+A long stream does not grow, since its window is bounded
+([streaming.md](streaming.md)): the live CPU runs above (180 s in real time) peak at the
+same sizes or lower.
 
-## Long-file Example (`119s_theres_supposed_to_be_another_broadcast.wav`, 119 s)
+Where it goes:
+- The weights, mapped from the model file. Q8_0 matrices are used as they are by the CPU
+  kernels and by ggml. Metal reads them from the mapping without a copy; the pages of
+  whatever was copied to the GPU are given back to the system.
+- On the CPU, encoder weights that are not Q8_0 (the Qwen3-ASR encoder is BF16) are
+  converted in every call; `QUICKASR_ENC_F32=1` keeps f32 copies instead (a little
+  faster, more memory).
+- The KV cache and the buffers of one decoding pass, which grow with the length of the
+  segment or window.
 
-| Mode | 0.6B CPU | 0.6B GPU | 1.7B CPU | 1.7B GPU |
-|------|----------|----------|----------|----------|
-| `--stream` | 27.6 s (4.3x) | 11.8 s (10.1x) | 61.6 s (1.9x) | 24.2 s (4.9x) |
-| `-S 0` | 9.1 s (13.1x) | 5.0 s (23.7x) | 17.1 s (7.0x) | 10.6 s (11.3x) |
-| `-S 30` | 8.1 s (14.7x) | 4.8 s (24.8x) | 16.7 s (7.1x) | 10.1 s (11.8x) |
+### Qwen3-ASR Offline: `-S 0` Grows With The Audio
 
-For prerecorded files, segmented offline mode is several times faster than `--stream`.
+Qwen3-ASR decodes a file in one pass by default (`-S 0`), so its buffers grow with the
+audio; a segmented run (`-S 20`, `-S 30`) stays flat. Peak memory, as defined above:
 
-## Memory Requirements
+| Audio | 0.6B CPU `-S 0` | 0.6B CPU `-S 20` | 0.6B GPU `-S 0` | 1.7B CPU `-S 0` | 1.7B CPU `-S 20` | 1.7B GPU `-S 0` |
+|---|---|---|---|---|---|---|
+| 11 s | 1.29 GB | 1.29 GB | 1.22 GB | 2.93 GB | 2.92 GB | 2.76 GB |
+| 45 s | 1.45 GB | 1.36 GB | 1.24 GB | 3.12 GB | 3.03 GB | 2.78 GB |
+| 89 s | 1.74 GB | 1.38 GB | 1.26 GB | 3.45 GB | 3.04 GB | 2.82 GB |
+| 119 s | 1.89 GB | 1.38 GB | 1.27 GB | 3.63 GB | 3.04 GB | 2.83 GB |
 
-Memory usage has two parts:
-- Static model footprint (allocated once at load time).
-- Runtime footprint (depends on input length and decoding mode).
-
-### Static Footprint (Model Load)
-
-These numbers come from the current implementation and model files:
-- Safetensors are memory-mapped.
-- Encoder BF16 weights are converted to F32 and kept in heap memory.
-- Decoder builds a fused gate/up matrix copy for faster decode.
-
-| Component | 0.6B | 1.7B |
-|-----------|------|------|
-| safetensors mmap files | 1.747 GiB | 4.376 GiB |
-| encoder copied F32 weights | 0.694 GiB | 1.183 GiB |
-| decoder extra heap (fused + norms) | 0.328 GiB | 1.313 GiB |
-| static total (theoretical) | 2.770 GiB | 6.871 GiB |
-
-### Runtime Scaling (Why `-S 0` Grows)
-
-For one segment, dominant runtime allocations scale with sequence length:
+For one segment the buffers scale with the sequence length:
 
 - `mel_frames ~= floor(audio_seconds * 100)`
 - `enc_tokens ~= 13 * floor(mel_frames / 100) + ceil((mel_frames % 100) / 8)`
 - `total_seq = enc_tokens + 15` (plus prompt/language/past-text tokens if used)
-- `prefill_len = total_seq - 1`
-- `pref_cap = next_pow2(prefill_len)`
-- `kv_max = prefill_len + 1024`
-
-Main growing buffers:
+- `prefill_len = total_seq - 1`, `pref_cap = next_pow2(prefill_len)`, `kv_max = prefill_len + 1024`
 - KV cache: `2 * 28 * kv_max * 1024 * 4` bytes
-- Prefill buffers:
-  - 0.6B: `77,824 * pref_cap` bytes
-  - 1.7B: `131,072 * pref_cap` bytes
+- Prefill buffers: `77,824 * pref_cap` bytes (0.6B), `131,072 * pref_cap` bytes (1.7B)
 
-Implications:
-- `-S 0` (full-audio decode) lets `total_seq` grow with audio duration, so peak memory increases with file length.
-- `-S 20` (or any segmented mode) bounds per-segment `total_seq`, so memory stays nearly flat as file length increases.
-- Enabling `--past-text yes` adds previous text tokens to each segment/chunk prompt and can increase memory again.
+In practice: for long files pick a segmented mode (`-S 20` or `-S 30`), which is also a
+little faster; keep `-S 0` for short files where the full context is worth it.
+`--past-text yes` adds the previous text to each segment's prompt and costs some memory
+again. Cohere always splits long audio, so it stays flat.
 
-### Measured Peak RSS (`--silent`)
+## Model Formats
 
-Measured on the Apple M1 Pro above. With `--device gpu` the f16 weights on the device
-count too (macOS reports unified GPU memory in the process RSS).
+The same 119 s file; offline is `-S 30` for Qwen3-ASR, memory is the `--stream` peak as
+defined above.
 
-| Audio length | 0.6B `-S 0` | 0.6B `-S 20` | 0.6B GPU `-S 0` | 1.7B `-S 0` | 1.7B `-S 20` | 1.7B GPU `-S 0` |
-|--------------|------------:|-------------:|----------------:|------------:|-------------:|----------------:|
-| 10.000s | 2.669 GiB | 2.674 GiB | 4.076 GiB | 6.572 GiB | 6.570 GiB | 8.558 GiB |
-| 45.000s | 2.848 GiB | 2.763 GiB | 4.099 GiB | 6.753 GiB | 6.664 GiB | 9.601 GiB |
-| 88.890s | 3.147 GiB | 2.783 GiB | 4.106 GiB | 7.099 GiB | 6.691 GiB | 9.516 GiB |
-| 119.262s | 3.271 GiB | 2.777 GiB | 4.142 GiB | 7.263 GiB | 6.678 GiB | 8.500 GiB |
+| Model | Format | Size | Offline, CPU / GPU | `--stream`, CPU / GPU | Memory, CPU / GPU |
+|---|---|---|---|---|---|
+| Qwen3-ASR 0.6B | GGUF Q8_0 | 1.2 GB | 17.9x / 27.0x | 4.5x / 9.4x | 1.5 / 1.3 GB |
+| | original (BF16) | 1.9 GB | 15.6x / 25.1x | 4.1x / 9.0x | 2.2 / 1.6 GB |
+| Qwen3-ASR 1.7B | GGUF Q8_0 | 2.8 GB | 9.5x / 16.0x | 2.1x / 5.1x | 3.2 / 2.8 GB |
+| | original (BF16) | 4.7 GB | 7.5x / 12.3x | 1.9x / 4.7x | 5.8 / 4.1 GB |
+| Cohere Nano | GGUF Q8_0 | 0.5 GB | 63x / 88x | 9.0x / 16.7x | 0.9 / 0.7 GB |
+| | original (BF16) | 0.9 GB | 58x / 87x | 8.8x / 17.2x | 1.3 / 1.0 GB |
+| Cohere 2B | GGUF Q8_0 | 2.3 GB | 18.6x / 29.4x | 2.2x / 4.9x | 2.6 / 2.4 GB |
+| | original (BF16) | 4.3 GB | 17.7x / 29.5x | 2.2x / 5.1x | 4.5 / 4.3 GB |
 
-In practice:
-- For long files, segmented mode is safer for both speed and memory.
-- Default is `-S 0`, so for large files explicitly pick segmented mode (`-S 20` or `-S 30`).
-- Use `-S 0` mainly for short files where full-context quality is worth the extra memory/time.
+Q8_0 stores the weight matrices as 8-bit integers with one scale per 32 weights. For
+Qwen3-ASR only the decoder is quantized; the Cohere files keep the model's CTC head.
+
+Accuracy is that of the original weights. Streaming on the GPU with 2 s chunks:
+
+| | 0.6B original | 0.6B Q8_0 | Nano original | Nano Q8_0 |
+|---|---|---|---|---|
+| Japanese conversations (CER) | 14.3% | 14.3% | 8.3% | 8.1% |
+| Chinese, AISHELL-1 (CER) | 1.9% | 1.9% | 4.0% | 4.0% |
+| English, LibriSpeech (WER) | 3.2% | 3.2% | 2.9% | 2.9% |
+| German / Spanish / French, FLEURS (WER) | 6.8 / 6.1 / 10.0% | 5.9 / 6.1 / 9.9% | 5.0 / 4.6 / 6.5% | 5.0 / 4.6 / 6.5% |
+| Japanese / Korean / Chinese, FLEURS (CER) | 9.5 / 4.9 / 10.1% | 9.5 / 5.3 / 10.1% | 5.3 / 3.0 / 9.8% | 5.2 / 3.0 / 9.8% |
+
+The two large models score like their originals too: on the Japanese conversations
+Qwen3-ASR 1.7B has 10.8% as Q8_0 against 11.1%, and Cohere 2B the same error rate in both
+formats.
+
+GGUF files from llama.cpp's own converter work as they are; its Cohere files have no CTC
+head ([usage.md](usage.md#models-and-input)).

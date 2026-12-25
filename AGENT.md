@@ -34,7 +34,11 @@ the code wins.
 - Before changing the stream loop, read "Stream loop internals" in docs/development.md
   (what each mechanism does, `QWEN_STREAM_NO_*` A/B switches).
 - Cohere: `qa_load()` picks it from `config.json`, the entry points dispatch to
-  `cohere_asr.c`; nothing else in the Qwen path knows about it (docs/cohere.md).
+  `cohere_asr.c`; nothing else in the Qwen path knows about it (docs/streaming.md,
+  docs/development.md "Cohere internals").
+- Model formats: GGUF is handled in `quickasr_gguf.c` alone, which presents its tensors
+  and files under the original safetensors names (MODEL.md); keep format checks out of
+  the inference code.
 - Kernels: dispatch in `qwen_asr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
   the other paths when optimizing one; no complexity for tiny wins.
 - Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`main.c` aside).

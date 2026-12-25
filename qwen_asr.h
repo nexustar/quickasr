@@ -299,11 +299,8 @@ qwen_ctx_t *qa_load(const char *model_dir);
  * twice their size in the file) instead of converting the bf16 ones in every call. */
 int qa_enc_f32(void);
 
-/* __metadata__ value of models from qwen_quantize_model(); bump on layout changes */
+/* __metadata__ value of the int8 safetensors models of earlier releases, still read */
 #define QWEN_Q8_FORMAT "q8-1"
-
-/* Write an int8 copy of a model to out_dir (see MODEL.md); 0 on success. */
-int qwen_quantize_model(const char *model_dir, const char *out_dir);
 
 /* Free all resources */
 void qwen_free(qwen_ctx_t *ctx);
