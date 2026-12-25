@@ -104,6 +104,11 @@ typedef struct {
 
     /* decoder state */
     float *kv_k, *kv_v;  /* [n_dec, CO_MAX_LEN, dkv] */
+    /* Buffers that grow with the window and are needed at every step (encoder front end
+     * x2, CTC logits): kept and only enlarged, since freed blocks of ever-changing sizes
+     * pile up in the allocator's cache */
+    float *scr[3];
+    size_t scr_cap[3];
     float *ck, *cv;      /* [n_dec, S_cap, dh] */
     int s_cap;
     int S;

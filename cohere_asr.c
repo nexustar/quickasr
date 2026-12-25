@@ -679,13 +679,23 @@ static void co_prof_init(void) {
     }
 }
 
+static float *co_scratch(co_model_t *m, int i, size_t n) {
+    if (n > m->scr_cap[i]) {
+        size_t cap = n + n / 4;
+        free(m->scr[i]);
+        m->scr[i] = (float *)malloc(cap * sizeof(float));
+        m->scr_cap[i] = m->scr[i] ? cap : 0;
+    }
+    return m->scr[i];
+}
+
 static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, float **ctc_out) {
     co_prof_init();
     PROF_START();
     int C = m->sub_ch, D = m->D;
     int H1 = (T - 1) / 2 + 1, W1 = CO_MEL / 2;
-    float *a = (float *)malloc((size_t)C * H1 * W1 * sizeof(float));
-    float *b = (float *)malloc((size_t)C * H1 * W1 * sizeof(float));
+    float *a = co_scratch(m, 0, (size_t)C * H1 * W1);
+    float *b = co_scratch(m, 1, (size_t)C * H1 * W1);
     co_conv0_t c0 = {b, mel, m->c0_wt, m->c0_b, T, H1, C};
     co_par(conv0_rows, &c0, H1);
     int H = H1, W = W1;
@@ -704,7 +714,6 @@ static float *co_encode(co_model_t *m, const float *mel, int T, int *out_S, floa
                 flat[(size_t)t * C * F + (size_t)c * F + f] = b[((size_t)t * F + f) * C + c];
     float *x = (float *)malloc((size_t)S * D * sizeof(float));
     qwen_w_linear(x, flat, &m->pre_out, m->pre_out_b, S);
-    free(a); free(b);
     PROF(P_SUB);
 
     int hd = m->hd, I = m->inter, K = m->ksize;
@@ -1186,7 +1195,8 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
 
     /* log-softmax over the vocabulary, kept only for the labels used and the blank */
     int V = m->ctc_V;
-    float *lg = (float *)malloc((size_t)S * V * sizeof(float));
+    float *lg = co_scratch(m, 2, (size_t)S * V);
+    if (!lg) { free(lab); return nh; }
     qwen_w_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
     int T = S * split, NS = 2 * L + 1;
     float *lp = (float *)malloc((size_t)S * (L + 1) * sizeof(float));  /* [S][L labels + blank] */
@@ -1199,7 +1209,6 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
         lp[(size_t)t * (L + 1) + L] = r[m->ablank] - lse[t];
     }
     free(lse);
-    free(lg);
     /* Viterbi over the CTC states blank, l0, blank, l1, ..., blank */
     float *dp = (float *)malloc((size_t)NS * sizeof(float)), *nd = (float *)malloc((size_t)NS * sizeof(float));
     unsigned char *bp = (unsigned char *)malloc((size_t)T * NS);
@@ -1418,6 +1427,7 @@ void cohere_free(void *cv) {
     co_gpu_free(m);
 #endif
     free(m->c0_wt); free(m->c2_wt); free(m->c5_wt);
+    for (int i = 0; i < 3; i++) free(m->scr[i]);
     free(m->c0_w); free(m->c0_b); free(m->c2_w); free(m->c2_b); free(m->c5_w); free(m->c5_b);
     free(m->c3_b); free(m->c6_b); free(m->pre_out_b); free(m->final_norm);
     if (m->enc_f32) { free((void *)m->c3.f); free((void *)m->c6.f); free((void *)m->pre_out.f); }
@@ -1995,7 +2005,7 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
  * committed text, and the tokens before the cut leave the forced prefix
  * (without a CTC head: at a quiet point, checked by decoding the head). Past
  * CO_FORCE_SEC without a cut, everything is committed and the window restarts.
- * docs/cohere.md describes the details.
+ * docs/streaming.md describes the details.
  * ======================================================================== */
 
 static double CO_TRIM_SEC = 15.0;   /* QUICKASR_COHERE_TRIM */
