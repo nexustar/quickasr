@@ -141,6 +141,8 @@ static void drop_range(void *base, size_t off, size_t n) {
 static size_t page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 #endif
 
+size_t multi_safetensors_page_size(void) { return page_size(); }
+
 void multi_safetensors_drop(multi_safetensors_t *ms, const void *p, size_t n) {
     for (int i = 0; ms && p && i < ms->num_shards; i++) {
         safetensors_file_t *sf = ms->shards[i];

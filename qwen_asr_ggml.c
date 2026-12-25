@@ -150,6 +150,7 @@ static int upload_q8(struct ggml_tensor *t, const qwen_q8_t *w, int first_row, i
 struct qa_ggml_files {
     multi_safetensors_t *ms;
     ggml_backend_buffer_t buf[SAFETENSORS_MAX_SHARDS];   /* a file used in place, or NULL */
+    size_t lo[SAFETENSORS_MAX_SHARDS], hi[SAFETENSORS_MAX_SHARDS];   /* the part of it that is */
     size_t in_place;
 };
 
@@ -164,12 +165,25 @@ qa_ggml_files_t *qa_ggml_files_new(ggml_backend_t dev, void *safetensors) {
     if (!f->ms || !props.caps.buffer_from_host_ptr || (copy && copy[0] == '1')) return f;
     for (int i = 0; i < f->ms->num_shards; i++) {
         safetensors_file_t *sf = f->ms->shards[i];
-        size_t biggest = 0;
+        /* Only the pages from the first Q8_0 tensor to the last: what lies outside
+         * (the token embeddings of a Qwen3-ASR file) is copied, and a page of the
+         * device buffer that the CPU has read stays in the process for good */
+        size_t biggest = 0, lo = sf->file_size, hi = 0, pg = multi_safetensors_page_size();
         for (int k = 0; k < sf->num_tensors; k++) {
             const safetensor_t *t = &sf->tensors[k];
-            if (t->dtype == DTYPE_Q8_0 && t->ptr && t->data_size > biggest) biggest = t->data_size;
+            if (t->dtype != DTYPE_Q8_0 || !t->ptr) continue;
+            size_t off = (size_t)((const char *)t->ptr - (const char *)sf->data);
+            if (t->data_size > biggest) biggest = t->data_size;
+            if (off < lo) lo = off;
+            if (off + t->data_size > hi) hi = off + t->data_size;
         }
-        if (biggest) f->buf[i] = ggml_backend_dev_buffer_from_host_ptr(d, sf->data, sf->file_size, biggest);
+        if (!biggest) continue;
+        lo = lo / pg * pg;
+        hi = (hi + pg - 1) / pg * pg;
+        if (hi > sf->file_size) hi = sf->file_size;
+        f->buf[i] = ggml_backend_dev_buffer_from_host_ptr(d, (char *)sf->data + lo, hi - lo, biggest);
+        f->lo[i] = lo;
+        f->hi[i] = hi;
     }
     return f;
 }
@@ -195,11 +209,19 @@ static int files_shard(const qa_ggml_files_t *f, const void *p, size_t n) {
     return -1;
 }
 
-/* Copied to the device: the file pages are not needed any more, unless the
- * file is used in place too (its mapping then backs a device buffer). */
+/* Copied to the device: the file pages are not needed any more, except those
+ * that back a device buffer. */
 static void files_drop(qa_ggml_files_t *f, const void *p, size_t n) {
     int s = files_shard(f, p, n);
-    if (s >= 0 && !f->buf[s]) multi_safetensors_drop(f->ms, p, n);
+    if (s < 0) return;
+    if (f->buf[s]) {
+        size_t off = (size_t)((const char *)p - (const char *)f->ms->shards[s]->data);
+        if (off + n > f->lo[s] && off < f->hi[s]) {
+            if (off >= f->lo[s]) return;
+            n = f->lo[s] - off;   /* the part before the buffer */
+        }
+    }
+    multi_safetensors_drop(f->ms, p, n);
 }
 
 static void files_drop_q8(qa_ggml_files_t *f, const qwen_q8_t *q) {
@@ -215,6 +237,7 @@ struct ggml_tensor *qa_ggml_new_w(qa_ggml_files_t *f, struct ggml_context *c, co
     if (t && q8 && w->q.blk && !w->q.blk2 && w->q.rows == w->out) {
         int s = files_shard(f, w->q.blk, ggml_nbytes(t));
         if (s >= 0 && f->buf[s] &&
+            (size_t)((const char *)w->q.blk - (const char *)f->ms->shards[s]->data) >= f->lo[s] &&
             ggml_backend_tensor_alloc(f->buf[s], t, (void *)w->q.blk) == GGML_STATUS_SUCCESS)
             f->in_place += ggml_nbytes(t);
     }
@@ -473,6 +496,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); free(g); return -1; }
 
     int bad = upload_bf16(g->tok_emb, dec->tok_embeddings_bf16);
+    files_drop(g->files, dec->tok_embeddings_bf16, (size_t)dim * cfg->vocab_size * sizeof(uint16_t));
     ggml_backend_tensor_set(g->norm, dec->norm, 0, (size_t)dim * sizeof(float));
     for (int i = 0; i < cfg->dec_layers && !bad; i++) {
         qwen_dec_layer_t *l = &dec->layers[i];

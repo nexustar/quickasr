@@ -75,6 +75,7 @@ void multi_safetensors_close(multi_safetensors_t *ms);
  * process. They are read from the file again if touched. Anything outside the
  * mapped files is left alone. */
 void multi_safetensors_drop(multi_safetensors_t *ms, const void *p, size_t n);
+size_t multi_safetensors_page_size(void);
 
 /* Find a tensor by name across all shards */
 const safetensor_t *multi_safetensors_find(const multi_safetensors_t *ms,
