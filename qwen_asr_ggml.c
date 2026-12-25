@@ -46,7 +46,7 @@ typedef struct {
     qa_ggml_files_t *files;
     struct ggml_context *wctx;
     ggml_backend_buffer_t wbuf;
-    struct ggml_tensor *tok_emb;    /* [dim, vocab] f16, tied lm_head */
+    struct ggml_tensor *tok_emb;    /* [dim, vocab] f16 or Q8_0, tied lm_head */
     /* decoder layer weights: f16, or Q8_0 for an int8 model */
     struct ggml_tensor *norm;
     gdec_layer_t layers[QWEN_MAX_DEC_LAYERS];
@@ -469,7 +469,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     struct ggml_init_params p = { (size_t)(16 * cfg->dec_layers + 4) * ggml_tensor_overhead(), NULL, true };
     g->wctx = ggml_init(p);
     struct ggml_context *c = g->wctx;
-    g->tok_emb = ggml_new_tensor_2d(c, GGML_TYPE_F16, dim, cfg->vocab_size);
+    g->tok_emb = qa_ggml_new_w(g->files, c, &dec->tok_emb);
     g->norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, dim);
     for (int i = 0; i < cfg->dec_layers; i++) {
         gdec_layer_t *L = &g->layers[i];
@@ -495,8 +495,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
     if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); free(g); return -1; }
 
-    int bad = upload_bf16(g->tok_emb, dec->tok_embeddings_bf16);
-    files_drop(g->files, dec->tok_embeddings_bf16, (size_t)dim * cfg->vocab_size * sizeof(uint16_t));
+    int bad = qa_ggml_upload_w(g->files, g->tok_emb, &dec->tok_emb);
     ggml_backend_tensor_set(g->norm, dec->norm, 0, (size_t)dim * sizeof(float));
     for (int i = 0; i < cfg->dec_layers && !bad; i++) {
         qwen_dec_layer_t *l = &dec->layers[i];

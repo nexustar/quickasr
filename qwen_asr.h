@@ -156,7 +156,7 @@ typedef struct {
 
 typedef struct {
     /* Token embeddings (tied with lm_head) */
-    uint16_t *tok_embeddings_bf16; /* [vocab_size, hidden] */
+    qwen_w_t tok_emb;              /* [vocab_size, hidden], the output layer too: bf16 or Q8_0 */
 
     /* Transformer layers */
     qwen_dec_layer_t layers[QWEN_MAX_DEC_LAYERS];

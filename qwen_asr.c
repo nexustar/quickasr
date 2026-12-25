@@ -501,14 +501,9 @@ static const int PROMPT_SUFFIX_BASE[] = {
 #define PREFIX_TAIL_LEN 6
 #define SUFFIX_BASE_LEN 6
 
-/* Convert a single token embedding from bf16 to f32 */
-static void tok_embed_bf16_to_f32(float *dst, const uint16_t *tok_emb_bf16,
-                                  int token_id, int dim) {
-    const uint16_t *src = tok_emb_bf16 + (size_t)token_id * dim;
-    for (int i = 0; i < dim; i++) {
-        uint32_t f32_bits = ((uint32_t)src[i]) << 16;
-        memcpy(&dst[i], &f32_bits, sizeof(float));
-    }
+/* A single token embedding as f32 */
+static void tok_embed_f32(float *dst, const qwen_w_t *tok_emb, int token_id) {
+    qwen_w_row(dst, tok_emb, token_id);
 }
 
 static double get_time_ms(void) {
@@ -800,25 +795,25 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     /* Embed prefix head: <|im_start|>system\n */
     int off = 0;
     for (int i = 0; i < PREFIX_HEAD_LEN; i++) {
-        tok_embed_bf16_to_f32(input_embeds + off * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              PROMPT_PREFIX_HEAD[i], dim);
+        tok_embed_f32(input_embeds + off * dim,
+                              &ctx->decoder.tok_emb,
+                              PROMPT_PREFIX_HEAD[i]);
         off++;
     }
 
     /* Embed optional prompt text (system content) */
     for (int i = 0; i < ctx->n_prompt_tokens; i++) {
-        tok_embed_bf16_to_f32(input_embeds + off * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              ctx->prompt_tokens[i], dim);
+        tok_embed_f32(input_embeds + off * dim,
+                              &ctx->decoder.tok_emb,
+                              ctx->prompt_tokens[i]);
         off++;
     }
 
     /* Embed prefix tail: <|im_end|>\n<|im_start|>user\n<|audio_start|> */
     for (int i = 0; i < PREFIX_TAIL_LEN; i++) {
-        tok_embed_bf16_to_f32(input_embeds + off * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              PROMPT_PREFIX_TAIL[i], dim);
+        tok_embed_f32(input_embeds + off * dim,
+                              &ctx->decoder.tok_emb,
+                              PROMPT_PREFIX_TAIL[i]);
         off++;
     }
 
@@ -833,16 +828,16 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     /* Embed suffix base: <|audio_end|><|im_end|>\n<|im_start|>assistant\n */
     int suffix_off = prefix_len + enc_seq_len;
     for (int i = 0; i < SUFFIX_BASE_LEN; i++) {
-        tok_embed_bf16_to_f32(input_embeds + (suffix_off + i) * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              PROMPT_SUFFIX_BASE[i], dim);
+        tok_embed_f32(input_embeds + (suffix_off + i) * dim,
+                              &ctx->decoder.tok_emb,
+                              PROMPT_SUFFIX_BASE[i]);
     }
 
     /* Optional forced-language suffix: "language X" + <asr_text> */
     for (int i = 0; i < ctx->n_force_prompt_tokens; i++) {
-        tok_embed_bf16_to_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              ctx->force_prompt_tokens[i], dim);
+        tok_embed_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
+                              &ctx->decoder.tok_emb,
+                              ctx->force_prompt_tokens[i]);
     }
 
     /* Optional past-text conditioning tokens (for segmented mode).
@@ -850,14 +845,14 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
      * restarts from a new ASR span instead of terminating immediately. */
     int past_off = suffix_off + suffix_len;
     for (int i = 0; i < n_past_tokens; i++) {
-        tok_embed_bf16_to_f32(input_embeds + (past_off + i) * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              past_tokens[i], dim);
+        tok_embed_f32(input_embeds + (past_off + i) * dim,
+                              &ctx->decoder.tok_emb,
+                              past_tokens[i]);
     }
     if (n_past_tokens > 0) {
-        tok_embed_bf16_to_f32(input_embeds + (past_off + n_past_tokens) * dim,
-                              ctx->decoder.tok_embeddings_bf16,
-                              QWEN_TOKEN_ASR_TEXT, dim);
+        tok_embed_f32(input_embeds + (past_off + n_past_tokens) * dim,
+                              &ctx->decoder.tok_emb,
+                              QWEN_TOKEN_ASR_TEXT);
     }
 
     /* ---- Decoder prefill ---- */
@@ -942,7 +937,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
         }
 
         /* Embed and generate next token */
-        tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
+        tok_embed_f32(tmp_embed, &ctx->decoder.tok_emb, token);
         token = qwen_decoder_forward(ctx, tmp_embed);
     }
 
@@ -2558,21 +2553,21 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 
         int off = 0;
         for (int i = 0; i < PREFIX_HEAD_LEN; i++) {
-            tok_embed_bf16_to_f32(input_embeds + off * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
-                                  PROMPT_PREFIX_HEAD[i], dim);
+            tok_embed_f32(input_embeds + off * dim,
+                                  &ctx->decoder.tok_emb,
+                                  PROMPT_PREFIX_HEAD[i]);
             off++;
         }
         for (int i = 0; i < ctx->n_prompt_tokens; i++) {
-            tok_embed_bf16_to_f32(input_embeds + off * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
-                                  ctx->prompt_tokens[i], dim);
+            tok_embed_f32(input_embeds + off * dim,
+                                  &ctx->decoder.tok_emb,
+                                  ctx->prompt_tokens[i]);
             off++;
         }
         for (int i = 0; i < PREFIX_TAIL_LEN; i++) {
-            tok_embed_bf16_to_f32(input_embeds + off * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
-                                  PROMPT_PREFIX_TAIL[i], dim);
+            tok_embed_f32(input_embeds + off * dim,
+                                  &ctx->decoder.tok_emb,
+                                  PROMPT_PREFIX_TAIL[i]);
             off++;
         }
 
@@ -2584,21 +2579,21 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 
         int suffix_off = prefix_len + enc_seq_len;
         for (int i = 0; i < SUFFIX_BASE_LEN; i++)
-            tok_embed_bf16_to_f32(input_embeds + (suffix_off + i) * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
-                                  PROMPT_SUFFIX_BASE[i], dim);
+            tok_embed_f32(input_embeds + (suffix_off + i) * dim,
+                                  &ctx->decoder.tok_emb,
+                                  PROMPT_SUFFIX_BASE[i]);
 
         for (int i = 0; i < ctx->n_force_prompt_tokens; i++)
-            tok_embed_bf16_to_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
-                                  ctx->force_prompt_tokens[i], dim);
+            tok_embed_f32(input_embeds + (suffix_off + SUFFIX_BASE_LEN + i) * dim,
+                                  &ctx->decoder.tok_emb,
+                                  ctx->force_prompt_tokens[i]);
 
         int text_off = suffix_off + suffix_len;
         for (int i = 0; i < n_prefix_tokens; i++)
-            tok_embed_bf16_to_f32(input_embeds + (text_off + i) * dim,
-                                  ctx->decoder.tok_embeddings_bf16,
+            tok_embed_f32(input_embeds + (text_off + i) * dim,
+                                  &ctx->decoder.tok_emb,
                                   pfx_cap > 0 ? pfx[i] :
-                                  raw_tokens[i < kept_head && prefix_offset > 0 ? i : prefix_offset + i], dim);
+                                  raw_tokens[i < kept_head && prefix_offset > 0 ? i : prefix_offset + i]);
 
         /* ---- Decoder prefill + first token ---- */
         t0 = get_time_ms();
@@ -2784,8 +2779,8 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 if (n_batch >= 2) {
                     int kv_base = ctx->kv_cache_len;
                     for (int i = 0; i < n_batch; i++)
-                        tok_embed_bf16_to_f32(tmp_embed + (size_t)i * dim,
-                                              ctx->decoder.tok_embeddings_bf16, batch[i], dim);
+                        tok_embed_f32(tmp_embed + (size_t)i * dim,
+                                              &ctx->decoder.tok_emb, batch[i]);
                     if (qwen_decoder_forward_batch(ctx, tmp_embed, n_batch, batch_pred) != 0) n_batch = 0;
                     ctx->kv_cache_len = kv_base;
                     draft_passes++;
@@ -2802,7 +2797,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 qwen_decoder_select_batch_row(batch_used);
                 token = batch_pred[batch_used++];
             } else {
-                tok_embed_bf16_to_f32(tmp_embed, ctx->decoder.tok_embeddings_bf16, token, dim);
+                tok_embed_f32(tmp_embed, &ctx->decoder.tok_emb, token);
                 token = qwen_decoder_forward(ctx, tmp_embed);
             }
 

@@ -605,52 +605,68 @@ void qwen_linear_bf16(float *y, const float *x, const uint16_t *W_bf16,
     qwen_linear(y, x, W_f32, b, seq_len, in_dim, out_dim);
 }
 
-/* Find argmax over a range of output rows [start, end).
- * Uses 2-row processing to amortize x vector loads (same as bf16_matvec_fused). */
-static void argmax_bf16_range(const float *x, const uint16_t *W_bf16,
-                               int in_dim, int start, int end,
-                               int *best_out, float *best_val_out) {
-    qwen_argmax_bf16_range_impl(x, W_bf16, in_dim, start, end, best_out, best_val_out);
+/* Find argmax over a range of output rows [start, end) of a bf16 or Q8_0 matrix.
+ * Strict > in row order: the first maximum wins. */
+static void argmax_range(const float *x, const qwen_w_t *w, int start, int end,
+                         int *best_out, float *best_val_out) {
+    if (!w->q.blk) {
+        qwen_argmax_bf16_range_impl(x, w->h, w->in, start, end, best_out, best_val_out);
+        return;
+    }
+    float y[64];
+    int best = start;
+    float best_val = -1e30f;
+    for (int o = start; o < end; o += 64) {
+        int e = o + 64 < end ? o + 64 : end;
+        qwen_q80_matvec_f32_impl(y, x, w->q.blk, w->in, o, e);
+        for (int i = 0; i < e - o; i++)
+            if (y[i] > best_val) { best_val = y[i]; best = o + i; }
+    }
+    *best_out = best;
+    *best_val_out = best_val;
+}
+
+static qwen_w_t w_of_bf16(const uint16_t *W_bf16, int in_dim, int out_dim) {
+    qwen_w_t w;
+    memset(&w, 0, sizeof(w));
+    w.h = W_bf16;
+    w.in = in_dim;
+    w.out = out_dim;
+    return w;
 }
 
 typedef struct {
     const float *x;
-    const uint16_t *W_bf16;
-    int in_dim;
-    int out_dim;
+    const qwen_w_t *w;
     int best_idx[QWEN_MAX_THREADS];
     float best_val[QWEN_MAX_THREADS];
 } argmax_task_t;
 
 static void argmax_worker(int tid, int n_threads, void *arg) {
     argmax_task_t *t = (argmax_task_t *)arg;
-    int chunk = (t->out_dim + n_threads - 1) / n_threads;
+    int chunk = (t->w->out + n_threads - 1) / n_threads;
     int start = tid * chunk;
     int end = start + chunk;
-    if (end > t->out_dim) end = t->out_dim;
+    if (end > t->w->out) end = t->w->out;
     if (start >= end) {
         t->best_val[tid] = -1e30f;
         t->best_idx[tid] = 0;
         return;
     }
-    argmax_bf16_range(t->x, t->W_bf16, t->in_dim, start, end,
-                      &t->best_idx[tid], &t->best_val[tid]);
+    argmax_range(t->x, t->w, start, end, &t->best_idx[tid], &t->best_val[tid]);
 }
 
-int qwen_argmax_matvec_bf16(const float *x, const uint16_t *W_bf16,
-                             int in_dim, int out_dim) {
+int qwen_w_argmax(const float *x, const qwen_w_t *w) {
     if (tp.n_threads <= 1) {
         int best;
         float best_val;
-        argmax_bf16_range(x, W_bf16, in_dim, 0, out_dim, &best, &best_val);
+        argmax_range(x, w, 0, w->out, &best, &best_val);
         return best;
     }
 
     argmax_task_t task;
     task.x = x;
-    task.W_bf16 = W_bf16;
-    task.in_dim = in_dim;
-    task.out_dim = out_dim;
+    task.w = w;
     parallel_for(argmax_worker, &task);
 
     int best = task.best_idx[0];
@@ -664,15 +680,58 @@ int qwen_argmax_matvec_bf16(const float *x, const uint16_t *W_bf16,
     return best;
 }
 
-int qwen_argmax_matvec_bf16_excl(const float *x, const uint16_t *W_bf16,
-                                  int in_dim, int out_dim, int excl) {
+int qwen_w_argmax_excl(const float *x, const qwen_w_t *w, int excl) {
     int b1 = -1, b2 = -1;
     float v1 = 0, v2 = 0;
-    if (excl > 0) argmax_bf16_range(x, W_bf16, in_dim, 0, excl, &b1, &v1);
-    if (excl + 1 < out_dim) argmax_bf16_range(x, W_bf16, in_dim, excl + 1, out_dim, &b2, &v2);
+    if (excl > 0) argmax_range(x, w, 0, excl, &b1, &v1);
+    if (excl + 1 < w->out) argmax_range(x, w, excl + 1, w->out, &b2, &v2);
     if (b1 < 0) return b2;
     if (b2 < 0) return b1;
     return v2 > v1 ? b2 : b1;
+}
+
+void qwen_w_row(float *dst, const qwen_w_t *w, int row) {
+    if (w->q.blk) {
+        int nb = w->in / QWEN_Q8_BLOCK;
+        const uint8_t *p = w->q.blk + (size_t)row * nb * QWEN_Q80_BLOCK_BYTES;
+        for (int b = 0; b < nb; b++, p += QWEN_Q80_BLOCK_BYTES) {
+            uint16_t h;
+            memcpy(&h, p, 2);
+            float d = qwen_f16_to_f32(h);
+            const int8_t *q = (const int8_t *)(p + 2);
+            for (int j = 0; j < QWEN_Q8_BLOCK; j++) dst[b * QWEN_Q8_BLOCK + j] = (float)q[j] * d;
+        }
+        return;
+    }
+    const uint16_t *src = w->h + (size_t)row * w->in;
+    for (int i = 0; i < w->in; i++) {
+        uint32_t bits = ((uint32_t)src[i]) << 16;
+        memcpy(&dst[i], &bits, sizeof(float));
+    }
+}
+
+typedef struct {
+    float *y;
+    const float *x;
+    const qwen_w_t *w;
+} w_rows_task_t;
+
+static void w_rows_worker(int tid, int n_threads, void *arg) {
+    w_rows_task_t *t = (w_rows_task_t *)arg;
+    int chunk = (t->w->out + n_threads - 1) / n_threads;
+    int start = tid * chunk;
+    int end = start + chunk < t->w->out ? start + chunk : t->w->out;
+    if (start < end) qwen_q80_matvec_f32_impl(t->y + start, t->x, t->w->q.blk, t->w->in, start, end);
+}
+
+void qwen_w_logits(float *y, const float *x, const qwen_w_t *w) {
+    if (!w->q.blk) {
+        qwen_linear_nobias_bf16(y, x, w->h, 1, w->in, w->out);
+        return;
+    }
+    w_rows_task_t task = { y, x, w };
+    if (tp.n_threads <= 1) w_rows_worker(0, 1, &task);
+    else parallel_for(w_rows_worker, &task);
 }
 
 /* ========================================================================
@@ -758,9 +817,7 @@ void qwen_matvec_bf16_qkv_multi(float *q, float *k, float *v, const float *x, in
 typedef struct {
     const float *x;
     int ldx;
-    const uint16_t *W_bf16;
-    int in_dim;
-    int out_dim;
+    const qwen_w_t *w;
     int nx;
     int *best_idx;      /* [QWEN_MAX_THREADS][nx] */
     float *best_val;
@@ -768,9 +825,9 @@ typedef struct {
 
 static void argmax_multi_worker(int tid, int n_threads, void *arg) {
     argmax_multi_task_t *t = (argmax_multi_task_t *)arg;
-    int chunk = (t->out_dim + n_threads - 1) / n_threads;
+    int chunk = (t->w->out + n_threads - 1) / n_threads;
     int start = tid * chunk;
-    int end = start + chunk < t->out_dim ? start + chunk : t->out_dim;
+    int end = start + chunk < t->w->out ? start + chunk : t->w->out;
     int *bi = t->best_idx + (size_t)tid * t->nx;
     float *bv = t->best_val + (size_t)tid * t->nx;
     for (int r = 0; r < t->nx; r++) { bi[r] = 0; bv[r] = -1e30f; }
@@ -781,7 +838,7 @@ static void argmax_multi_worker(int tid, int n_threads, void *arg) {
         for (int r = 0; r < t->nx; r++) {
             int b;
             float val;
-            argmax_bf16_range(t->x + (size_t)r * t->ldx, t->W_bf16, t->in_dim, b0, b1, &b, &val);
+            argmax_range(t->x + (size_t)r * t->ldx, t->w, b0, b1, &b, &val);
             if (b0 == start || val > bv[r]) { bv[r] = val; bi[r] = b; }
         }
     }
@@ -789,10 +846,15 @@ static void argmax_multi_worker(int tid, int n_threads, void *arg) {
 
 void qwen_argmax_matvec_bf16_multi(const float *x, int ldx, const uint16_t *W_bf16,
                                    int in_dim, int out_dim, int nx, int *best) {
+    qwen_w_t w = w_of_bf16(W_bf16, in_dim, out_dim);
+    qwen_w_argmax_multi(x, ldx, &w, nx, best);
+}
+
+void qwen_w_argmax_multi(const float *x, int ldx, const qwen_w_t *w, int nx, int *best) {
     int nt = tp.n_threads > 1 ? tp.n_threads : 1;
     int best_idx[QWEN_MAX_THREADS * QWEN_MULTI_MAX_X];
     float best_val[QWEN_MAX_THREADS * QWEN_MULTI_MAX_X];
-    argmax_multi_task_t task = { x, ldx, W_bf16, in_dim, out_dim, nx, best_idx, best_val };
+    argmax_multi_task_t task = { x, ldx, w, nx, best_idx, best_val };
     if (nt == 1) argmax_multi_worker(0, 1, &task);
     else parallel_for(argmax_multi_worker, &task);
     for (int r = 0; r < nx; r++) {

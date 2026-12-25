@@ -33,16 +33,6 @@ static float *load_f32(multi_safetensors_t *ms, const char *name) {
     return safetensors_get_f32(sf, t);
 }
 
-static uint16_t *load_bf16_direct(multi_safetensors_t *ms, const char *name) {
-    safetensors_file_t *sf = NULL;
-    const safetensor_t *t = multi_safetensors_find(ms, name, &sf);
-    if (!t) {
-        qa_log("decoder: weight not found: %s\n", name);
-        return NULL;
-    }
-    return safetensors_get_bf16_direct(sf, t);
-}
-
 /* A `quickasr quantize` weight: "<base>.q8" (I8) + "<base>.q8d" (F32 block scales). */
 static int load_q8(multi_safetensors_t *ms, const char *base, int rows, int cols, qwen_q8_t *w) {
     char name[512];
@@ -83,12 +73,12 @@ int qwen_decoder_load(qwen_decoder_t *dec, multi_safetensors_t *ms,
     char name[512];
     const char *pfx = cfg->hf_layout ? "model.language_model." : "thinker.model.";
 
-    /* Token embeddings (large, bf16 mmap direct) */
-    snprintf(name, sizeof(name), "%sembed_tokens.weight", pfx);
-    dec->tok_embeddings_bf16 = load_bf16_direct(ms, name);
-    if (!dec->tok_embeddings_bf16) return -1;
-
     int dim = cfg->dec_hidden;
+
+    /* Token embeddings: used from the mapped file as they are, bf16 or Q8_0 */
+    snprintf(name, sizeof(name), "%sembed_tokens.weight", pfx);
+    if (qa_load_w(ms, name, cfg->vocab_size, dim, &dec->tok_emb, "decoder")) return -1;
+
     int q_dim = cfg->dec_heads * cfg->dec_head_dim;
     int kv_dim = cfg->dec_kv_heads * cfg->dec_head_dim;
     int inter = cfg->dec_intermediate;
@@ -466,7 +456,7 @@ int qwen_decoder_prefill_row_probs(qwen_ctx_t *ctx, int row, const int *ids, int
         xn = (float *)malloc((size_t)dim * sizeof(float));
         if (!xn) { free(logits); return -1; }
         qwen_rms_norm(xn, ctx->pref_x + (size_t)row * dim, ctx->decoder.norm, 1, dim, cfg->dec_rms_norm_eps);
-        qwen_linear_nobias_bf16(logits, xn, ctx->decoder.tok_embeddings_bf16, 1, dim, vocab);
+        qwen_w_logits(logits, xn, &ctx->decoder.tok_emb);
     }
     float mx = logits[0];
     int best = 0;
@@ -600,7 +590,7 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
     /* Final norm + streaming argmax (no logits buffer needed) */
     qwen_rms_norm(x, x, dec->norm, 1, dim, eps);
     decoder_last_x = x;
-    return qwen_argmax_matvec_bf16(x, dec->tok_embeddings_bf16, dim, cfg->vocab_size);
+    return qwen_w_argmax(x, &dec->tok_emb);
 }
 
 /* Row buffers for qwen_decoder_forward_batch, grown on demand. */
@@ -693,7 +683,7 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
 
     ctx->kv_cache_len = pos + n;
     qwen_rms_norm(bx, bx, dec->norm, n, dim, eps);
-    qwen_argmax_matvec_bf16_multi(bx, dim, dec->tok_embeddings_bf16, dim, cfg->vocab_size, n, pred);
+    qwen_w_argmax_multi(bx, dim, &dec->tok_emb, n, pred);
     decoder_last_x = bx + (size_t)(n - 1) * dim;
     return 0;
 }
@@ -714,6 +704,5 @@ int qwen_decoder_next_excluding(qwen_ctx_t *ctx, int excl) {
     }
 #endif
     if (!decoder_last_x) return excl;
-    return qwen_argmax_matvec_bf16_excl(decoder_last_x, ctx->decoder.tok_embeddings_bf16,
-                                        ctx->config.dec_hidden, ctx->config.vocab_size, excl);
+    return qwen_w_argmax_excl(decoder_last_x, &ctx->decoder.tok_emb, excl);
 }

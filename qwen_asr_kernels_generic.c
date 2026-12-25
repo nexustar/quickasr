@@ -83,6 +83,23 @@ void qwen_q80_matvec_generic(float *y, const int8_t *xq, const float *xd,
     }
 }
 
+void qwen_q80_matvec_f32_generic(float *y, const float *x, const uint8_t *w, int in_dim,
+                                 int r0, int r1) {
+    int nb = in_dim / 32;
+    w += (size_t)r0 * nb * QWEN_Q80_BLOCK_BYTES;
+    for (int o = r0; o < r1; o++) {
+        float sum = 0.0f;
+        for (int b = 0; b < nb; b++, w += QWEN_Q80_BLOCK_BYTES) {
+            uint16_t h;
+            memcpy(&h, w, 2);
+            const int8_t *q = (const int8_t *)(w + 2);
+            float s = 0.0f;
+            for (int j = 0; j < 32; j++) s += (float)q[j] * x[b * 32 + j];
+            sum += s * qwen_f16_to_f32(h);
+        }
+        y[o - r0] = sum;
+    }
+}
 
 float qwen_dot_f32_generic(const float *a, const float *b, int n) {
     float sum = 0.0f;

@@ -601,5 +601,30 @@ void qwen_q80_matvec_avx(float *y, const int8_t *xq, const float *xd,
     }
 }
 
+void qwen_q80_matvec_f32_avx(float *y, const float *x, const uint8_t *w, int in_dim,
+                             int r0, int r1) {
+    int nb = in_dim / 32;
+    w += (size_t)r0 * nb * QWEN_Q80_BLOCK_BYTES;
+    for (int o = r0; o < r1; o++) {
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < nb; b++, w += QWEN_Q80_BLOCK_BYTES) {
+            const int8_t *q = (const int8_t *)(w + 2);
+            const float *xb = x + b * 32;
+            __m256 t0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                            _mm_loadl_epi64((const __m128i *)q))), _mm256_loadu_ps(xb));
+            __m256 t1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                            _mm_loadl_epi64((const __m128i *)(q + 8)))), _mm256_loadu_ps(xb + 8));
+            t0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i *)(q + 16)))), _mm256_loadu_ps(xb + 16), t0);
+            t1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                     _mm_loadl_epi64((const __m128i *)(q + 24)))), _mm256_loadu_ps(xb + 24), t1);
+            acc = _mm256_fmadd_ps(_mm256_add_ps(t0, t1), _mm256_set1_ps(q80_scale_avx(w)), acc);
+        }
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        y[o - r0] = _mm_cvtss_f32(s);
+    }
+}
 
 #endif /* __AVX2__ && __FMA__ */

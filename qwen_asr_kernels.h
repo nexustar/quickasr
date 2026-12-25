@@ -251,13 +251,18 @@ void qwen_compute_rope_neox(float *cos_out, float *sin_out, const int *positions
 void qwen_apply_rope_neox(float *x, const float *cos_vals, const float *sin_vals,
                             int seq, int n_heads, int head_dim);
 
-/* Streaming argmax: finds argmax(W_bf16 @ x) without materializing full logits.
- * Returns the index of the row with highest dot product. */
-int qwen_argmax_matvec_bf16(const float *x, const uint16_t *W_bf16,
-                             int in_dim, int out_dim);
+/* The token embeddings [vocab, dim], which are the output layer too: bf16 (h) or
+ * Q8_0 (q.blk). x is used as it is, and Q8_0 weights at the values they stand for. */
+/* argmax(W @ x) without materializing the logits: the row with the highest dot product */
+int qwen_w_argmax(const float *x, const qwen_w_t *w);
 /* Same, ignoring row `excl`: the runner-up when `excl` was the winner. */
-int qwen_argmax_matvec_bf16_excl(const float *x, const uint16_t *W_bf16,
-                                  int in_dim, int out_dim, int excl);
+int qwen_w_argmax_excl(const float *x, const qwen_w_t *w, int excl);
+/* Same for nx vectors (rows ldx apart) in one pass over the weights */
+void qwen_w_argmax_multi(const float *x, int ldx, const qwen_w_t *w, int nx, int *best);
+/* y [out] = W @ x */
+void qwen_w_logits(float *y, const float *x, const qwen_w_t *w);
+/* One row as f32 */
+void qwen_w_row(float *dst, const qwen_w_t *w, int row);
 
 /* ========================================================================
  * Threading
