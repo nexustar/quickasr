@@ -80,7 +80,7 @@ language, LibriSpeech 10 min each of test-clean and test-other, AISHELL-1 10 min
 
 Prebuilt binaries via npm (Linux x86-64/arm64, macOS 13.3+, Windows x86-64):
 ```bash
-npm install -g quickasr
+npm install -g quickasr       # or, with Python: uv tool install quickasr (pip install quickasr)
 ```
 
 Or without Node: download `quickasr-<version>-<platform>.tar.gz` (Windows: `.zip`) from
@@ -150,6 +150,56 @@ Common options:
 | `--silent` / `--debug` | Only the text on stdout / verbose diagnostics on stderr |
 
 `quickasr -h` shows the common options, `quickasr --help-all` every one.
+
+## As a Library
+
+The same engine runs in-process, offline or streaming (push audio as it arrives, read
+committed and provisional text):
+
+```js
+// Node (npm install quickasr): prebuilt, CPU and GPU
+const { Model, downloadModel } = require('quickasr');
+const model = await Model.load(await downloadModel('qwen-0.6b'), { device: 'gpu' });
+console.log(await model.transcribe('talk.wav'));
+const stream = model.stream({ language: 'en' });
+mic.on('data', (pcm) => stream.push(pcm));         // s16le Buffer, Int16Array or Float32Array
+for await (const { commit, tail } of stream) { /* commit: final; tail: provisional */ }
+```
+
+```python
+# Python (pip install quickasr): prebuilt, CPU and GPU
+import quickasr
+model = quickasr.Model(quickasr.download_model("qwen-0.6b"), device="gpu")
+print(model.transcribe("talk.wav"))
+with model.stream(language="en") as stream:        # stream.push(samples), stream.finish()
+    for commit, tail in stream: ...                # commit: final; tail: provisional
+```
+
+```go
+// Go (go get github.com/nexustar/quickasr): cgo, Accelerate or OpenBLAS
+path, _ := quickasr.DownloadModel(ctx, "qwen-0.6b", nil)
+m, _ := quickasr.LoadModel(path, nil)
+audio, _ := quickasr.ReadWAV("talk.wav")
+text, _ := m.Transcribe(ctx, audio, nil)
+s, _ := m.StartStream(&quickasr.StreamOptions{Language: "en"})   // s.Push(samples), s.Finish()
+for u, err := range s.Updates(ctx) { /* u.Commit: final; u.Tail: provisional */ }
+```
+
+```rust
+// Rust (quickasr = { git = "https://github.com/nexustar/quickasr" }): cc, Accelerate or OpenBLAS
+let model = quickasr::Model::load(quickasr::download_model("qwen-0.6b", Default::default())?, &Default::default())?;
+let text = model.transcribe(&quickasr::read_wav("talk.wav")?, &Default::default())?;
+let stream = model.stream(&Default::default())?;   // stream.push(&samples)?, stream.finish()?
+for update in stream.updates() { /* update?.commit: final; .tail: provisional */ }
+```
+
+In all of them `downloadModel` (`findModel`: without downloading) takes the names of `-m`,
+loading takes a path (your own model directory too), and the default device is the CPU.
+Audio is a WAV file or 16 kHz mono samples; other formats are the CLI's (through ffmpeg).
+The npm and Python packages have the GPU path; Go and Rust build the CPU one from source. For
+the GPU in Go and Rust, `make gpu-lib && make install` here, then `-tags quickasr_system` or
+the crate's `system` feature links that library (found with `pkg-config`). C: [docs/c-api.md](docs/c-api.md). One transcription or stream runs at a time
+per process.
 
 ## From AI Agents
 

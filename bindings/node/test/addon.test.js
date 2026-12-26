@@ -1,0 +1,248 @@
+'use strict';
+
+// Tests of the library API (Model, Stream) through the Node-API addon.
+//   QUICKASR_TEST_MODEL=<model dir> [QUICKASR_ADDON=<quickasr.node>] node --test bindings/node/test/
+// Without QUICKASR_TEST_MODEL only the model-free tests run.
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const q = require('..');
+
+const MODEL = process.env.QUICKASR_TEST_MODEL && path.resolve(process.env.QUICKASR_TEST_MODEL);
+const DEVICE = process.env.QUICKASR_TEST_DEVICE || 'cpu';
+const JFK = path.join(__dirname, '..', '..', '..', 'samples', 'jfk.wav');
+const needModel = { skip: !MODEL && 'QUICKASR_TEST_MODEL is not set' };
+
+const rejectsWith = (promise, code) => assert.rejects(promise, (e) => e.code === code || assert.fail(`${e.code}: ${e.message}`));
+
+const toInt16 = (x) => Int16Array.from(x, (v) => Math.max(-32768, Math.min(32767, Math.round(v * 32768))));
+
+// Feed audio in 100 ms pieces of the given type, then collect every update.
+async function streamAll(model, audio, kind, options) {
+  const s = model.stream(options);
+  const piece = 1600;
+  for (let i = 0; i < audio.length; i += piece) {
+    const f = audio.subarray(i, i + piece);
+    if (kind === 'float') s.push(f);
+    else {
+      const x = toInt16(f);
+      s.push(kind === 'int16' ? x : Buffer.from(x.buffer));
+    }
+  }
+  s.finish();
+  let commits = '';
+  let tail = null;
+  for await (const u of s) {
+    commits += u.commit;
+    tail = u.tail;
+  }
+  const text = s.text;
+  s.close();
+  return { commits, tail, text };
+}
+
+test('library basics', async () => {
+  assert.match(q.version(), /\S/);
+  assert.ok(q.listDevices().some((d) => d.name === 'cpu'));
+  const x = await q.readWav(JFK);
+  assert.ok(x instanceof Float32Array && x.length > 16000 * 10);
+  const y = await q.decodeWav(fs.readFileSync(JFK));
+  assert.strictEqual(y.length, x.length);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-测试-'));
+  fs.copyFileSync(JFK, path.join(dir, '语音.wav'));
+  assert.strictEqual((await q.readWav(path.join(dir, '语音.wav'))).length, x.length);
+  fs.rmSync(dir, { recursive: true });
+  await rejectsWith(q.readWav('no/such.wav'), 'QUICKASR_ERR_IO');
+  await rejectsWith(q.decodeWav(Buffer.from('not a WAV')), 'QUICKASR_ERR_IO');
+  await rejectsWith(q.decodeWav('x'), 'QUICKASR_ERR_INVALID');
+});
+
+test('load errors', async () => {
+  await rejectsWith(q.Model.load('no/such/dir'), 'QUICKASR_ERR_INVALID');
+});
+
+// Against a local server: a made-up model, an abort that leaves a partial file, a
+// resume.
+test('find and download a model', async (t) => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-测试-'));
+  const saved = { QUICKASR_CACHE: process.env.QUICKASR_CACHE, HF_ENDPOINT: process.env.HF_ENDPOINT };
+  let slow = true;
+  let started;
+  const firstByte = new Promise((r) => (started = r));
+  const server = http.createServer((req, res) => {
+    const body = Buffer.from('0123456789');
+    const from = Number((/bytes=(\d+)-/.exec(req.headers.range || '') || [0, 0])[1]);
+    res.writeHead(from ? 206 : 200, {
+      'content-length': body.length - from,
+      'content-range': `bytes ${from}-${body.length - 1}/${body.length}`,
+    });
+    if (!slow) return res.end(body.subarray(from));
+    res.write(body.subarray(from, from + 4));
+    started();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  process.env.QUICKASR_CACHE = cache;
+  process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    for (const k in saved) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(cache, { recursive: true });
+  });
+
+  assert.strictEqual(await q.findModel(__dirname), __dirname);
+  await rejectsWith(q.findModel('no-such-model'), 'QUICKASR_ERR_INVALID');
+  await rejectsWith(q.findModel('qwen-0.6b'), 'QUICKASR_ERR_NOT_FOUND');
+  assert.strictEqual(q.listModels().filter((m) => m.default).length, 1);
+  assert.ok(q.listModels().every((m) => !m.downloaded && m.path.startsWith(cache) && m.bytes > 1e8));
+  const ac = new AbortController();
+  const p = q.downloadModel('qwen-0.6b', { signal: ac.signal });
+  await firstByte;
+  const t0 = Date.now();
+  ac.abort(new Error('enough'));
+  await assert.rejects(p, /enough/);
+  assert.ok(Date.now() - t0 < 2000);
+  slow = false;
+  const seen = [];
+  const dir = await q.downloadModel('qwen-0.6b', { onProgress: (done, total) => seen.push([done, total]) });
+  const info = q.listModels().find((m) => m.aliases.includes('qwen-0.6b'));
+  assert.ok(info.downloaded && info.path === dir, JSON.stringify(info));
+  assert.deepStrictEqual(seen.at(-1), [info.bytes, info.bytes]);
+  assert.ok(seen.every(([d], i) => i === 0 || d > seen[i - 1][0]), String(seen));
+  await q.downloadModel('qwen-0.6b', { onProgress: () => assert.fail('nothing to download') });
+  assert.strictEqual(await q.findModel('qwen-0.6b'), dir);
+  const files = fs.readdirSync(dir);
+  assert.ok(files.length > 1 && files.every((f) => fs.readFileSync(path.join(dir, f), 'latin1') === '0123456789'), String(files));
+});
+
+test('model', needModel, async (t) => {
+  const model = await q.Model.load(MODEL, { device: DEVICE });
+  t.after(() => model.close());
+  const audio = await q.readWav(JFK);
+
+  await t.test('info', () => {
+    assert.match(model.name, /qwen|cohere/);
+    assert.match(model.device, /cpu|gpu/);
+    assert.ok(model.languages.includes('English') || model.languages.includes('en'), String(model.languages));
+  });
+
+  let offline;
+  await t.test('transcribe: samples, file, WAV bytes', async () => {
+    offline = await model.transcribe(audio);
+    assert.match(offline, /ask not what your country can do for you/i);
+    assert.strictEqual(await model.transcribe(JFK), offline);
+    assert.strictEqual(await model.transcribe(fs.readFileSync(JFK)), offline);
+    assert.strictEqual(await model.transcribe(toInt16(audio)), offline);
+    assert.ok(model.stats().audioMs > 10000);
+  });
+
+  await t.test('transcribe: bad options', async () => {
+    await rejectsWith(model.transcribe(audio, { language: 'Klingon' }), 'QUICKASR_ERR_UNSUPPORTED');
+    await rejectsWith(model.transcribe(audio, { segmentSec: -1 }), 'QUICKASR_ERR_INVALID');
+    await rejectsWith(model.transcribe('no/such.wav'), 'QUICKASR_ERR_IO');
+    await rejectsWith(model.transcribe(Buffer.alloc(0)), 'QUICKASR_ERR_IO');
+    await rejectsWith(model.transcribe([1, 2]), 'QUICKASR_ERR_INVALID');
+    assert.throws(() => model.stream({ chunkSec: 0.5 }), (e) => e.code === 'QUICKASR_ERR_INVALID');
+  });
+
+  await t.test('stream: int16, Buffer and float input', async () => {
+    const a = await streamAll(model, audio, 'int16');
+    assert.match(a.text, /ask not what your country can do for you/i);
+    assert.strictEqual(a.commits.trim(), a.text);
+    assert.strictEqual(a.tail, '');
+    const b = await streamAll(model, audio, 'buffer');
+    assert.strictEqual(b.text, a.text);
+    const c = await streamAll(model, audio, 'float');
+    assert.match(c.text, /ask not/i);
+  });
+
+  await t.test('stream: timeout, BUSY while it runs', async () => {
+    const s = model.stream();
+    await rejectsWith(s.next(50), 'QUICKASR_TIMEOUT');
+    await rejectsWith(s.next(0.5), 'QUICKASR_TIMEOUT');
+    await rejectsWith(model.transcribe(audio), 'QUICKASR_ERR_BUSY');
+    assert.throws(() => model.stream(), (e) => e.code === 'QUICKASR_ERR_BUSY');
+    s.finish();
+    while ((await s.next()) !== null) {}
+    s.close();
+    assert.match(await model.transcribe(audio.subarray(0, 32000)), /\S/);
+  });
+
+  await t.test('cancel a transcription', async () => {
+    const long = new Float32Array(audio.length * 12);
+    for (let r = 0; r < 12; r++) long.set(audio, r * audio.length);
+    const p = model.transcribe(long);
+    await new Promise((r) => setTimeout(r, 300));
+    model.cancel();
+    await rejectsWith(p, 'QUICKASR_ERR_CANCELLED');
+    // Queued, not started yet
+    const q1 = model.transcribe(long);
+    await null;
+    model.cancel();
+    await rejectsWith(q1, 'QUICKASR_ERR_CANCELLED');
+    // By signal: before, right after, and while it runs
+    await assert.rejects(model.transcribe(long, { signal: AbortSignal.abort(new Error('early')) }), /early/);
+    for (const wait of [0, 200]) {
+      const ac = new AbortController();
+      const p2 = model.transcribe(long, { signal: ac.signal });
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      ac.abort();
+      await assert.rejects(p2, { name: 'AbortError' });
+    }
+    assert.match(await model.transcribe(audio.subarray(0, 32000)), /\S/);
+  });
+
+  await t.test('cancel a stream, close while next() waits', async () => {
+    const s = model.stream();
+    s.push(audio);
+    await s.next();
+    s.cancel();
+    while ((await s.next()) !== null) {}
+    assert.strictEqual(s.text, null);
+    s.close();
+
+    const s2 = model.stream();
+    const waiting = s2.next();
+    s2.close();
+    assert.strictEqual(await waiting, null);
+    assert.throws(() => s2.push(audio), (e) => e.code === 'QUICKASR_ERR_STATE');
+  });
+
+  await t.test('break out of for await', async () => {
+    const s = model.stream();
+    s.push(audio);
+    for await (const u of s) {
+      assert.ok(typeof u.commit === 'string');
+      break;
+    }
+    assert.throws(() => s.push(audio), (e) => e.code === 'QUICKASR_ERR_STATE');
+  });
+
+  await t.test('closed model', async () => {
+    const m2 = await q.Model.load(MODEL);
+    const pending = m2.transcribe(audio);
+    await null;
+    m2.close();
+    await rejectsWith(pending, 'QUICKASR_ERR_CANCELLED');
+    assert.throws(() => m2.stream(), (e) => e.code === 'QUICKASR_ERR_STATE');
+    assert.throws(() => m2.stats(), (e) => e.code === 'QUICKASR_ERR_STATE');
+  });
+});
+
+// A process that ends with a model loaded and a stream decoding exits normally
+test('exit while a stream runs', needModel, () => {
+  const code = `const q = require(${JSON.stringify(path.join(__dirname, '..'))});
+    q.Model.load(${JSON.stringify(MODEL || '')}, { device: ${JSON.stringify(DEVICE)} }).then(async (m) => {
+      const audio = await q.readWav(${JSON.stringify(JFK)});
+      const s = m.stream();
+      for (let i = 0; i < 4; i++) s.push(audio);
+      s.next().then(() => process.exit(7));
+    });`;
+  const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8' });
+  assert.strictEqual(r.status, 7, r.stderr);
+});

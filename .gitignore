@@ -10,6 +10,7 @@ venv312/
 qwen3-asr-0.6b/
 qwen3-asr-1.7b/
 __pycache__/
+*.egg-info/
 .DS_Store
 samples/extra
 Qwen3-ASR
@@ -42,5 +43,12 @@ quickasr.pc
 examples/c/transcribe
 tests/sdk_test
 
-# release build outputs (scripts/package-cli.sh, scripts/build-sdk-test.sh)
+# release build outputs (scripts/package-cli.sh, scripts/build-lib.sh)
 dist/
+/quickasr.node
+/pkg/
+.node-api/
+
+# Rust binding build outputs
+/target/
+/Cargo.lock

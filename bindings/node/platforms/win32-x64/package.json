@@ -8,7 +8,7 @@
     "url": "git+https://github.com/nexustar/quickasr.git"
   },
   "homepage": "https://github.com/nexustar/quickasr",
-  "files": ["quickasr*", "LICENSE*", "libggml*", "ggml*.dll"],
+  "files": ["quickasr*", "libquickasr*", "LICENSE*", "libggml*", "ggml*.dll"],
   "os": ["win32"],
   "cpu": ["x64"]
 }

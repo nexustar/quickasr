@@ -27,12 +27,22 @@ the code wins.
   `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`, `--cohere-check-only`.
 - Quality checks use only WAVs with a sibling `.txt`; `--generate-missing` /
   `--refresh-refs` (re)write those references.
+- Bindings (C API changes): `QUICKASR_ADDON=$PWD/quickasr.node QUICKASR_TEST_MODEL=<dir>
+  node --test bindings/node/test/addon.test.js` (Node, after `make lib`), `go test .`, `cargo test
+  --release`, `python3 bindings/python/tests/test_quickasr.py` (same env, and
+  `QUICKASR_LIBRARY=$PWD/libquickasr.dylib`).
 - After a change: build, run the focused checks for the area, `make test` unless trivial;
   update README.md and docs/ if behavior changed.
 
 ## Code
 
-- Layout: `src/` the C library, `cli/main.c`, `bindings/node/` (the npm packages).
+- Layout: `src/` the C library and the cgo package (Go and Rust compile every `.c` in it,
+  so nothing else goes there; first line `//go:build !quickasr_system`), `cli/`,
+  `bindings/` (Node with the npm packages, Python, Rust); `quickasr.go` and `Cargo.toml` are at
+  the root for Go and Cargo.
+- Library or CLI: quickasr's own knowledge goes into `src/`; terminal output, option names and
+  ffmpeg stay in `cli/`, which may call internal functions (docs/development.md).
+- Node, Python, Go and Rust APIs stay alike (docs/development.md); what they share goes into the C API.
 - Before changing the stream loop, read "Stream loop internals" in docs/development.md
   (what each mechanism does, `QWEN_STREAM_NO_*` A/B switches).
 - Cohere: `qa_load()` picks it from `config.json`, the entry points dispatch to
@@ -43,7 +53,9 @@ the code wins.
   the inference code.
 - Kernels: dispatch in `quickasr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
   the other paths when optimizing one; no complexity for tiny wins.
-- Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`cli/main.c` aside).
+- Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`cli/` aside).
+- Paths and strings are UTF-8, on Windows too: open files and read settings through `quickasr_fs.h`
+  (`qa_fopen`, `qa_getenv`, ...).
 - Naming: `qwen_*` is the pre-fork name, kept in old code. New code: `quickasr_*` public,
   `qa_*` internal, `QUICKASR_*` env vars. Files in `src/`: `qwen_*` and `cohere_*` for one
   model family, `quickasr_*` for the rest.

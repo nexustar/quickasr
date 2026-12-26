@@ -1,0 +1,177 @@
+// QUICKASR_TEST_MODEL=<model dir> [QUICKASR_TEST_DEVICE=gpu] cargo test
+// Without QUICKASR_TEST_MODEL only the model-free tests run.
+
+use quickasr::{CancelToken, DownloadOptions, Model, ModelOptions, Next, Status, Stream, StreamOptions, TranscribeOptions};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn jfk() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/jfk.wav")
+}
+
+fn says_jfk(s: &str) -> bool {
+    s.to_lowercase().contains("ask not what your country can do for you")
+}
+
+#[test]
+fn library() {
+    if !cfg!(feature = "system") {
+        assert_eq!(quickasr::version(), env!("CARGO_PKG_VERSION"));
+    }
+    let devices = quickasr::devices().unwrap();
+    assert_eq!((devices[0].name.as_str(), devices[0].kind.as_str()), ("cpu", "cpu"));
+    let x = quickasr::read_wav(jfk()).unwrap();
+    assert!(x.len() > 16000 * 10);
+    let y = quickasr::decode_wav(&std::fs::read(jfk()).unwrap()).unwrap();
+    assert_eq!(x.len(), y.len());
+    let copy = std::env::temp_dir().join(format!("语音-{}.wav", std::process::id()));
+    std::fs::copy(jfk(), &copy).unwrap();
+    assert_eq!(quickasr::read_wav(&copy).unwrap().len(), x.len());
+    std::fs::remove_file(&copy).unwrap();
+    assert_eq!(quickasr::read_wav("no/such.wav").unwrap_err().status, Status::Io);
+    assert_eq!(Model::load("no/such/dir", &ModelOptions::default()).err().unwrap().status, Status::Invalid);
+}
+
+// The only test that touches the environment, and no other reads it.
+#[test]
+fn find_and_download() {
+    let cache = std::env::temp_dir().join(format!("quickasr-测试-{}", std::process::id()));
+    std::env::set_var("QUICKASR_CACHE", &cache);
+    std::env::set_var("HF_ENDPOINT", "http://127.0.0.1:1"); // refuses
+    assert_eq!(quickasr::find_model("samples").unwrap(), PathBuf::from("samples"));
+    assert_eq!(quickasr::find_model("no-such-model").unwrap_err().status, Status::Invalid);
+    assert_eq!(quickasr::find_model("qwen-0.6b").unwrap_err().status, Status::NotFound);
+    // curl waits between its retries: cancel meanwhile
+    let token = CancelToken::new();
+    let t = std::thread::spawn({
+        let token = token.clone();
+        move || {
+            let mut seen = Vec::new();
+            let progress = Some(Box::new(|done: u64, total: u64| seen.push((done, total))) as Box<dyn FnMut(u64, u64)>);
+            let r = quickasr::download_model("qwen-0.6b", DownloadOptions { cancel: Some(token), progress });
+            (r, seen)
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    token.cancel();
+    let (r, seen) = t.join().unwrap();
+    let err = r.unwrap_err();
+    let models = quickasr::models().unwrap();
+    let info = models.iter().find(|m| m.aliases.contains(&"qwen-0.6b".to_string())).unwrap();
+    assert!(!info.downloaded && info.path.starts_with(&cache), "{info:?}");
+    assert_eq!(models.iter().filter(|m| m.is_default).count(), 1);
+    assert_eq!(seen, [(0, info.bytes)]);
+    assert!(matches!(err.status, Status::Cancelled | Status::Io), "{err}");
+    assert_eq!(quickasr::download_model("qwen-0.6b", DownloadOptions { cancel: Some(token), progress: None }).unwrap_err().status, Status::Cancelled);
+    std::fs::remove_dir_all(&cache).unwrap();
+}
+
+// The structs match quickasr.h: the C defaults come through field by field.
+#[test]
+fn option_layouts() {
+    let s = StreamOptions::default();
+    assert_eq!((s.chunk, s.max_new_tokens, s.skip_silence, s.speech_gate), (Duration::from_secs(2), 32, true, Some(0.5)));
+    assert_eq!((s.idle_flush, s.pause_reset, s.past_text), (Some(Duration::from_millis(800)), Some(Duration::from_millis(3000)), true));
+    let t = TranscribeOptions::default();
+    assert_eq!((t.segment, t.search, t.past_text, t.skip_silence), (None, Duration::from_secs(3), false, false));
+    assert_eq!(ModelOptions::default().enc_window, Duration::from_secs(8));
+}
+
+fn model() -> Option<(Model, Vec<f32>)> {
+    let dir = std::env::var("QUICKASR_TEST_MODEL").ok()?;
+    let opts = ModelOptions { device: std::env::var("QUICKASR_TEST_DEVICE").ok(), ..Default::default() };
+    Some((Model::load(dir, &opts).unwrap(), quickasr::read_wav(jfk()).unwrap()))
+}
+
+// One test with a model: the library runs one inference at a time.
+#[test]
+fn with_model() {
+    let Some((m, x)) = model() else {
+        eprintln!("QUICKASR_TEST_MODEL is not set: skipped");
+        return;
+    };
+    assert!(m.name().contains("qwen") || m.name().contains("cohere"));
+
+    // offline
+    let text = m.transcribe(&x, &TranscribeOptions::default()).unwrap();
+    assert!(says_jfk(&text), "{text}");
+    assert!(m.stats().audio > Duration::from_secs(10));
+    let bad = TranscribeOptions { language: Some("Klingon".into()), ..Default::default() };
+    assert_eq!(m.transcribe(&x, &bad).unwrap_err().status, Status::Unsupported);
+    let segments = TranscribeOptions { segment: Some(Duration::from_secs(5)), ..Default::default() };
+    assert!(!m.transcribe(&x, &segments).unwrap().is_empty());
+    assert!(m.languages().iter().any(|l| l == "English" || l == "en"), "{:?}", m.languages());
+
+    // stream, pushed from another thread while this one reads
+    let s = m.stream(&StreamOptions::default()).unwrap();
+    let mut commits = String::new();
+    let mut tail = String::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for f in x.chunks(1600) {
+                let v: Vec<i16> = f.iter().map(|a| (a * 32768.0).clamp(-32768.0, 32767.0) as i16).collect();
+                s.push_i16(&v).unwrap();
+            }
+            s.finish().unwrap();
+        });
+        for u in s.updates() {
+            let u = u.unwrap();
+            commits.push_str(&u.commit);
+            tail = u.tail;
+        }
+    });
+    let stext = s.text().unwrap();
+    assert!(says_jfk(&stext), "{stext}");
+    assert_eq!(commits.trim(), stext);
+    assert_eq!(tail, "");
+
+    // timeout, Busy, cancel
+    drop(s);
+    let s = m.stream(&StreamOptions::default()).unwrap();
+    assert_eq!(s.next_timeout(Duration::from_millis(50)).unwrap(), Next::Timeout);
+    assert_eq!(m.transcribe(&x, &TranscribeOptions::default()).unwrap_err().status, Status::Busy);
+    s.push(&x).unwrap();
+    assert!(s.next().unwrap().is_some());
+    s.cancel().unwrap();
+    while s.next().unwrap().is_some() {}
+    assert_eq!(s.text(), None);
+    assert_eq!(s.push(&x).unwrap_err().status, Status::State);
+    drop(s);
+
+    // cancel a transcription from another thread
+    let long: Vec<f32> = x.iter().copied().cycle().take(x.len() * 12).collect();
+    let t0 = Instant::now();
+    let err = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            m.cancel();
+        });
+        m.transcribe(&long, &TranscribeOptions::default()).unwrap_err()
+    });
+    assert_eq!(err.status, Status::Cancelled);
+    assert!(t0.elapsed() < Duration::from_secs(4));
+
+    // By token: at any moment around the start
+    for i in 0..20 {
+        let options = TranscribeOptions { cancel: Some(CancelToken::new()), ..Default::default() };
+        let token = options.cancel.clone().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200 * (i % 8)));
+            token.cancel();
+        });
+        assert_eq!(m.transcribe(&long, &options).unwrap_err().status, Status::Cancelled);
+        t.join().unwrap();
+    }
+
+    // A struct may hold both, and the stream outlives the model's other handles
+    struct Session {
+        model: Option<Model>,
+        stream: Stream,
+    }
+    let mut session = Session { stream: m.stream(&StreamOptions::default()).unwrap(), model: Some(m) };
+    session.model = None;
+    session.stream.push(&x).unwrap();
+    session.stream.finish().unwrap();
+    assert!(session.stream.updates().all(|u| u.is_ok()));
+    assert!(session.model.is_none() && says_jfk(&session.stream.text().unwrap()));
+}

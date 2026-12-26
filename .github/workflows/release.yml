@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: error
 
       # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
-      # C library's test program (scripts/build-sdk-test.sh)
+      # C library's test program (scripts/build-lib.sh)
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.key }}
@@ -100,7 +100,7 @@ jobs:
           if-no-files-found: error
 
       # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
-      # C library's test program (scripts/build-sdk-test.sh)
+      # C library's test program (scripts/build-lib.sh)
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.key }}
@@ -159,8 +159,39 @@ jobs:
           path: dist/sdktest-win32-x64/
           if-no-files-found: error
 
-  test:
+  # The Python wheels: the package and the files of each npm platform package but
+  # the Node addon, nothing compiled
+  wheels:
     needs: [build-linux, build-darwin, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: prebuild-*
+          path: bindings/node/platforms/
+          merge-multiple: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - run: |
+          pip install build
+          case "$GITHUB_REF" in refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;; *) version=0.0.0.dev0 ;; esac
+          for dir in bindings/node/platforms/*/; do
+            scripts/build-wheel.sh "$(basename "$dir")" "$version"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+
+  test:
+    needs: wheels
     strategy:
       fail-fast: false
       matrix:
@@ -225,6 +256,42 @@ jobs:
           chmod +x sdktest/sdk_test* || true
           ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav
           ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav gpu
+          ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav gpu --exit-running
+
+      # The npm package's library API: the Node addon next to the binary
+      - name: Node API tests
+        run: QUICKASR_TEST_MODEL=cache/models/qwen3-asr-0.6b node --test bindings/node/test/addon.test.js
+
+      # The Python package, from its wheel, on the oldest Python it takes
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.9'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels
+          path: wheels/
+
+      - name: Python API tests
+        run: |
+          python -m pip install -q numpy
+          python -m pip install -q --no-index --find-links wheels --pre quickasr
+          QUICKASR_TEST_MODEL=cache/models/qwen3-asr-0.6b python bindings/python/tests/test_quickasr.py
+          out=$(quickasr -d cache/models/qwen3-asr-0.6b samples/jfk.wav --silent)
+          echo "$out"
+          echo "$out" | grep -qi "ask not what your country can do for you"
+
+      # The Go package (cgo, built from source with the system OpenBLAS)
+      - name: Go API tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -q libopenblas-dev pkg-config
+          QUICKASR_TEST_MODEL=cache/models/qwen3-asr-0.6b go test -count=1 .
+
+      # The Rust crate (Cargo.toml, bindings/rust; the C library built by cc)
+      - name: Rust API tests
+        if: runner.os == 'Linux'
+        run: QUICKASR_TEST_MODEL=$PWD/cache/models/qwen3-asr-0.6b cargo test --release
 
       - uses: actions/download-artifact@v8
         with:
@@ -325,3 +392,18 @@ jobs:
           ' "$version"
           npm version "$version" --no-git-tag-version
           npm publish --access public --tag "$tag"
+
+  # PyPI must have this workflow as the project's trusted publisher
+  publish-pypi:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # trusted publishing (OIDC)
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

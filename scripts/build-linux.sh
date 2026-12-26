@@ -53,8 +53,10 @@ fi
 scripts/build-vulkan-tools.sh .vulkan
 export VULKAN_SDK=$PWD/.vulkan
 
-# The C library and its test program first (dist/); the CLI build below cleans their outputs
-scripts/build-sdk-test.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" \
+# The npm and Python packages' files and the test program first; the CLI build below, for
+# the release archive, cleans make's outputs
+scripts/fetch-node-api-headers.sh .node-api
+scripts/build-lib.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" NODE_API_INC="$PWD/.node-api/include" \
     OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a"
 
@@ -63,14 +65,18 @@ make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a"
 strip quickasr libggml*.so
 
-dir="bindings/node/platforms/$key"
-cp quickasr libggml*.so "$dir/"
-cp LICENSE "$dir/LICENSE"
-cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
-cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
 cp LICENSE bindings/node/LICENSE
+cli="dist/cli-$key"
+rm -rf "$cli"
+mkdir -p "$cli"
+cp quickasr libggml*.so "$cli/"
+for dir in "bindings/node/platforms/$key" "$cli"; do
+    cp LICENSE "$dir/LICENSE"
+    cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
+    cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
+done
 scripts/package-cli.sh "$key"
 
 echo "glibc requirement: $(objdump -T quickasr libggml*.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
 for f in quickasr libggml*.so; do echo "$f needs: $(objdump -p "$f" | awk '/NEEDED/{print $2}' | tr '\n' ' ')"; done
-ls -l "$dir"
+ls -l "bindings/node/platforms/$key" "$cli"

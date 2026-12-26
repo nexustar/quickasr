@@ -1,7 +1,7 @@
 {
   "name": "quickasr",
   "version": "0.0.0",
-  "description": "Low-latency speech-to-text runtime for consumer hardware, running Qwen3-ASR (prebuilt CLI binary)",
+  "description": "Low-latency speech-to-text runtime for consumer hardware, running Qwen3-ASR (prebuilt CLI and Node library)",
   "license": "MIT",
   "repository": {
     "type": "git",

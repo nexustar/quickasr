@@ -1,0 +1,32 @@
+[package]
+name = "quickasr"
+version = "0.8.0-alpha.1"
+edition = "2021"
+license = "MIT"
+description = "Speech to text on this machine (Qwen3-ASR, Cohere Transcribe 2), offline and streaming"
+repository = "https://github.com/nexustar/quickasr"
+keywords = ["asr", "speech-to-text", "transcription", "streaming", "qwen"]
+links = "quickasr"
+build = "bindings/rust/build.rs"
+include = ["/src/*.c", "/src/*.h", "/bindings/rust/build.rs", "/bindings/rust/src", "/README.md", "/LICENSE"]
+# Not on crates.io yet: a git dependency
+publish = false
+
+[lib]
+path = "bindings/rust/src/lib.rs"
+
+[[test]]
+name = "api"
+path = "bindings/rust/tests/api.rs"
+
+[features]
+# Link an installed libquickasr, found with pkg-config, instead of compiling the
+# sources: one built with `make gpu-lib` runs on the GPU
+system = []
+
+[dependencies]
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

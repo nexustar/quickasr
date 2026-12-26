@@ -1,7 +1,9 @@
 'use strict';
 
-// Locates the prebuilt quickasr binary for this machine. Used by the
-// quickasr launcher, and by programs that spawn the binary themselves.
+// binaryPath(): the prebuilt quickasr binary for this machine, for the
+// launcher and programs that run it themselves. Model and Stream: the
+// library itself, in-process, through the Node-API addon (quickasr.node,
+// next to the binary in the platform package).
 
 const { execFileSync } = require('child_process');
 const fs = require('fs');
@@ -78,4 +80,169 @@ function binaryPath() {
   return bin;
 }
 
+// ---------------------------------------------------------------------------
+// Library (Node-API addon)
+
+let addonCache = null;
+
+// QUICKASR_ADDON: a quickasr.node to use instead (a source build).
+function addon() {
+  if (!addonCache) {
+    const file = process.env.QUICKASR_ADDON || path.join(path.dirname(binaryPath()), 'quickasr.node');
+    addonCache = require(file);
+  }
+  return addonCache;
+}
+
+// Run start(token) so that `signal` (an AbortSignal, optional) stops it, as does
+// what is put into `stops` (optional). An abort rejects with the signal's reason.
+async function cancellable(signal, stops, start) {
+  if (signal && signal.aborted) throw signal.reason;
+  const token = addon().cancelToken();
+  const stop = () => addon().cancelSet(token);
+  if (signal) signal.addEventListener('abort', stop, { once: true });
+  if (stops) stops.add(stop);
+  try {
+    return await start(token);
+  } catch (err) {
+    throw signal && signal.aborted && err.code === 'QUICKASR_ERR_CANCELLED' ? signal.reason : err;
+  } finally {
+    if (signal) signal.removeEventListener('abort', stop);
+    if (stops) stops.delete(stop);
+  }
+}
+
+// Where a named model is (names as the CLI's -m takes them); rejects with
+// QUICKASR_ERR_NOT_FOUND when it is not downloaded.
+async function findModel(name = '') {
+  return addon().findModel(name, false);
+}
+
+// The same, downloading it first if it is missing.
+async function downloadModel(name = '', options = {}) {
+  const { signal, onProgress } = options;
+  return cancellable(signal, null, async (token) => {
+    let last = -1;
+    const report = () => {
+      const { done, total } = addon().tokenProgress(token);
+      if (!total || done === last) return; // nothing to download, or nothing new
+      last = done;
+      onProgress(done, total);
+    };
+    const timer = onProgress && setInterval(report, 100);
+    try {
+      const dir = await addon().findModel(name, true, token);
+      if (onProgress) report();
+      return dir;
+    } finally {
+      clearInterval(timer);
+    }
+  });
+}
+
+class Model {
+  constructor(handle) {
+    this._h = handle;
+    this._stops = new Set(); // of the transcriptions not settled yet
+    const info = addon().modelInfo(handle);
+    this.name = info.name;
+    this.device = info.device;
+    this.languages = info.languages.split(',').map((l) => l.trim());
+  }
+
+  // path: a model directory or .gguf file; for a model's name, see downloadModel.
+  static async load(path, options = {}) {
+    return new Model(await addon().modelLoad(path, options));
+  }
+
+  // audio: Float32Array or Int16Array (16 kHz mono), a WAV file path, or WAV bytes.
+  async transcribe(audio, options = {}) {
+    return cancellable(options.signal, this._stops, (token) => addon().transcribe(this._h, audio, options, token));
+  }
+
+  stream(options = {}) {
+    return new Stream(addon().streamStart(this._h, options));
+  }
+
+  cancel() {
+    for (const stop of this._stops) stop();
+    addon().modelCancel(this._h);
+  }
+
+  stats() {
+    return addon().modelStats(this._h);
+  }
+
+  close() {
+    for (const stop of this._stops) stop();
+    if (this._h) addon().modelClose(this._h);
+    this._h = null;
+  }
+}
+
+class Stream {
+  constructor(handle) {
+    this._h = handle;
+  }
+
+  // Float32Array, Int16Array, or a Buffer of s16le samples (not of a WAV); 16 kHz mono.
+  push(samples) {
+    addon().streamPush(this._h, samples);
+  }
+
+  finish() {
+    addon().streamFinish(this._h);
+  }
+
+  cancel() {
+    addon().streamCancel(this._h);
+  }
+
+  // {commit, tail}: commit is final text to append, tail the provisional rest
+  // (it replaces the last one). null: the stream is over. Rejects with
+  // QUICKASR_TIMEOUT when none came in time; the stream goes on.
+  async next(timeoutMs = -1) {
+    return addon().streamNext(this._h, timeoutMs);
+  }
+
+  // All committed text, once the stream is over (null before, and after a cancel).
+  get text() {
+    return addon().streamText(this._h);
+  }
+
+  close() {
+    if (this._h) addon().streamClose(this._h);
+    this._h = null;
+  }
+
+  [Symbol.asyncIterator]() {
+    return {
+      next: async () => {
+        const u = await this.next();
+        return u ? { value: u, done: false } : { value: undefined, done: true };
+      },
+      return: async () => {
+        this.close();
+        return { value: undefined, done: true };
+      },
+    };
+  }
+}
+
+// using model = await Model.load(...)
+if (Symbol.dispose) {
+  for (const C of [Model, Stream]) C.prototype[Symbol.dispose] = C.prototype.close;
+}
+
 exports.binaryPath = binaryPath;
+exports.Model = Model;
+exports.Stream = Stream;
+exports.findModel = findModel;
+exports.downloadModel = downloadModel;
+exports.version = () => addon().version();
+exports.setLogLevel = (level) => addon().setLogLevel(level);
+exports.setThreads = (n) => addon().setThreads(n);
+exports.listDevices = () => JSON.parse(addon().listDevices());
+exports.listModels = () => JSON.parse(addon().listModels());
+exports.readWav = async (file) => addon().readWav(file);
+exports.decodeWav = async (bytes) => addon().decodeWav(bytes);

@@ -142,21 +142,67 @@ endif
 LIB_CFLAGS = $(LIB_PIC) -fvisibility=hidden
 LIB_OBJS = $(OBJS) src/quickasr_api.o
 
+# Node-API addon of the npm package (bindings/node/quickasr_node.c), built with the
+# libraries when the Node-API headers are found: NODE_API_INC, by default
+# those of the node on PATH (CI passes the node-api-headers package's).
+NODE_API_INC ?= $(shell node -p "require('path').join(process.execPath, '..', '..', 'include', 'node')" 2>/dev/null)
+NODE_ADDON = $(if $(wildcard $(NODE_API_INC)/node_api.h),quickasr.node)
+ifeq ($(UNAME_S),Darwin)
+NODE_ADDON_FLAGS = -bundle -undefined dynamic_lookup '-Wl,-exported_symbol,_napi_register_module_v*' \
+                   '-Wl,-exported_symbol,_node_api_module_get_api_version_v*'
+NODE_ADDON_SRCS = bindings/node/quickasr_node.c
+else ifeq ($(OS),Windows_NT)
+NODE_ADDON_FLAGS = -shared
+NODE_ADDON_SRCS = bindings/node/quickasr_node.c bindings/node/quickasr_node_win.c
+else
+NODE_ADDON_FLAGS = -shared -Wl,--exclude-libs,ALL
+NODE_ADDON_SRCS = bindings/node/quickasr_node.c
+endif
+
+# What the npm and Python packages of a platform hold (scripts/build-lib.sh, PACKAGE=1),
+# in pkg/: one library, with the CLI's code in it, that the small CLI and addon next to
+# it share.
+PKG = pkg/$(LIB_SHARED) pkg/$(TARGET) $(NODE_ADDON:%=pkg/%)
+PKG_OBJS = $(LIB_OBJS) cli/audio.o cli/main_lib.o
+ifeq ($(UNAME_S),Darwin)
+PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,@loader_path
+else ifeq ($(OS),Windows_NT)
+PKG_LINK = pkg/libquickasr.dll.a -static-libgcc
+else
+PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,'$$ORIGIN' -Wl,-rpath-link,$(GGML_B)/src:$(GGML_B)/bin
+endif
+
 lib:
 	@$(MAKE) clean
-	@$(MAKE) $(TARGET) libs CFLAGS="$(CFLAGS) $(LIB_CFLAGS)" LDFLAGS="$(LDFLAGS)"
+	@$(MAKE) $(TARGET) libs $(NODE_ADDON) $(if $(PACKAGE),$(PKG)) CFLAGS="$(CFLAGS) $(LIB_CFLAGS)" LDFLAGS="$(LDFLAGS)"
 	@echo ""
-	@echo "Built $(LIB_STATIC) and $(LIB_SHARED) (BLAS backend)"
+	@echo "Built $(LIB_STATIC) and $(LIB_SHARED) $(NODE_ADDON) (BLAS backend)"
 
 gpu-lib:
 	@GGML_SRC="$(GGML_SRC)" scripts/build-ggml.sh $(GGML_OUT)
 	@$(MAKE) clean
-	@$(MAKE) $(TARGET) libs CFLAGS="$(CFLAGS) $(LIB_CFLAGS)" LDFLAGS="$(LDFLAGS)"
+	@$(MAKE) $(TARGET) libs $(NODE_ADDON) $(if $(PACKAGE),$(PKG)) CFLAGS="$(CFLAGS) $(LIB_CFLAGS)" LDFLAGS="$(LDFLAGS)"
 	@$(MAKE) --no-print-directory gpu-runtime
 	@echo ""
-	@echo "Built $(LIB_STATIC) and $(LIB_SHARED) (BLAS + GPU backend)"
+	@echo "Built $(LIB_STATIC) and $(LIB_SHARED) $(NODE_ADDON) (BLAS + GPU backend)"
 
 libs: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
+
+quickasr.node: $(LIB_OBJS) $(NODE_ADDON_SRCS) src/quickasr.h
+	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(LIB_OBJS) $(LDFLAGS) $(GGML_RPATH)
+
+cli/main_lib.o: cli/main.c $(HDRS)
+	$(CC) $(CFLAGS) -DQUICKASR_CLI_IN_LIB -Isrc -c -o $@ $<
+
+pkg/$(LIB_SHARED): $(PKG_OBJS)
+	@mkdir -p pkg
+	$(CC) $(CFLAGS) $(subst libquickasr.dll.a,pkg/libquickasr.dll.a,$(LIB_SHARED_FLAGS)) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
+
+pkg/$(TARGET): cli/launcher.c pkg/$(LIB_SHARED)
+	$(CC) -O2 -Wall -o $@ $< $(PKG_LINK)
+
+pkg/quickasr.node: $(NODE_ADDON_SRCS) src/quickasr.h pkg/$(LIB_SHARED)
+	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(PKG_LINK) -lm
 
 $(LIB_STATIC): $(LIB_OBJS)
 	rm -f $@
@@ -233,8 +279,9 @@ debug:
 # =============================================================================
 clean:
 	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe libggml*.so* ggml*.dll
-	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc
-	rm -f examples/c/transcribe tests/sdk_test
+	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc quickasr.node
+	rm -f examples/c/transcribe tests/sdk_test cli/main_lib.o
+	rm -rf pkg
 
 info:
 	@echo "Platform: $(UNAME_S)"

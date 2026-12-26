@@ -1,6 +1,6 @@
 # quickasr
 
-Prebuilt CLI for [quickasr](https://github.com/nexustar/quickasr), a
+Prebuilt CLI and Node library of [quickasr](https://github.com/nexustar/quickasr), a
 low-latency speech-to-text runtime for consumer hardware, running the
 Qwen3-ASR (0.6B / 1.7B) models.
 
@@ -54,6 +54,38 @@ all options (segmented mode, streaming, language forcing, ...).
 
 ## From Node
 
+The library runs in-process (a Node-API addon next to the binary in the platform
+package; Node 16+, Electron); types are in `index.d.ts`:
+
+```js
+const { Model, downloadModel } = require('quickasr');
+
+const path = await downloadModel('qwen-0.6b');              // once, then found in the cache; or your own model dir
+const model = await Model.load(path, { device: 'gpu' });    // default: cpu
+const text = await model.transcribe('talk.wav', {           // or 16 kHz mono samples: Float32Array, Int16Array
+  signal: AbortSignal.timeout(60_000),                      // optional
+});
+
+const stream = model.stream({ language: 'en' });            // live audio
+mic.on('data', (pcm) => stream.push(pcm));                  // Buffer of s16le, Int16Array or Float32Array
+mic.on('end', () => stream.finish());
+for await (const { commit, tail } of stream) {
+  // commit: final text to append; tail: provisional rest, replaces the last one
+}
+model.close();
+```
+
+Decoding runs on its own threads; `push()` never blocks. It takes samples only: skip the
+header of a WAV. `stream.next(timeoutMs)` rejects with `QUICKASR_TIMEOUT` when no update
+comes in time. One transcription or
+stream runs at a time per process (another rejects with `code`
+`QUICKASR_ERR_BUSY`). A `signal` stops one transcription or download, `stream.cancel()` a
+stream, `model.cancel()` whatever runs on the model. `findModel(name)` only looks in the
+cache (`QUICKASR_ERR_NOT_FOUND`); `listModels()` gives the names, sizes and what is
+downloaded, and `downloadModel(name, { onProgress: (done, total) => … })` reports how far
+it is. Audio other than WAV is for you to decode: the library takes samples (the CLI has
+ffmpeg do it). Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
+
 Programs that run the binary themselves (rather than through the `quickasr`
 launcher) can get its path:
 
@@ -62,6 +94,9 @@ const { binaryPath } = require('quickasr');
 
 const bin = binaryPath();  // e.g. .../node_modules/@quickasr/darwin-arm64/quickasr
 ```
+
+Run it where it is: the engine is in the library next to it, which the Node API uses too.
+(The CLI of the [GitHub releases](https://github.com/nexustar/quickasr/releases) is a program of its own.)
 
 `binaryPath()` picks the arm64 binary for x64 Node under Rosetta, and throws
 an Error with `code` `QUICKASR_UNSUPPORTED_PLATFORM` (no binary for this
