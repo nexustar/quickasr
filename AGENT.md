@@ -1,6 +1,6 @@
 quickasr: low-latency streaming speech-to-text for consumer hardware (Qwen3-ASR 0.6B/1.7B,
 Cohere Transcribe 2), forked from antirez/qwen-asr. CPU first; `make gpu` adds a ggml GPU
-path (`--device`). Background: README.md, docs/, MODEL.md. When docs and code disagree,
+path (`--device`). Background: README.md, docs/ (MODEL.md: the models). When docs and code disagree,
 the code wins.
 
 ## Do not break
@@ -22,7 +22,7 @@ the code wins.
 ## Build and test
 
 - `make blas` (`make gpu`: with GPU; `make lib`: with the C library).
-- `make test` = `./asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b`; it also
+- `make test` = `tests/asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b`; it also
   needs `qwen3-asr-0.6b` (stream-cache check). Focused: `--segment-check-only`,
   `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`, `--cohere-check-only`.
 - Quality checks use only WAVs with a sibling `.txt`; `--generate-missing` /
@@ -32,17 +32,19 @@ the code wins.
 
 ## Code
 
+- Layout: `src/` the C library, `cli/main.c`, `bindings/node/` (the npm packages).
 - Before changing the stream loop, read "Stream loop internals" in docs/development.md
   (what each mechanism does, `QWEN_STREAM_NO_*` A/B switches).
 - Cohere: `qa_load()` picks it from `config.json`, the entry points dispatch to
   `cohere_asr.c`; nothing else in the Qwen path knows about it (docs/streaming.md,
   docs/development.md "Cohere internals").
 - Model formats: GGUF is handled in `quickasr_gguf.c` alone, which presents its tensors
-  and files under the original safetensors names (MODEL.md); keep format checks out of
+  and files under the original safetensors names (docs/MODEL.md); keep format checks out of
   the inference code.
-- Kernels: dispatch in `qwen_asr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
+- Kernels: dispatch in `quickasr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
   the other paths when optimizing one; no complexity for tiny wins.
-- Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`main.c` aside).
+- Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`cli/main.c` aside).
 - Naming: `qwen_*` is the pre-fork name, kept in old code. New code: `quickasr_*` public,
-  `qa_*` internal, `quickasr_*.c` files, `QUICKASR_*` env vars.
+  `qa_*` internal, `QUICKASR_*` env vars. Files in `src/`: `qwen_*` and `cohere_*` for one
+  model family, `quickasr_*` for the rest.
 - Never require local-only files: model dirs, `Qwen3-ASR/`, `samples/extra/`, `TODO.md`, venvs.

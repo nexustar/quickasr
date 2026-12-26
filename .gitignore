@@ -16,9 +16,9 @@ Qwen3-ASR
 TODO.md
 .stream_bench_refs/
 .openblas/
-npm/platforms/*/*
-!npm/platforms/*/package.json
-npm/LICENSE
+bindings/node/platforms/*/*
+!bindings/node/platforms/*/package.json
+bindings/node/LICENSE
 
 # ggml fetched and built by make gpu, and its runtime libraries
 .ggml/

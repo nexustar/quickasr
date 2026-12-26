@@ -169,7 +169,7 @@ Other agents: tell them to run `npx -y quickasr <file> --silent` and read stdout
 - [docs/performance.md](docs/performance.md): all benchmarks and memory use
 - [docs/c-api.md](docs/c-api.md): the C library (`quickasr.h`, `make lib`) for embedding quickasr
 - [docs/development.md](docs/development.md): building (Linux, Windows, Vulkan), npm packages and releases, regression tests, debug switches
-- [MODEL.md](MODEL.md): model architecture and weight formats (safetensors, GGUF)
+- [docs/MODEL.md](docs/MODEL.md): model architecture and weight formats (safetensors, GGUF)
 
 ## License
 

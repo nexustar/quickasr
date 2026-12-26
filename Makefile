@@ -11,9 +11,10 @@ LDFLAGS = -lm -lpthread
 UNAME_S := $(shell uname -s)
 
 # Source files
-SRCS = qwen_asr.c qwen_asr_kernels.c qwen_asr_kernels_generic.c qwen_asr_kernels_neon.c qwen_asr_kernels_avx.c qwen_asr_audio.c qwen_asr_encoder.c qwen_asr_decoder.c qwen_asr_tokenizer.c qwen_asr_safetensors.c qwen_asr_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_proc.c quickasr_models.c
+SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_proc.c quickasr_models.c)
+HDRS = $(wildcard src/*.h)
 OBJS = $(SRCS:.c=.o)
-MAIN = main.c
+MAIN = cli/main.c
 ifeq ($(OS),Windows_NT)
 TARGET = quickasr.exe
 else
@@ -139,7 +140,7 @@ LIB_SHARED_FLAGS = -shared -Wl,-soname,$(LIB_SHARED) -Wl,--exclude-libs,ALL
 LIB_PIC = -fPIC
 endif
 LIB_CFLAGS = $(LIB_PIC) -fvisibility=hidden
-LIB_OBJS = $(OBJS) quickasr_api.o
+LIB_OBJS = $(OBJS) src/quickasr_api.o
 
 lib:
 	@$(MAKE) clean
@@ -164,7 +165,7 @@ $(LIB_STATIC): $(LIB_OBJS)
 $(LIB_SHARED): $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LIB_SHARED_FLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
 
-quickasr_api.o: quickasr_api.c quickasr.h qwen_asr.h qwen_asr_audio.h qwen_asr_kernels.h cohere_asr.h
+src/quickasr_api.o: src/quickasr_api.c $(HDRS)
 	$(CC) $(CFLAGS) -DQUICKASR_BUILD -DQUICKASR_VERSION_STR='"$(VERSION)"' -c -o $@ $<
 
 # Libs.private: what a static link needs besides libquickasr.a
@@ -176,7 +177,7 @@ quickasr.pc:
 
 install: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 	install -d $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
-	install -m 644 quickasr.h $(DESTDIR)$(PREFIX)/include/
+	install -m 644 src/quickasr.h $(DESTDIR)$(PREFIX)/include/
 	install -m 644 $(LIB_STATIC) $(DESTDIR)$(PREFIX)/lib/
 	install -m 755 $(LIB_SHARED) $(DESTDIR)$(PREFIX)/lib/
 	install -m 644 quickasr.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/
@@ -184,11 +185,11 @@ install: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 # Programs on the C API, linked with the static library (make lib first)
 SDK_LDFLAGS = $(shell sed -n 's/^Libs.private: //p' quickasr.pc 2>/dev/null)
 examples: examples/c/transcribe
-examples/c/transcribe: examples/c/transcribe.c quickasr.h $(LIB_STATIC)
-	$(CC) -O2 -Wall -Wextra -I. -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
+examples/c/transcribe: examples/c/transcribe.c src/quickasr.h $(LIB_STATIC)
+	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
 
-tests/sdk_test: tests/sdk_test.c quickasr.h $(LIB_STATIC)
-	$(CC) -O2 -Wall -Wextra -I. -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
+tests/sdk_test: tests/sdk_test.c src/quickasr.h $(LIB_STATIC)
+	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
 
 MODEL ?= qwen3-asr-0.6b
 sdk-test: tests/sdk_test
@@ -206,15 +207,15 @@ endif
 endif
 comma := ,
 
-$(TARGET): $(OBJS) main.o
+$(TARGET): $(OBJS) $(MAIN:.c=.o)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
 
-%.o: %.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h quickasr_draft.h
-	$(CC) $(CFLAGS) -c -o $@ $<
+%.o: %.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 
 # GPU build on macOS: links in ggml's pre-compiled Metal shaders
 METALLIB_DIR = $(abspath $(GGML_B))/bin
-qwen_asr_ggml.o: qwen_asr_ggml.c qwen_asr.h qwen_asr_kernels.h quickasr_log.h qwen_asr_ggml.h
+src/qwen_ggml.o: src/qwen_ggml.c $(HDRS)
 	$(CC) $(CFLAGS) $(if $(and $(findstring -DUSE_GGML,$(CFLAGS)),$(filter Darwin,$(UNAME_S))),-DQUICKASR_METALLIB_DIR='"$(METALLIB_DIR)"') -c -o $@ $<
 
 # Debug build
@@ -228,8 +229,8 @@ debug:
 # Utilities
 # =============================================================================
 clean:
-	rm -f $(OBJS) main.o quickasr quickasr.exe libggml*.so* ggml*.dll
-	rm -f quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc
+	rm -f $(OBJS) $(MAIN:.c=.o) quickasr quickasr.exe libggml*.so* ggml*.dll
+	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc
 	rm -f examples/c/transcribe tests/sdk_test
 
 info:
@@ -243,22 +244,4 @@ else
 endif
 
 test:
-	./asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b
-
-# =============================================================================
-# Dependencies
-# =============================================================================
-qwen_asr.o: qwen_asr.c qwen_asr.h qwen_asr_kernels.h qwen_asr_safetensors.h qwen_asr_audio.h qwen_asr_tokenizer.h
-qwen_asr_kernels.o: qwen_asr_kernels.c qwen_asr_kernels.h qwen_asr_kernels_impl.h
-qwen_asr_kernels_generic.o: qwen_asr_kernels_generic.c qwen_asr_kernels_impl.h qwen_asr_kernels.h
-qwen_asr_kernels_neon.o: qwen_asr_kernels_neon.c qwen_asr_kernels_impl.h qwen_asr_kernels.h
-qwen_asr_kernels_avx.o: qwen_asr_kernels_avx.c qwen_asr_kernels_impl.h qwen_asr_kernels.h
-qwen_asr_audio.o: qwen_asr_audio.c qwen_asr_audio.h
-qwen_asr_encoder.o: qwen_asr_encoder.c qwen_asr.h qwen_asr_kernels.h qwen_asr_safetensors.h
-qwen_asr_decoder.o: qwen_asr_decoder.c qwen_asr.h qwen_asr_kernels.h qwen_asr_safetensors.h
-qwen_asr_tokenizer.o: qwen_asr_tokenizer.c qwen_asr_tokenizer.h quickasr_gguf.h
-qwen_asr_safetensors.o: qwen_asr_safetensors.c qwen_asr_safetensors.h qwen_asr_kernels.h quickasr_gguf.h
-quickasr_gguf.o: quickasr_gguf.c quickasr_gguf.h qwen_asr_safetensors.h qwen_asr.h qwen_asr_kernels.h
-main.o: main.c qwen_asr.h qwen_asr_kernels.h quickasr_gguf.h quickasr_models.h
-cohere_asr.o: cohere_asr.c cohere_asr.h cohere_asr_impl.h qwen_asr.h qwen_asr_kernels.h qwen_asr_safetensors.h quickasr_gguf.h
-cohere_ggml.o: cohere_ggml.c cohere_asr_impl.h qwen_asr.h qwen_asr_kernels.h qwen_asr_ggml.h
+	./tests/asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b

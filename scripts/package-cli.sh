@@ -1,5 +1,5 @@
 #!/bin/bash
-# Package the CLI the build script just put in npm/platforms/<key>/ (the binary,
+# Package the CLI the build script just put in bindings/node/platforms/<key>/ (the binary,
 # on Linux and Windows the ggml libraries next to it, the licenses) as
 # dist/quickasr-<version>-<key>.tar.gz (.zip on Windows), a GitHub release asset.
 #
@@ -9,7 +9,7 @@
 set -euo pipefail
 
 key=$1
-src="npm/platforms/$key"
+src="bindings/node/platforms/$key"
 
 version=${VERSION:-}
 if [ -z "$version" ] && [ "${GITHUB_REF_TYPE:-}" = tag ]; then version="${GITHUB_REF_NAME#v}"; fi

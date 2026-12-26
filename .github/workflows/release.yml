@@ -51,7 +51,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: prebuild-${{ matrix.key }}
-          path: npm/platforms/
+          path: bindings/node/platforms/
           if-no-files-found: error
 
       # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
@@ -96,7 +96,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: prebuild-${{ matrix.key }}
-          path: npm/platforms/
+          path: bindings/node/platforms/
           if-no-files-found: error
 
       # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
@@ -144,7 +144,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: prebuild-win32-x64
-          path: npm/platforms/
+          path: bindings/node/platforms/
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v7
@@ -180,10 +180,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: prebuild-*
-          path: npm/platforms/
+          path: bindings/node/platforms/
           merge-multiple: true
 
-      - run: chmod +x npm/platforms/*/quickasr*
+      - run: chmod +x bindings/node/platforms/*/quickasr*
 
       - uses: actions/cache@v6
         with:
@@ -191,17 +191,17 @@ jobs:
           key: models-qwen3-asr-0.6b-bf16
 
       # The original weights; the archive test below takes the GGUF ones
-      - run: QUICKASR_CACHE=cache node npm/bin/quickasr.js download qwen3-asr-0.6b-bf16
+      - run: QUICKASR_CACHE=cache node bindings/node/bin/quickasr.js download qwen3-asr-0.6b-bf16
 
       - name: Transcribe sample via the npm launcher
         run: |
-          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --silent)
+          out=$(node bindings/node/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --silent)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
       - name: Transcribe from stdin
         run: |
-          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b --stdin --silent < samples/jfk.wav)
+          out=$(node bindings/node/bin/quickasr.js -d cache/models/qwen3-asr-0.6b --stdin --silent < samples/jfk.wav)
           echo "$out"
           echo "$out" | grep -qi "ask what you can do for your country"
 
@@ -209,7 +209,7 @@ jobs:
       # that --device gpu falls back to the CPU instead of failing
       - name: Transcribe with --device gpu
         run: |
-          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --device gpu)
+          out=$(node bindings/node/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --device gpu)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
@@ -287,13 +287,13 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: prebuild-*
-          path: npm/platforms/
+          path: bindings/node/platforms/
           merge-multiple: true
 
       - run: |
-          chmod +x npm/platforms/*/quickasr*
-          cp LICENSE npm/LICENSE
-          ls -lR npm/platforms
+          chmod +x bindings/node/platforms/*/quickasr*
+          cp LICENSE bindings/node/LICENSE
+          ls -lR bindings/node/platforms
 
       - uses: actions/setup-node@v7
         with:
@@ -306,7 +306,7 @@ jobs:
       # The @quickasr/<platform> packages first, then quickasr, whose
       # optionalDependencies pin them to the same version
       - name: Publish
-        working-directory: npm
+        working-directory: bindings/node
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Prereleases go to "next"

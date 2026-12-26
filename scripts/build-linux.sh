@@ -63,12 +63,12 @@ make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a"
 strip quickasr libggml*.so
 
-dir="npm/platforms/$key"
+dir="bindings/node/platforms/$key"
 cp quickasr libggml*.so "$dir/"
 cp LICENSE "$dir/LICENSE"
 cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
 cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
-cp LICENSE npm/LICENSE
+cp LICENSE bindings/node/LICENSE
 scripts/package-cli.sh "$key"
 
 echo "glibc requirement: $(objdump -T quickasr libggml*.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"

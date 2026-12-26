@@ -36,6 +36,6 @@ case "$key" in
         exit 1
         ;;
 esac
-"$cc" -O2 -I. -o "$dir/$exe" tests/sdk_test.c -L. -lquickasr "${link[@]}"
+"$cc" -O2 -Isrc -o "$dir/$exe" tests/sdk_test.c -L. -lquickasr "${link[@]}"
 cp "$shared" ${runtime[@]+"${runtime[@]}"} "$dir/"
 ls -l "$dir"

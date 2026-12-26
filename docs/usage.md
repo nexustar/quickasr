@@ -48,7 +48,7 @@ called the same, write `./qwen3-asr-1.7b` or use `-d`.
   Q8_0 scores like the original weights and needs less memory
   ([performance.md](performance.md)). A Cohere GGUF without the CTC head (llama.cpp's
   converter leaves it out) runs, but streams with a cruder cut of its window
-  ([MODEL.md](../MODEL.md)).
+  ([MODEL.md](MODEL.md)).
 
   A directory may hold several models and mmproj files, as a whole repository with every
   precision does. quickasr then takes the largest model it can read (F32, F16, BF16 and

@@ -51,12 +51,12 @@ make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a -static"
 strip quickasr.exe ggml*.dll
 
-dir="npm/platforms/$key"
+dir="bindings/node/platforms/$key"
 cp quickasr.exe ggml*.dll "$dir/"
 cp LICENSE "$dir/LICENSE"
 cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
 cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
-cp LICENSE npm/LICENSE
+cp LICENSE bindings/node/LICENSE
 scripts/package-cli.sh "$key"
 
 for f in quickasr.exe ggml*.dll; do echo "$f imports: $(objdump -p "$f" | awk '/DLL Name/{print $3}' | tr '\n' ' ')"; done

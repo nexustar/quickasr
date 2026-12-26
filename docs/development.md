@@ -74,7 +74,7 @@ make blas ARCH_FLAGS=-march=x86-64-v3 OPENBLAS_CFLAGS=-I/opt/openblas/include \
 ```
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds all
-platforms into `npm/platforms/<platform>/`, runs a transcription smoke test on
+platforms into `bindings/node/platforms/<platform>/`, runs a transcription smoke test on
 Linux and Windows (macOS runners are too often unavailable; check the Mac builds
 locally with `scripts/build-darwin.sh`), and publishes the platform packages and then `quickasr` to npm. The same
 binaries go to the tag's GitHub release as `quickasr-<version>-<platform>.tar.gz`
@@ -101,13 +101,13 @@ python llama.cpp/convert_hf_to_gguf.py <src> --mmproj --outtype q8_0 --outfile <
 ```
 
 `<out>` then holds the two files quickasr and llama.cpp need. Check it with
-`./asr_regression.py --binary ./quickasr --model-dir <out>` (Cohere: `--cohere-check-only`).
+`tests/asr_regression.py --binary ./quickasr --model-dir <out>` (Cohere: `--cohere-check-only`).
 A model card should name the source model and its revision, state that the weights were
 modified, and keep its license.
 
 ## Regression Tests
 
-The repository includes `asr_regression.py` (repo root), a stdlib-only regression harness.
+The repository includes `tests/asr_regression.py`, a stdlib-only regression harness.
 It scans `samples/**/*.wav` recursively:
 - quality regression runs on WAV files that already have a sibling `.txt` reference
 - focused checks (segmented conditioning, streaming, stream-cache equivalence) use fixed targets
@@ -120,14 +120,14 @@ for m in 0.6b 1.7b; do ln -s "$(./quickasr download qwen3-asr-$m-bf16)" qwen3-as
 Generate references (using the larger model and full-context decode):
 
 ```bash
-./asr_regression.py --generate-missing \
+tests/asr_regression.py --generate-missing \
     --binary ./quickasr --model-dir qwen3-asr-1.7b
 ```
 
 Run regression checks:
 
 ```bash
-./asr_regression.py \
+tests/asr_regression.py \
     --binary ./quickasr --model-dir qwen3-asr-1.7b
 ```
 
@@ -140,7 +140,7 @@ make test
 Streaming cache equivalence regression (cache on vs off):
 
 ```bash
-./asr_regression.py --stream-cache-check-only \
+tests/asr_regression.py --stream-cache-check-only \
     --binary ./quickasr --stream-cache-model-dir qwen3-asr-0.6b
 ```
 
@@ -153,7 +153,7 @@ make test-stream-cache
 Cohere Transcribe 2 against its reference implementation (no text for silence, word times):
 
 ```bash
-./asr_regression.py --cohere-check-only --binary ./quickasr --model-dir <nano dir>
+tests/asr_regression.py --cohere-check-only --binary ./quickasr --model-dir <nano dir>
 ```
 
 Output format:
@@ -183,7 +183,9 @@ The release workflow builds it on every platform (`scripts/build-sdk-test.sh`, c
 shared library; the library itself is not published. The
 `qwen_*` functions of `qwen_asr.h` are internal and change without notice.
 
-`./asr_regression.py --sdk-check-only --model-dir <dir>` (after `make lib && make
+The C library is in `src/`, the CLI in `cli/main.c`.
+
+`tests/asr_regression.py --sdk-check-only --model-dir <dir>` (after `make lib && make
 tests/sdk_test`) runs `tests/sdk_test` and checks that its offline and streaming texts
 equal the CLI's (`-i`, `--stdin --stream`).
 
@@ -249,4 +251,4 @@ within 1e-4 (its dither aside: noise of the same level, but not the same numbers
 the n-gram ban off the offline text matches token for token, except where the model wavers
 with the noise in the reference too. The word end times are those of the reference's CTC
 head; its word boundary head, which refines them to 10 ms, is not used.
-`./asr_regression.py --cohere-check-only --model-dir <nano dir>` checks silence and word times.
+`tests/asr_regression.py --cohere-check-only --model-dir <nano dir>` checks silence and word times.

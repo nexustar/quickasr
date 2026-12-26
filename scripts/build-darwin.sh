@@ -32,9 +32,9 @@ strip quickasr
 # strip breaks the ad-hoc signature arm64 requires
 codesign --force --sign - quickasr
 
-dir="npm/platforms/$key"
+dir="bindings/node/platforms/$key"
 cp quickasr "$dir/quickasr"
-cp LICENSE npm/LICENSE
+cp LICENSE bindings/node/LICENSE
 cp LICENSE "$dir/LICENSE"
 if [ "$target" = gpu ]; then cp .ggml/src/LICENSE "$dir/LICENSE-ggml"; fi
 scripts/package-cli.sh "$key"
