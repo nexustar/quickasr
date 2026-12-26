@@ -1,10 +1,12 @@
 /*
  * sdk_test.c - checks of the quickasr C API (quickasr.h)
  *
- *   sdk_test <model_dir> <file.wav> [device [--gpu-fail offline|stream]]
+ *   sdk_test <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running]]
  *
  * --gpu-fail makes a GPU computation fail (QUICKASR_GPU_FAIL_AT) and checks
  * the model reports it, refuses more work, and can be freed and reloaded.
+ * --exit-running returns from main with a model loaded and a stream decoding:
+ * the exit status must still be 0.
  *
  * Prints one line per check and, last, the offline and streaming texts as
  * "offline: ..." / "stream: ..." (asr_regression.py --sdk-check-only
@@ -70,27 +72,35 @@ typedef struct {
     size_t n;
     int rc;
     double ms;
+    const int *cancel;
 } job_t;
 
 static void *transcribe_thread(void *arg) {
     job_t *j = (job_t *)arg;
     char *text = NULL;
     double t0 = now_ms();
-    j->rc = quickasr_transcribe(j->model, j->x, j->n, NULL, &text);
+    quickasr_transcribe_params p;
+    quickasr_transcribe_params_init(&p, sizeof p);
+    p.cancel = j->cancel;
+    j->rc = quickasr_transcribe(j->model, j->x, j->n, &p, &text);
     j->ms = now_ms() - t0;
     quickasr_free(text);
     return NULL;
+}
+
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
 }
 
 /* QUICKASR_GPU_FAIL_AT: one GPU computation fails; the model must say so,
  * take no more work, and free; a new load must work. */
 static int gpu_fail_test(const char *model_dir, const char *device, const char *where,
                          const float *audio, size_t n) {
-#ifdef _WIN32
-    _putenv_s("QUICKASR_GPU_FAIL_AT", "3");
-#else
-    setenv("QUICKASR_GPU_FAIL_AT", "3", 1);
-#endif
+    set_env("QUICKASR_GPU_FAIL_AT", "3");
     quickasr_model_params mp;
     quickasr_model_params_init(&mp, sizeof mp);
     mp.device = device;
@@ -132,6 +142,25 @@ static int gpu_fail_test(const char *model_dir, const char *device, const char *
     quickasr_model_free(model);
     printf("%s: %d failed\n", n_fail ? "FAILED" : "PASSED", n_fail);
     return n_fail ? 1 : 0;
+}
+
+/* Exit with everything still in use, as a program that ends early does. */
+static int exit_running(const char *model_dir, const char *device, const float *audio, size_t n) {
+    quickasr_model_params mp;
+    quickasr_model_params_init(&mp, sizeof mp);
+    mp.device = device;
+    quickasr_model *model;
+    quickasr_stream *s;
+    const char *c, *t;
+    if (quickasr_model_load(model_dir, &mp, &model) || quickasr_stream_start(model, NULL, &s)) {
+        printf("FAIL %s\n", quickasr_last_error());
+        return 1;
+    }
+    for (int i = 0; i < 4; i++) quickasr_stream_push(s, audio, n);
+    quickasr_stream_next(s, -1, &c, &t);
+    printf("ok   exiting while a stream decodes on %s\n", quickasr_model_device(model));
+    fflush(stdout);
+    return 0;
 }
 
 /* Push in 100 ms pieces, reading updates as they come, then finish and
@@ -176,7 +205,7 @@ static int run_stream(quickasr_stream *s, const float *x, size_t n, int s16,
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <model_dir> <file.wav> [device [--gpu-fail offline|stream]]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running]]\n", argv[0]);
         return 2;
     }
     const char *model_dir = argv[1];
@@ -203,6 +232,31 @@ int main(int argc, char **argv) {
     if (argc > 5 && strcmp(argv[4], "--gpu-fail") == 0)
         return gpu_fail_test(model_dir, argv[3], argv[5], audio, n);
 
+    if (argc > 4 && strcmp(argv[4], "--exit-running") == 0)
+        return exit_running(model_dir, argv[3], audio, n);
+
+    /* Model names, in an empty cache */
+    {
+        char *path = NULL;
+        rc = quickasr_find_model(".", NULL, &path);   /* not model_dir: it may be called like a model */
+        check(rc == 0 && path && strcmp(path, ".") == 0, "find_model: a path is returned as it is");
+        quickasr_free(path);
+        rc = quickasr_find_model("no-such-model", NULL, &path);
+        check(rc == QUICKASR_ERR_INVALID && !path && strstr(quickasr_last_error(), "qwen"), "find_model: unknown name is INVALID");
+        char *cache = getenv("QUICKASR_CACHE");
+        char *saved = strdup(cache ? cache : "");
+        set_env("QUICKASR_CACHE", "tests/no-such-cache");
+        rc = quickasr_find_model("qwen3-asr-0.6b", NULL, &path);
+        check(rc == QUICKASR_ERR_NOT_FOUND && !path, "find_model: not downloaded is NOT_FOUND");
+        char *models = NULL;
+        rc = quickasr_list_models(&models);
+        check(rc == 0 && models && models[0] == '[' && strstr(models, "\"name\":\"qwen3-asr-0.6b\",\"aliases\":[\"qwen-0.6b\"") &&
+              strstr(models, "\"downloaded\":false") && !strstr(models, "\"downloaded\":true"), "list models");
+        quickasr_free(models);
+        set_env("QUICKASR_CACHE", saved);
+        free(saved);
+    }
+
     /* Log callback: a directory that is no model */
     quickasr_model *bad = NULL;
     quickasr_set_log_callback(on_log, NULL);
@@ -225,6 +279,13 @@ int main(int argc, char **argv) {
     mp.enc_window_sec = 0.5f;
     check(quickasr_model_load(model_dir, &mp, &model) == QUICKASR_ERR_INVALID,
           "load: enc_window_sec 0.5 is INVALID");
+
+    if (strstr(model_dir, "gguf") || strstr(model_dir, "GGUF")) {
+        quickasr_model_params_init(&mp, sizeof mp);
+        mp.mmproj = "no/such.gguf";
+        check(quickasr_model_load(model_dir, &mp, &model) == QUICKASR_ERR_LOAD && !model, "load: missing mmproj is LOAD");
+        printf("     %s\n", quickasr_last_error());
+    }
 
     /* Load */
     quickasr_model_params_init(&mp, sizeof mp);
@@ -333,7 +394,7 @@ int main(int argc, char **argv) {
         size_t reps = (180 * 16000 + n - 1) / n, ln = n * reps;
         float *longer = malloc(ln * sizeof(float));
         for (size_t r = 0; r < reps; r++) memcpy(longer + r * n, audio, n * sizeof(float));
-        job_t job = {model, longer, ln, 0, 0};
+        job_t job = {model, longer, ln, 0, 0, NULL};
         pthread_t th;
         pthread_create(&th, NULL, transcribe_thread, &job);
         double tc = now_ms();
@@ -348,6 +409,21 @@ int main(int argc, char **argv) {
             snprintf(what, sizeof what, "model_cancel stops a transcription (%.0f ms after the cancel)", after);
             check(job.rc == QUICKASR_ERR_CANCELLED && after < 3000, what);
         }
+
+        /* The same with the call's own flag; set beforehand, it does not start */
+        int flag = 0;
+        job.cancel = &flag;
+        pthread_create(&th, NULL, transcribe_thread, &job);
+        tc = now_ms();
+        while (now_ms() - tc < 200) {}
+        __atomic_store_n(&flag, 1, __ATOMIC_RELAXED);
+        tcancel = now_ms();
+        pthread_join(th, NULL);
+        after = now_ms() - tcancel;
+        snprintf(what, sizeof what, "the cancel flag stops a transcription (%.0f ms after)", after);
+        check(job.rc == QUICKASR_ERR_CANCELLED && after < 3000, what);
+        transcribe_thread(&job);
+        check(job.rc == QUICKASR_ERR_CANCELLED && job.ms < 20, "a flag already set: CANCELLED at once");
         free(longer);
         check(quickasr_model_cancel(model) == 0, "model_cancel with nothing running");
         rc = quickasr_transcribe(model, audio, 16000 * 2, NULL, &text);

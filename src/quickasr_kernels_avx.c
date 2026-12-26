@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_kernels_avx.c - x86 SIMD hot kernels (AVX2+FMA, with AVX-512 when available)
  *

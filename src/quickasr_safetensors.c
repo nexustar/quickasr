@@ -1,15 +1,17 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_safetensors.c - Safetensors reader with multi-shard support
  * Adapted from voxtral-realtime project.
  */
 
 #include "quickasr_safetensors.h"
+#include "quickasr_fs.h"
 #include "quickasr_gguf.h"
 #include "quickasr_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -31,8 +33,11 @@
 
 #ifdef _WIN32
 static void *map_file(const char *path, size_t *out_size) {
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+    wchar_t *w = qa_wide(path);
+    if (!w) return NULL;
+    HANDLE f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
     if (f == INVALID_HANDLE_VALUE) return NULL;
     LARGE_INTEGER size;
     if (!GetFileSizeEx(f, &size) || size.QuadPart < 8) { CloseHandle(f); return NULL; }
@@ -539,22 +544,22 @@ multi_safetensors_t *multi_safetensors_open(const char *model_dir) {
     }
 
     /* Scan directory for shard files */
-    DIR *dir = opendir(model_dir);
+    qa_dir_t *dir = qa_opendir(model_dir);
     if (!dir) { free(ms); return NULL; }
 
-    struct dirent *entry;
+    const char *entry;
     char shard_names[SAFETENSORS_MAX_SHARDS][256];
     int n_shards = 0;
 
-    while ((entry = readdir(dir)) != NULL && n_shards < SAFETENSORS_MAX_SHARDS) {
-        if (strncmp(entry->d_name, "model-", 6) == 0 &&
-            strstr(entry->d_name, ".safetensors") != NULL) {
+    while ((entry = qa_readdir(dir)) != NULL && n_shards < SAFETENSORS_MAX_SHARDS) {
+        if (strncmp(entry, "model-", 6) == 0 &&
+            strstr(entry, ".safetensors") != NULL) {
             snprintf(shard_names[n_shards], sizeof(shard_names[n_shards]),
-                     "%s", entry->d_name);
+                     "%s", entry);
             n_shards++;
         }
     }
-    closedir(dir);
+    qa_closedir(dir);
 
     if (n_shards == 0) {
         qa_log("multi_safetensors_open: no safetensors files in %s\n", model_dir);

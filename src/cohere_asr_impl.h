@@ -6,6 +6,7 @@
 #define COHERE_ASR_IMPL_H
 
 #include <stdint.h>
+#include "qwen_asr.h"
 #include "quickasr_kernels.h"
 
 #define CO_MAX_ENC_LAYERS 64
@@ -58,7 +59,7 @@ typedef struct {
     int enc_f32;         /* the encoder's matrices have f32 copies (CPU only) */
     void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
     int gpu_failed;      /* a GPU computation failed: every later one fails at once */
-    const int *cancel;   /* the qwen ctx's cancel flag, during a call */
+    qwen_ctx_t *call;    /* the ctx of the call in progress, for qa_cancelled() */
 
     /* encoder */
     float *c0_w, *c0_b, *c2_w, *c2_b, *c5_w, *c5_b;  /* conv0 [C,1,3,3]; depthwise [C,9] */

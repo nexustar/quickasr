@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_gguf.c - GGUF models in the llama.cpp layout
  *
@@ -10,14 +12,14 @@
  *
  * A directory may hold several of each (a whole repository with every
  * precision): the largest usable model is taken, with the largest mmproj that
- * fits it. A .gguf path names the model itself, and --mmproj or
+ * fits it. A .gguf path names the model itself, and qa_gguf_set_mmproj() or
  * QUICKASR_MMPROJ the mmproj.
  */
 
 #include "quickasr_gguf.h"
+#include "quickasr_fs.h"
 #include "quickasr_log.h"
 #include "qwen_asr.h"
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,8 +253,8 @@ void qa_gguf_set_mmproj(const char *path) {
 
 static int is_gguf_file(const char *p) {
     size_t n = strlen(p);
-    struct stat st;
-    return n > 5 && strcmp(p + n - 5, ".gguf") == 0 && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+    qa_stat_t st;
+    return n > 5 && strcmp(p + n - 5, ".gguf") == 0 && qa_stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static int g_family(const gfile_t *g) {
@@ -342,24 +344,24 @@ static int pair_open(const char *spec, gpair_t *gp, int notes) {
     } else {
         snprintf(dir, sizeof(dir), "%s", spec);
     }
-    const char *mm_path = g_mmproj[0] ? g_mmproj : getenv("QUICKASR_MMPROJ");
+    const char *mm_path = g_mmproj[0] ? g_mmproj : qa_getenv("QUICKASR_MMPROJ");
     if (mm_path && !*mm_path) mm_path = NULL;
 
-    DIR *d = opendir(dir);
+    qa_dir_t *d = qa_opendir(dir);
     if (!d) return 1;
     gcand_t *c = (gcand_t *)calloc(PAIR_MAX_FILES + 1, sizeof(gcand_t));
-    if (!c) { closedir(d); return -1; }
+    if (!c) { qa_closedir(d); return -1; }
     int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && n < PAIR_MAX_FILES) {
-        size_t len = strlen(e->d_name);
-        if (e->d_name[0] == '.' || len < 6 || strcmp(e->d_name + len - 5, ".gguf") != 0) continue;
-        if (model && strcmp(e->d_name, model) != 0 && mm_path) continue;   /* both are given */
+    const char *e;
+    while ((e = qa_readdir(d)) != NULL && n < PAIR_MAX_FILES) {
+        size_t len = strlen(e);
+        if (e[0] == '.' || len < 6 || strcmp(e + len - 5, ".gguf") != 0) continue;
+        if (model && strcmp(e, model) != 0 && mm_path) continue;   /* both are given */
         char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        snprintf(path, sizeof(path), "%s/%s", dir, e);
         cand_open(&c[n], path);
         if (mm_path && c[n].g && c[n].g->mmproj) { g_close(c[n].g); continue; }   /* that one alone */
-        if (model && strcmp(e->d_name, model) == 0) {
+        if (model && strcmp(e, model) == 0) {
             if (c[n].g && c[n].g->mmproj && !c[n].why[0])
                 snprintf(c[n].why, sizeof(c[n].why), "is an mmproj file, not the model");
         } else if (model && c[n].g && !c[n].g->mmproj && !c[n].why[0]) {
@@ -367,7 +369,7 @@ static int pair_open(const char *spec, gpair_t *gp, int notes) {
         }
         n++;
     }
-    closedir(d);
+    qa_closedir(d);
     if (n == 0) { free(c); return 1; }
     qsort(c, (size_t)n, sizeof(gcand_t), cand_order);
     if (mm_path) {
@@ -857,7 +859,7 @@ static int cohere_file(sbuf_t *b, const gpair_t *gp, const char *rel) {
 char *qa_model_text(const char *model_dir, const char *rel, size_t *len) {
     char path[4096];
     snprintf(path, sizeof(path), "%s/%s", model_dir, rel);
-    FILE *f = fopen(path, "rb");
+    FILE *f = qa_fopen(path, "rb");
     if (f) {
         char *s = NULL;
         long n = -1;

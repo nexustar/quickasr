@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * cohere_ggml.c - Cohere Transcribe 2 on a ggml GPU (--device gpu)
  *
@@ -126,7 +128,7 @@ static int g_compute(gco_t *g, struct ggml_cgraph *gf) {
 /* As qwen_ggml_lost: report once, then every GPU call fails at once. */
 static void g_lost(co_model_t *m) {
     if (!m->gpu_failed)
-        qa_log("GPU computation failed (out of GPU memory?); run with --device cpu\n");
+        qa_log("GPU computation failed (out of GPU memory?); use the CPU\n");
     m->gpu_failed = 1;
 }
 
@@ -210,7 +212,7 @@ int co_gpu_init(co_model_t *m, void *safetensors) {
     } else {
         dev = ggml_backend_dev_by_name(qwen_device);
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            qa_log("qa_load: no device named %s (see --list-devices)\n", qwen_device);
+            qa_log("qa_load: no device named %s\n", qwen_device);
             return -2;
         }
     }

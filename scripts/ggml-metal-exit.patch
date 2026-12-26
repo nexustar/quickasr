@@ -1,0 +1,13 @@
+--- a/src/ggml-metal/ggml-metal-device.cpp
++++ b/src/ggml-metal/ggml-metal-device.cpp
+@@ -20,7 +20,9 @@
+ typedef std::unique_ptr<ggml_metal_device, ggml_metal_device_deleter> ggml_metal_device_ptr;
+ 
+ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
+-    static std::vector<ggml_metal_device_ptr> devs;
++    // never destroyed: at exit a model may still be loaded, or running on another
++    // thread, and freeing the device under it aborts
++    static auto & devs = *new std::vector<ggml_metal_device_ptr>;
+ 
+     devs.emplace_back(ggml_metal_device_init(device, n_devices));
+ 

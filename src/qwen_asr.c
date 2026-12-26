@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * qwen_asr.c - Main API for Qwen3-ASR inference
  *
@@ -62,7 +64,8 @@ void qa_cancel_reset(qwen_ctx_t *ctx) {
 }
 
 int qa_cancelled(qwen_ctx_t *ctx) {
-    return __atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED);
+    return __atomic_load_n(&ctx->cancel, __ATOMIC_RELAXED) ||
+           (ctx->cancel_flag && __atomic_load_n(ctx->cancel_flag, __ATOMIC_RELAXED));
 }
 
 int qa_gpu_failed(qwen_ctx_t *ctx) {
@@ -130,7 +133,7 @@ int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt) {
     if (!ctx) return -1;
     if (ctx->cohere) {
         if (!prompt || !prompt[0]) return 0;
-        qa_log("Cohere models take no --prompt\n");
+        qa_log("Cohere models take no prompt\n");
         return -1;
     }
 
@@ -687,7 +690,7 @@ static int prepare_prompt_tokens(qwen_ctx_t *ctx, qwen_tokenizer_t *tokenizer) {
     if (ctx->prompt && ctx->prompt[0] != '\0') {
         ctx->prompt_tokens = qwen_tokenizer_encode(tokenizer, ctx->prompt, &ctx->n_prompt_tokens);
         if (!ctx->prompt_tokens) {
-            qa_log("qwen: failed to encode --prompt text\n");
+            qa_log("qwen: failed to encode the prompt\n");
             return -1;
         }
     }
@@ -699,7 +702,7 @@ static int prepare_prompt_tokens(qwen_ctx_t *ctx, qwen_tokenizer_t *tokenizer) {
         int n_lang_txt = 0;
         int *lang_txt_tokens = qwen_tokenizer_encode(tokenizer, force_text, &n_lang_txt);
         if (!lang_txt_tokens) {
-            qa_log("qwen: failed to encode --language text\n");
+            qa_log("qwen: failed to encode the language\n");
             return -1;
         }
 

@@ -11,10 +11,10 @@ LDFLAGS = -lm -lpthread
 UNAME_S := $(shell uname -s)
 
 # Source files
-SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_proc.c quickasr_models.c)
-HDRS = $(wildcard src/*.h)
+SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c)
+HDRS = $(wildcard src/*.h cli/*.h)
 OBJS = $(SRCS:.c=.o)
-MAIN = cli/main.c
+CLI_OBJS = cli/main.o cli/audio.o
 ifeq ($(OS),Windows_NT)
 TARGET = quickasr.exe
 else
@@ -179,8 +179,11 @@ install: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 	install -d $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	install -m 644 src/quickasr.h $(DESTDIR)$(PREFIX)/include/
 	install -m 644 $(LIB_STATIC) $(DESTDIR)$(PREFIX)/lib/
-	install -m 755 $(LIB_SHARED) $(DESTDIR)$(PREFIX)/lib/
-	install -m 644 quickasr.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/
+	install -m 755 $(LIB_SHARED) $(wildcard libggml*.so) $(DESTDIR)$(PREFIX)/lib/
+ifeq ($(UNAME_S),Darwin)
+	install_name_tool -id $(PREFIX)/lib/$(LIB_SHARED) $(DESTDIR)$(PREFIX)/lib/$(LIB_SHARED)
+endif
+	sed 's|^prefix=.*|prefix=$(PREFIX)|' quickasr.pc > $(DESTDIR)$(PREFIX)/lib/pkgconfig/quickasr.pc
 
 # Programs on the C API, linked with the static library (make lib first)
 SDK_LDFLAGS = $(shell sed -n 's/^Libs.private: //p' quickasr.pc 2>/dev/null)
@@ -207,7 +210,7 @@ endif
 endif
 comma := ,
 
-$(TARGET): $(OBJS) $(MAIN:.c=.o)
+$(TARGET): $(OBJS) $(CLI_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
 
 %.o: %.c $(HDRS)
@@ -229,7 +232,7 @@ debug:
 # Utilities
 # =============================================================================
 clean:
-	rm -f $(OBJS) $(MAIN:.c=.o) quickasr quickasr.exe libggml*.so* ggml*.dll
+	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe libggml*.so* ggml*.dll
 	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc
 	rm -f examples/c/transcribe tests/sdk_test
 

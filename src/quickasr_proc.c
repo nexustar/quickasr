@@ -1,13 +1,12 @@
+//go:build !quickasr_system
+
 /*
- * quickasr_proc.c - running helper programs (ffmpeg, curl) for the CLI
+ * quickasr_proc.c - running helper programs (see quickasr_proc.h)
  */
 
 #include "quickasr_proc.h"
-#include "quickasr_log.h"
-#include "quickasr_audio.h"
+#include "quickasr_fs.h"
 #include <errno.h>
-#include <limits.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,8 +15,10 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char **environ;
 #endif
@@ -67,7 +68,8 @@ static void quote_arg(buf_t *b, const char *a) {
     buf_add(b, "\"", 1);
 }
 
-int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int quiet_stderr) {
+int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int quiet_stderr,
+           int (*tick)(void *), void *userdata) {
     buf_t cmd = {0};
     for (int i = 0; argv[i]; i++) {
         if (i) buf_add(&cmd, " ", 1);
@@ -88,7 +90,7 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
     }
     if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -96,8 +98,10 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
     si.hStdOutput = out ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
     si.hStdError = quiet_stderr ? nul_out : GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION pi;
-    BOOL ok = CreateProcessA(NULL, (char *)cmd.p, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    wchar_t *wcmd = qa_wide((char *)cmd.p);
+    BOOL ok = wcmd && CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     DWORD err = ok ? 0 : GetLastError();
+    free(wcmd);
     free(cmd.p);
     if (wr) CloseHandle(wr);
     if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
@@ -118,7 +122,13 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
         *out = b.p;
         *out_len = b.n;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    while (WaitForSingleObject(pi.hProcess, tick ? 50 : INFINITE) == WAIT_TIMEOUT) {
+        if (!tick(userdata)) continue;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        rc = QA_RUN_CANCELLED;
+        break;
+    }
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -128,7 +138,8 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
 
 #else
 
-int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int quiet_stderr) {
+int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int quiet_stderr,
+           int (*tick)(void *), void *userdata) {
     int pfd[2] = {-1, -1};
     if (out && pipe(pfd) != 0) return -1;
     posix_spawn_file_actions_t fa;
@@ -164,7 +175,19 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
         *out_len = b.n;
     }
     int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    for (;;) {
+        pid_t w = waitpid(pid, &st, tick ? WNOHANG : 0);
+        if (w < 0 && errno == EINTR) continue;
+        if (w != 0) break;
+        if (tick(userdata)) {
+            kill(pid, SIGTERM);
+            tick = NULL;   /* wait for it to go */
+            rc = QA_RUN_CANCELLED;
+            continue;
+        }
+        struct timespec ts = {0, 50 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
     if (rc) return rc;
     if (WIFEXITED(st)) return WEXITSTATUS(st);
     /* glibc posix_spawnp reports a missing program as exit status 127 */
@@ -172,50 +195,3 @@ int qa_run(const char *const argv[], unsigned char **out, size_t *out_len, int q
 }
 
 #endif
-
-float *qa_load_audio(const char *path, int *out_n_samples) {
-    *out_n_samples = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        qa_log("cannot open %s: %s\n", path, strerror(errno));
-        return NULL;
-    }
-    unsigned char head[12] = {0};
-    size_t got = fread(head, 1, sizeof(head), f);
-    fclose(f);
-    if (got == sizeof(head) && memcmp(head, "RIFF", 4) == 0 && memcmp(head + 8, "WAVE", 4) == 0) {
-        float *x = qwen_load_wav(path, out_n_samples);
-        if (x) return x;
-        /* a WAV we cannot read (ADPCM, ...): ffmpeg may */
-    }
-
-    const char *argv[] = {"ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
-                          "-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000",
-                          "-", NULL};
-    unsigned char *pcm = NULL;
-    size_t n = 0;
-    int rc = qa_run(argv, &pcm, &n, 0);
-    if (rc == QA_RUN_NOT_FOUND || rc == 127) {
-        free(pcm);
-        qa_log("%s is not a WAV file, and reading other formats needs ffmpeg, which was not found.\n"
-               "Install it (macOS: brew install ffmpeg, Debian/Ubuntu: apt install ffmpeg, Windows: "
-               "winget install ffmpeg), or convert the file to WAV first.\n", path);
-        return NULL;
-    }
-    if (rc != 0 || n < 2) {
-        free(pcm);
-        qa_log("ffmpeg could not decode %s (exit status %d)\n", path, rc);
-        return NULL;
-    }
-    size_t frames = n / 2;
-    if (frames > INT_MAX) frames = INT_MAX;
-    float *x = (float *)malloc(frames * sizeof(float));
-    if (!x) {
-        free(pcm);
-        return NULL;
-    }
-    for (size_t i = 0; i < frames; i++) x[i] = (int16_t)(pcm[2 * i] | (pcm[2 * i + 1] << 8)) / 32768.0f;
-    free(pcm);
-    *out_n_samples = (int)frames;
-    return x;
-}

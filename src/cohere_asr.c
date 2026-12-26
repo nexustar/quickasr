@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * cohere_asr.c - Cohere Transcribe 2 (cohere-transcribe-2.0, -nano)
  *
@@ -1748,7 +1750,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
     int checked = n_force, looped = 0;          /* tokens at the last look for a loop; one was met */
     int nb_max = CO_MULTI;                      /* adapts to how much of the draft holds */
     while (pending != m->tok_eos && n_out < max_new && len < CO_MAX_LEN) {
-        if (m->cancel && __atomic_load_n(m->cancel, __ATOMIC_RELAXED)) break;
+        if (m->call && qa_cancelled(m->call)) break;
         /* accept the pending token */
         ids[n_out++] = pending;
         seq[len] = pending;
@@ -1952,7 +1954,7 @@ static int co_no_space_lang(const co_model_t *m, const char *joined) {
 
 char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
     co_model_t *m = (co_model_t *)ctx->cohere;
-    m->cancel = &ctx->cancel;
+    m->call = ctx;
     double t0 = now_ms();
     ctx->perf_encode_ms = ctx->perf_decode_ms = 0;
     ctx->perf_text_tokens = 0;
@@ -2605,7 +2607,7 @@ static int st_trim(co_stream_t *st, const float *x, int n) {
 char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samples,
                                qwen_live_audio_t *live) {
     co_model_t *m = (co_model_t *)ctx->cohere;
-    m->cancel = &ctx->cancel;
+    m->call = ctx;
     const char *ev;
     if ((ev = getenv("QUICKASR_COHERE_TRIM")) && *ev) CO_TRIM_SEC = atof(ev);
     if ((ev = getenv("QUICKASR_COHERE_OVERLAP")) && *ev) CO_OVERLAP_SEC = atof(ev);

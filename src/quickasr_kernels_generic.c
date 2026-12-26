@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_kernels_generic.c - architecture-generic hot kernels
  */

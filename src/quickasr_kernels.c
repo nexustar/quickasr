@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_kernels.c - Math kernels for Qwen3-ASR inference
  * Adapted from voxtral-realtime project.

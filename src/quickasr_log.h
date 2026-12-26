@@ -27,6 +27,7 @@ void qa_log_text(const char *text);
  * (never two at once) and come from any thread. NULL: stderr again. */
 typedef void (*qa_log_cb)(const char *line, void *userdata);
 void qa_set_log_callback(qa_log_cb cb, void *userdata);
+int qa_log_has_callback(void);
 
 /* Last complete line logged on the calling thread ("" if none since clear). */
 const char *qa_log_last_line(void);

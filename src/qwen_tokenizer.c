@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * qwen_tokenizer.c - Qwen2/Qwen3 BPE tokenizer (GPT-2 byte-level)
  *

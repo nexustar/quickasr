@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * qwen_decoder.c - Qwen3 LLM decoder
  *

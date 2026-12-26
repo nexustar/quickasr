@@ -10,13 +10,18 @@
 #include "quickasr_kernels.h"
 #include "quickasr_models.h"
 #include "quickasr_gguf.h"
-#include "quickasr_proc.h"
+#include "audio.h"
+#include "quickasr_log.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
+#include <shellapi.h>
+#else
+#include <unistd.h>
 #endif
 
 #if defined(USE_GGML) && defined(__APPLE__) && defined(__aarch64__)
@@ -189,6 +194,60 @@ static void usage(const char *prog) {
     fprintf(o, "e.g. https://hf-mirror.com)\n");
 }
 
+/* On a terminal, a line rewritten in place. The cursor waits at its start, so that
+ * what is logged meanwhile (log_over_progress) overwrites it. */
+static void show_progress(uint64_t done, uint64_t total, void *userdata) {
+    int *percent = (int *)userdata;
+    int p = (int)(done * 100.0 / total);
+    if (p == *percent) return;
+    *percent = p;
+    fprintf(stderr, "  %3d%%  %.2f of %.2f GB%s", p, done / 1e9, total / 1e9, done == total ? "\n" : "\r");
+    fflush(stderr);
+}
+
+static void log_over_progress(const char *line, void *userdata) {
+    (void)userdata;
+    fprintf(stderr, "%-30s\n", line);
+}
+
+/* The directory of the model -m names, downloaded on first use. */
+static int find_model(const char *spec, int verbose, char *out, size_t cap) {
+#ifdef _WIN32
+    int tty = _isatty(_fileno(stderr));
+#else
+    int tty = isatty(fileno(stderr));
+#endif
+    int percent = -1;
+    tty = tty && verbose;
+    qa_download_t d = {verbose, NULL, tty ? show_progress : NULL, &percent, 0};
+    if (tty) qa_set_log_callback(log_over_progress, NULL);
+    int rc = qa_model_dir(spec, &d, out, cap);
+    if (tty) qa_set_log_callback(NULL, NULL);
+    return rc;
+}
+
+/* quickasr models */
+static void print_models(void) {
+    qa_model_info_t m;
+    for (int i = 0; qa_model_info(i, &m); i++) {
+        if (i == 0) {
+            int n = (int)strlen(m.path);
+            while (n > 0 && m.path[n - 1] != '/' && m.path[n - 1] != '\\') n--;
+            printf("Models for -m (downloaded on first use to %.*s):\n", n > 1 ? n - 1 : 40,
+                   n > 1 ? m.path : "(no cache directory: set QUICKASR_CACHE)");
+        }
+        char name[64];
+        snprintf(name, sizeof(name), "%s (%.*s)", m.name, (int)strcspn(m.aliases, " "), m.aliases);
+        printf("  %-48s %3.1f GB  %-10s  %s%s\n", name, m.bytes / 1e9, m.downloaded ? "downloaded" : "-",
+               m.note, m.is_default ? " [default]" : "");
+    }
+    printf("The first four are 8-bit (GGUF Q8_0): as accurate as the original weights, less memory.\n"
+           "-m also takes a model directory or .gguf file: any Qwen3-ASR or Cohere Transcribe 2\n"
+           "download.\n"
+           "Cohere models: Arabic, Chinese, Dutch, English, French, German, Greek, Italian,\n"
+           "Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no --prompt.\n");
+}
+
 /* quickasr download [model...] [--silent] */
 static int download_main(int argc, char **argv, const char *prog) {
     const char *names[32];
@@ -211,21 +270,49 @@ static int download_main(int argc, char **argv, const char *prog) {
     if (n == 0) names[n++] = NULL;
     for (int i = 0; i < n; i++) {
         char dir[4096];
-        if (qa_model_dir(names[i], 1, verbose, dir, sizeof(dir)) != 0) return 1;
+        if (find_model(names[i], verbose, dir, sizeof(dir)) != 0) return 1;
         printf("%s\n", dir);
     }
     return 0;
 }
 
-int main(int argc, char **argv) {
 #ifdef _WIN32
-    /* Transcripts are UTF-8 */
+/* The command line in UTF-8: main's argv is in the ANSI code page. */
+static char **utf8_args(int *argc, char **argv) {
+    int n = 0;
+    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    char **a = w ? (char **)calloc((size_t)n + 1, sizeof(char *)) : NULL;
+    for (int i = 0; a && i < n; i++) {
+        int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+        a[i] = len > 0 ? (char *)malloc((size_t)len) : NULL;
+        if (!a[i]) return argv;
+        WideCharToMultiByte(CP_UTF8, 0, w[i], -1, a[i], len, NULL, NULL);
+    }
+    if (!a) return argv;
+    *argc = n;
+    return a;
+}
+#endif
+
+#ifdef QUICKASR_CLI_IN_LIB   /* npm and Python packages: called by cli/launcher.c */
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+int quickasr_cli_main(int argc, char **argv) {
+#else
+int main(int argc, char **argv) {
+#endif
+#ifdef _WIN32
+    /* Transcripts are UTF-8, and so are the paths the library takes */
     SetConsoleOutputCP(CP_UTF8);
+    argv = utf8_args(&argc, argv);
 #endif
     if (argc > 1 && strcmp(argv[1], "download") == 0)
         return download_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && strcmp(argv[1], "models") == 0) {
-        qa_models_print(stdout);
+        print_models();
         return 0;
     }
     if (argc == 1) {
@@ -371,7 +458,7 @@ int main(int argc, char **argv) {
             return qwen_warmup_device() == 0 ? 0 : 1;
         char path[4096];
         if (!model_dir) {
-            if (qa_model_dir(model_spec, 1, verbosity >= 1, path, sizeof(path)) != 0) return 1;
+            if (find_model(model_spec, verbosity >= 1, path, sizeof(path)) != 0) return 1;
             model_dir = path;
         }
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
@@ -414,14 +501,14 @@ int main(int argc, char **argv) {
     float *file_samples = NULL;
     int file_n = 0;
     if (input_wav) {
-        file_samples = qa_load_audio(input_wav, &file_n);
+        file_samples = load_audio(input_wav, &file_n);
         if (!file_samples) return 1;
     }
 
     /* -d, else -m / $QUICKASR_MODEL / the default, downloaded on first use */
     char model_path[4096];
     if (!model_dir) {
-        if (qa_model_dir(model_spec, 1, verbosity >= 1, model_path, sizeof(model_path)) != 0) {
+        if (find_model(model_spec, verbosity >= 1, model_path, sizeof(model_path)) != 0) {
             free(file_samples);
             return 1;
         }
@@ -435,7 +522,8 @@ int main(int argc, char **argv) {
     /* Load model */
     qwen_ctx_t *ctx = qa_load(model_dir);
     if (!ctx) {
-        fprintf(stderr, "Failed to load model from %s\n", model_dir);
+        fprintf(stderr, "Failed to load model from %s%s\n", model_dir, strcasecmp(qwen_device, "cpu") == 0 ? "" :
+                " (--list-devices lists the devices; --device cpu does without the GPU)");
         return 1;
     }
 

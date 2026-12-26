@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * qwen_ggml.c - encoder and decoder on a ggml GPU (--device)
  *
@@ -13,6 +15,7 @@
 #include "qwen_ggml.h"
 #include "quickasr_kernels.h"
 #include "quickasr_safetensors.h"
+#include "quickasr_fs.h"
 #include "quickasr_models.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -353,7 +356,9 @@ void qa_ggml_setup(void) {
      * otherwise; scripts/ggml-vulkan-spirv-cache.patch) */
     if (!getenv("GGML_VK_SPIRV_CACHE") && qa_cache_dir("shaders", dir, sizeof(dir)) == 0) {
 #ifdef _WIN32
-        _putenv_s("GGML_VK_SPIRV_CACHE", dir);
+        wchar_t *w = qa_wide(dir);   /* getenv() there gives it in the code page fopen() takes */
+        if (w) _wputenv_s(L"GGML_VK_SPIRV_CACHE", w);
+        free(w);
 #else
         setenv("GGML_VK_SPIRV_CACHE", dir, 0);
 #endif
@@ -428,7 +433,7 @@ static ggml_backend_dev_t pick_device(int *err) {
     }
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(qwen_device);
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        qa_log("qa_load: no device named %s (see --list-devices)\n", qwen_device);
+        qa_log("qa_load: no device named %s\n", qwen_device);
         *err = -2;
         return NULL;
     }
@@ -580,7 +585,7 @@ int qa_ggml_fail_test(void) {
 
 void qwen_ggml_lost(qwen_ctx_t *ctx) {
     if (!ctx->gpu_failed)
-        qa_log("GPU computation failed (out of GPU memory?); run with --device cpu\n");
+        qa_log("GPU computation failed (out of GPU memory?); use the CPU\n");
     ctx->gpu_failed = 1;
 }
 

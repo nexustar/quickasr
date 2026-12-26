@@ -1,7 +1,7 @@
 # C API (libquickasr)
 
 `quickasr.h` is the public C API: load a model, transcribe audio offline, or stream
-it live. It is the base for the language bindings (Node, Go, Rust). Handles are
+it live. It is the base for the language bindings (Node, Python, Go, Rust). Handles are
 opaque and option structs carry their size, so programs keep working with newer
 libraries of the same `QUICKASR_API_VERSION`.
 
@@ -12,7 +12,7 @@ The `qwen_*` functions in `qwen_asr.h` are internal; they change without notice.
 ```bash
 make lib          # libquickasr.a + libquickasr.dylib/.so/quickasr.dll (and the CLI), BLAS backend
 make gpu-lib      # the same with --device gpu (Metal on macOS, Vulkan elsewhere)
-make install PREFIX=/usr/local   # quickasr.h, the libraries, lib/pkgconfig/quickasr.pc
+make install PREFIX=/usr/local   # quickasr.h, the libraries built last, lib/pkgconfig/quickasr.pc
 ```
 
 On Linux and Windows a `gpu-lib` build loads its GPU backend from the libggml files
@@ -41,11 +41,17 @@ API checks in `tests/sdk_test.c`.
 float *audio; size_t n;
 quickasr_read_wav("audio.wav", &audio, &n);           /* any rate/channels -> 16 kHz mono */
 
+quickasr_find_params f;                                /* or your own model directory */
+quickasr_find_params_init(&f, sizeof f);
+f.download = 1;
+char *path;
 quickasr_model *model;
-if (quickasr_model_load("qwen3-asr-0.6b", NULL, &model) != QUICKASR_OK) {
+if (quickasr_find_model("qwen3-asr-0.6b", &f, &path) != QUICKASR_OK ||
+    quickasr_model_load(path, NULL, &model) != QUICKASR_OK) {
     fprintf(stderr, "%s\n", quickasr_last_error());
     return 1;
 }
+quickasr_free(path);
 
 quickasr_transcribe_params p;
 quickasr_transcribe_params_init(&p, sizeof p);
@@ -58,6 +64,19 @@ quickasr_free(text);
 quickasr_free(audio);
 quickasr_model_free(model);
 ```
+
+## Finding models
+
+`quickasr_find_model(name, params, &path)` takes what the CLI's `-m` takes and gives the
+path for `quickasr_model_load`, in the cache the CLI uses (`QUICKASR_CACHE` moves it).
+A model not downloaded is `QUICKASR_ERR_NOT_FOUND`; with `params.download` it is fetched
+first, with `curl`, which blocks for minutes. Setting `*params.cancel` from another
+thread stops that, and the next call resumes it. `params.progress` is called with the
+bytes so far and in all, a few times a second, on the calling thread.
+`quickasr_list_models(&json)` lists the names, with sizes, paths and what is downloaded.
+
+Nothing else downloads: `quickasr_model_load` takes a path, of a model directory or a
+`.gguf` file (its mmproj file is the one beside it, or `params.mmproj`).
 
 ## Streaming
 
@@ -97,11 +116,17 @@ step in progress, dropping text not committed yet.
 
 ## Cancelling
 
+`quickasr_transcribe_params.cancel` points to an `int` of the caller's that stops this one
+call when another thread sets it nonzero (atomically), also if it has not started yet:
+it returns `QUICKASR_ERR_CANCELLED`. The bindings use it for `AbortSignal`, `context`
+and `CancelToken`.
+
 `quickasr_model_cancel(model)`, from any thread, stops what runs on the model:
 `quickasr_transcribe` returns `QUICKASR_ERR_CANCELLED`, a stream ends as with
-`quickasr_stream_cancel`. It takes effect within one encoder layer, decoder layer
+`quickasr_stream_cancel`. It does nothing when nothing runs, so a call about to start is
+missed. Either takes effect within one encoder layer, decoder layer
 or decoder step: 0.3 s at most for 3 min of audio on the CPU (the mel spectrogram,
-done first, cannot be stopped). It does nothing when nothing runs.
+done first, cannot be stopped).
 
 ## Logging
 
@@ -120,6 +145,11 @@ state cannot be trusted. Free the model and load it again, or load it on the CPU
 process goes on; other models are not affected. `QUICKASR_GPU_FAIL_AT=n` (debug) makes
 the n-th GPU computation of the process fail, to test this path.
 
+## Exiting
+
+A process may exit with models loaded and a stream running, on the GPU too: nothing
+needs to be freed first.
+
 ## Rules
 
 - **One inference at a time per process.** The runtime's thread pool and scratch
@@ -133,5 +163,6 @@ the n-th GPU computation of the process fail, to test this path.
   `struct_size`. `NULL` options mean the defaults.
 - **Memory.** Free what the library returns with `quickasr_free`; strings from
   `stream_next` and `stream_text` belong to the stream.
+- **Paths** are UTF-8, on Windows too.
 - **Errors.** Negative `quickasr_status`; `quickasr_last_error()` has the message
   (per thread).

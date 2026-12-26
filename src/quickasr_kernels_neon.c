@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_kernels_neon.c - ARM NEON hot kernels
  */

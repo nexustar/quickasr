@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_log.c - diagnostics output (see quickasr_log.h)
  */
@@ -25,6 +27,13 @@ void qa_set_log_callback(qa_log_cb cb, void *userdata) {
     pthread_mutex_unlock(&log_mu);
 }
 
+int qa_log_has_callback(void) {
+    pthread_mutex_lock(&log_mu);
+    int has = log_cb != NULL;
+    pthread_mutex_unlock(&log_mu);
+    return has;
+}
+
 const char *qa_log_last_line(void) { return last_line; }
 
 void qa_log_clear_last(void) { last_line[0] = '\0'; }
@@ -42,9 +51,7 @@ static void end_line(void) {
 
 void qa_log_text(const char *text) {
     if (!text || !text[0]) return;
-    pthread_mutex_lock(&log_mu);
-    int to_stderr = log_cb == NULL;
-    pthread_mutex_unlock(&log_mu);
+    int to_stderr = !qa_log_has_callback();
     if (to_stderr) fputs(text, stderr);
 
     /* Split into lines: for the callback, and to remember the last one. */

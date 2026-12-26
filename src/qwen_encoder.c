@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * qwen_encoder.c - Audio encoder forward pass
  *

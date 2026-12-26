@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_audio.c - WAV loading and mel spectrogram computation
  *
@@ -13,6 +15,7 @@
 
 #include "quickasr_audio.h"
 #include "quickasr_kernels.h"
+#include "quickasr_fs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,7 +202,7 @@ float *qwen_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_s
 }
 
 float *qwen_load_wav(const char *path, int *out_n_samples) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = qa_fopen(path, "rb");
     if (!f) {
         qa_log("qwen_load_wav: cannot open %s\n", path);
         return NULL;

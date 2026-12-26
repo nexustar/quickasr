@@ -28,7 +28,7 @@
  *   with QUICKASR_ERR_FAILED and so does every later one on that model:
  *   free it and load it again, or load it on the CPU.
  *
- * Strings are UTF-8. Strings the library allocates for the caller are
+ * Strings are UTF-8, paths too, also on Windows. Strings the library allocates for the caller are
  * released with quickasr_free().
  */
 #ifndef QUICKASR_H
@@ -70,7 +70,8 @@ typedef enum {
     QUICKASR_ERR_NOMEM = -6,
     QUICKASR_ERR_FAILED = -7,        /* inference failed */
     QUICKASR_ERR_IO = -8,            /* a file could not be read or decoded */
-    QUICKASR_ERR_CANCELLED = -9      /* quickasr_model_cancel stopped it */
+    QUICKASR_ERR_CANCELLED = -9,     /* quickasr_model_cancel or a cancel flag stopped it */
+    QUICKASR_ERR_NOT_FOUND = -10     /* find_model: the model is not downloaded */
 } quickasr_status;
 
 typedef struct quickasr_model quickasr_model;
@@ -117,7 +118,7 @@ QUICKASR_API int quickasr_list_devices(char **out_json);
  * Audio helpers
  * ======================================================================== */
 
-/* Read a WAV file (16-bit PCM, any rate and channel count) as 16 kHz mono
+/* Read a WAV file (integer or float PCM, any rate and channel count) as 16 kHz mono
  * float. *out_samples is freed with quickasr_free. */
 QUICKASR_API int quickasr_read_wav(const char *path, float **out_samples, size_t *out_n_samples);
 
@@ -129,19 +130,52 @@ QUICKASR_API int quickasr_decode_wav(const void *data, size_t size,
  * Model
  * ======================================================================== */
 
+/* Bytes of the model on disk so far, and in all; on the thread that called
+ * quickasr_find_model, a few times a second. done == total only at the end. */
+typedef void (*quickasr_progress_fn)(uint64_t done, uint64_t total, void *userdata);
+
+typedef struct {
+    uint32_t struct_size;    /* sizeof(quickasr_find_params), set by _init */
+    int download;            /* download the model if it is missing, 0/1 (default 0) */
+    const int *cancel;       /* NULL, or a flag another thread sets nonzero to stop
+                                the download (QUICKASR_ERR_CANCELLED); a later one
+                                resumes it */
+    quickasr_progress_fn progress;   /* NULL, or called while it downloads */
+    void *userdata;          /* for progress */
+} quickasr_find_params;
+
+QUICKASR_API void quickasr_find_params_init(quickasr_find_params *p, size_t struct_size);
+
+/* Where a model is, for quickasr_model_load: name is one the CLI's -m takes
+ * ("qwen3-asr-0.6b", "qwen", "cohere-nano", ... `quickasr models` lists them), kept in the
+ * same cache; NULL or "" is the default model, and an existing directory or
+ * .gguf file is returned as it is. Not downloaded: QUICKASR_ERR_NOT_FOUND, or,
+ * with params->download, it is fetched with curl (gigabytes: blocks for
+ * minutes). Runs beside an inference.
+ * *out_path is freed with quickasr_free. */
+QUICKASR_API int quickasr_find_model(const char *name, const quickasr_find_params *params,
+                                     char **out_path);
+
+/* The models quickasr_find_model knows by name, as a JSON array of {"name",
+ * "aliases":[...],"description","bytes","downloaded","path","default"}; path is
+ * where the model is or would be. *out_json is freed with quickasr_free. */
+QUICKASR_API int quickasr_list_models(char **out_json);
+
 typedef struct {
     uint32_t struct_size;    /* sizeof(quickasr_model_params), set by _init */
     const char *device;      /* NULL or "cpu" (default), "gpu" (falls back to
                                 the CPU without one), or a device name from
                                 quickasr_list_devices */
     float enc_window_sec;    /* Qwen encoder attention window, 1..8 s (default 8) */
+    const char *mmproj;      /* GGUF models: the mmproj file; NULL = $QUICKASR_MMPROJ,
+                                else the one beside the model */
 } quickasr_model_params;
 
 QUICKASR_API void quickasr_model_params_init(quickasr_model_params *p, size_t struct_size);
 
 /* Load a model directory (Qwen3-ASR 0.6B / 1.7B, their int8 copies, or
- * Cohere Transcribe 2), or the .gguf file of a model, whose mmproj file is
- * $QUICKASR_MMPROJ or beside it. params may be NULL for the defaults. */
+ * Cohere Transcribe 2), or the .gguf file of a model. params may be NULL for
+ * the defaults. */
 QUICKASR_API int quickasr_model_load(const char *model_dir, const quickasr_model_params *params,
                                      quickasr_model **out_model);
 
@@ -152,7 +186,8 @@ QUICKASR_API void quickasr_model_free(quickasr_model *model);
 /* Stop what runs on the model, from another thread: quickasr_transcribe
  * then returns QUICKASR_ERR_CANCELLED, a stream ends as with
  * quickasr_stream_cancel. Takes effect after the step in progress. Nothing
- * happens if nothing runs. */
+ * happens if nothing runs: to stop a call that may not have started yet, use
+ * the cancel flag of quickasr_transcribe_params. */
 QUICKASR_API int quickasr_model_cancel(quickasr_model *model);
 
 /* "qwen3-asr-0.6b", "qwen3-asr-1.7b" or "cohere-transcribe-2". */
@@ -190,12 +225,15 @@ typedef struct {
     float search_sec;        /* segment cut search window, +- s (default 3) */
     int past_text;           /* segments: condition on the previous text, 0/1 (default 0) */
     int skip_silence;        /* drop long silent spans first, 0/1 (default 0) */
+    const int *cancel;       /* NULL, or a flag another thread sets nonzero (atomically)
+                                to stop this call, even before it has started:
+                                QUICKASR_ERR_CANCELLED */
 } quickasr_transcribe_params;
 
 QUICKASR_API void quickasr_transcribe_params_init(quickasr_transcribe_params *p, size_t struct_size);
 
-/* Transcribe 16 kHz mono audio. Blocks until done (quickasr_model_cancel
- * stops it). *out_text is freed with quickasr_free. */
+/* Transcribe 16 kHz mono audio. Blocks until done (params->cancel or
+ * quickasr_model_cancel stops it). *out_text is freed with quickasr_free. */
 QUICKASR_API int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_samples,
                                      const quickasr_transcribe_params *params, char **out_text);
 

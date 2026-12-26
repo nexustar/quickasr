@@ -261,6 +261,7 @@ typedef struct {
 
     /* Stop conditions, checked by the decode and stream loops */
     int cancel;                    /* qa_cancel() from another thread: stop now */
+    const int *cancel_flag;        /* the caller's own flag for this call, or NULL */
     int gpu_failed;                /* a GPU computation failed (qwen_ggml_lost) */
 
     /* Per-run performance stats (populated by last transcription call) */

@@ -1,3 +1,5 @@
+//go:build !quickasr_system
+
 /*
  * quickasr_api.c - the public C API (quickasr.h) over the qwen_* runtime
  *
@@ -14,6 +16,9 @@
 #include "qwen_asr.h"
 #include "quickasr_audio.h"
 #include "quickasr_kernels.h"
+#include "quickasr_fs.h"
+#include "quickasr_gguf.h"
+#include "quickasr_models.h"
 #include "cohere_asr.h"
 #include <errno.h>
 #include <limits.h>
@@ -128,6 +133,35 @@ static int spawn(pthread_t *t, void *(*fn)(void *), void *arg) {
         }                                                                       \
     } while (0)
 
+typedef struct {
+    char *s;
+    size_t n, cap;
+} sbuf_t;
+
+static int sb_reserve(sbuf_t *b, size_t n) {
+    if (n + 1 <= b->cap) return 0;
+    size_t cap = b->cap ? b->cap : 64;
+    while (cap < n + 1) cap *= 2;
+    char *s = (char *)realloc(b->s, cap);
+    if (!s) return -1;
+    b->s = s;
+    b->cap = cap;
+    return 0;
+}
+
+static int sb_append(sbuf_t *b, const char *s) {
+    size_t k = strlen(s);
+    if (sb_reserve(b, b->n + k) != 0) return -1;
+    memcpy(b->s + b->n, s, k + 1);
+    b->n += k;
+    return 0;
+}
+
+static void sb_clear(sbuf_t *b) {
+    b->n = 0;
+    if (b->s) b->s[0] = '\0';
+}
+
 static const char *nonempty(const char *s) { return s && s[0] ? s : NULL; }
 
 /* ========================================================================
@@ -154,6 +188,7 @@ const char *quickasr_status_name(int status) {
     case QUICKASR_ERR_FAILED: return "QUICKASR_ERR_FAILED";
     case QUICKASR_ERR_IO: return "QUICKASR_ERR_IO";
     case QUICKASR_ERR_CANCELLED: return "QUICKASR_ERR_CANCELLED";
+    case QUICKASR_ERR_NOT_FOUND: return "QUICKASR_ERR_NOT_FOUND";
     default: return "QUICKASR_UNKNOWN";
     }
 }
@@ -229,7 +264,7 @@ int quickasr_read_wav(const char *path, float **out_samples, size_t *out_n_sampl
     int n = 0;
     qa_log_clear_last();
     float *x = qwen_load_wav(path, &n);
-    if (!x) return fail_d(QUICKASR_ERR_IO, qa_log_last_line(), "cannot read %s as a 16-bit PCM WAV file", path);
+    if (!x) return fail_d(QUICKASR_ERR_IO, qa_log_last_line(), "cannot read %s as a PCM WAV file", path);
     *out_samples = x;
     *out_n_samples = (size_t)n;
     return QUICKASR_OK;
@@ -243,7 +278,7 @@ int quickasr_decode_wav(const void *data, size_t size, float **out_samples, size
     int n = 0;
     qa_log_clear_last();
     float *x = qwen_parse_wav_buffer((const uint8_t *)data, size, &n);
-    if (!x) return fail_d(QUICKASR_ERR_IO, qa_log_last_line(), "not a 16-bit PCM WAV file");
+    if (!x) return fail_d(QUICKASR_ERR_IO, qa_log_last_line(), "not a PCM WAV file");
     *out_samples = x;
     *out_n_samples = (size_t)n;
     return QUICKASR_OK;
@@ -252,6 +287,77 @@ int quickasr_decode_wav(const void *data, size_t size, float **out_samples, size
 /* ========================================================================
  * Model
  * ======================================================================== */
+
+static void find_defaults(quickasr_find_params *p) {
+    memset(p, 0, sizeof(*p));
+    p->struct_size = sizeof(*p);
+}
+
+void quickasr_find_params_init(quickasr_find_params *p, size_t struct_size) {
+    PARAMS_INIT(quickasr_find_params, p, struct_size, find_defaults);
+}
+
+int quickasr_find_model(const char *name, const quickasr_find_params *params, char **out_path) {
+    if (!out_path) return fail(QUICKASR_ERR_INVALID, "out_path is NULL");
+    *out_path = NULL;
+    quickasr_find_params p;
+    PARAMS_READ(quickasr_find_params, &p, params, find_defaults);
+    char path[4096];
+    qa_log_clear_last();
+    qa_download_t d = {qwen_verbose >= 1, p.cancel, p.progress, p.userdata, qa_log_has_callback()};
+    switch (qa_model_dir(name, p.download ? &d : NULL, path, sizeof(path))) {
+    case 0: break;
+    case QA_MODEL_UNKNOWN:
+        return fail(QUICKASR_ERR_INVALID, "no model \"%s\": not a directory or .gguf file, nor one of %s",
+                    name ? name : "", qa_model_names());
+    case QA_MODEL_MISSING:
+        return fail(QUICKASR_ERR_NOT_FOUND, "model %s is not downloaded", nonempty(name) ? name : "(default)");
+    case QA_MODEL_CANCELLED: return fail(QUICKASR_ERR_CANCELLED, "cancelled");
+    default: return fail_d(QUICKASR_ERR_IO, qa_log_last_line(), "cannot get the model");
+    }
+    *out_path = strdup(path);
+    return *out_path ? QUICKASR_OK : fail(QUICKASR_ERR_NOMEM, "out of memory");
+}
+
+static int sb_json_string(sbuf_t *b, const char *s) {
+    int bad = sb_append(b, "\"");
+    for (; *s; s++) {
+        char c[3] = {*s == '"' || *s == '\\' ? '\\' : *s, 0, 0};
+        if (c[0] != *s || *s == '\\') c[1] = *s;
+        if ((unsigned char)*s >= 0x20) bad |= sb_append(b, c);
+    }
+    return bad | sb_append(b, "\"");
+}
+
+int quickasr_list_models(char **out_json) {
+    if (!out_json) return fail(QUICKASR_ERR_INVALID, "out_json is NULL");
+    *out_json = NULL;
+    sbuf_t b = {0};
+    int bad = sb_append(&b, "[");
+    qa_model_info_t m;
+    for (int i = 0; qa_model_info(i, &m); i++) {
+        bad |= sb_append(&b, i ? ",{\"name\":" : "{\"name\":") | sb_json_string(&b, m.name) |
+               sb_append(&b, ",\"aliases\":[");
+        for (const char *a = m.aliases; *a;) {
+            char alias[64];
+            size_t n = strcspn(a, " ");
+            snprintf(alias, sizeof(alias), "%.*s", (int)n, a);
+            bad |= (a != m.aliases ? sb_append(&b, ",") : 0) | sb_json_string(&b, alias);
+            a += n + (a[n] == ' ');
+        }
+        char t[128];
+        snprintf(t, sizeof(t), ",\"bytes\":%llu,\"downloaded\":%s,\"default\":%s,\"path\":", (unsigned long long)m.bytes,
+                 m.downloaded ? "true" : "false", m.is_default ? "true" : "false");
+        bad |= sb_append(&b, "],\"description\":") | sb_json_string(&b, m.note) | sb_append(&b, t) |
+               sb_json_string(&b, m.path) | sb_append(&b, "}");
+    }
+    if (bad | sb_append(&b, "]")) {
+        free(b.s);
+        return fail(QUICKASR_ERR_NOMEM, "out of memory");
+    }
+    *out_json = b.s;
+    return QUICKASR_OK;
+}
 
 struct quickasr_model {
     qwen_ctx_t *ctx;
@@ -280,8 +386,8 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
     PARAMS_READ(quickasr_model_params, &p, params, model_defaults);
     if (p.enc_window_sec < 1.0f || p.enc_window_sec > 8.0f)
         return fail(QUICKASR_ERR_INVALID, "enc_window_sec must be in [1, 8], got %g", p.enc_window_sec);
-    struct stat st;
-    if (stat(model_dir, &st) != 0 || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)))
+    qa_stat_t st;
+    if (qa_stat(model_dir, &st) != 0 || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)))
         return fail(QUICKASR_ERR_INVALID, "no model directory or .gguf file %s", model_dir);
 
     quickasr_model *m = (quickasr_model *)calloc(1, sizeof(*m));
@@ -296,10 +402,12 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
         free(m);
         return rc;
     }
-    qwen_device = m->device;   /* read only while loading */
+    qwen_device = m->device;   /* read only while loading, as the mmproj */
+    qa_gguf_set_mmproj(p.mmproj);
     qa_log_clear_last();
     m->ctx = qa_load(model_dir);
     qwen_device = NULL;
+    qa_gguf_set_mmproj(NULL);
     release();
     if (!m->ctx) {
         free(m->device);
@@ -451,6 +559,8 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     PARAMS_READ(quickasr_transcribe_params, &p, params, transcribe_defaults);
     if (p.segment_sec < 0.0f || p.search_sec < 0.0f)
         return fail(QUICKASR_ERR_INVALID, "segment_sec and search_sec must be >= 0");
+    if (p.cancel && __atomic_load_n(p.cancel, __ATOMIC_RELAXED))
+        return fail(QUICKASR_ERR_CANCELLED, "cancelled");
     if (n_samples == 0) {
         *out_text = strdup("");
         return *out_text ? QUICKASR_OK : fail(QUICKASR_ERR_NOMEM, "out of memory");
@@ -469,6 +579,7 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     qa_cancel_reset(ctx);
     model->offline_running = 1;
     pthread_mutex_unlock(&g_mu);
+    ctx->cancel_flag = p.cancel;
     ctx->segment_sec = p.segment_sec;
     ctx->search_sec = p.search_sec;
     ctx->past_text_conditioning = p.past_text != 0;
@@ -483,6 +594,7 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     save_stats_locked(model);
     model->offline_running = 0;
     int cancelled = qa_cancelled(ctx);
+    ctx->cancel_flag = NULL;   /* the caller's memory */
     g_busy = 0;
     pthread_mutex_unlock(&g_mu);
     if (!job.text) {
@@ -497,35 +609,6 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
 /* ========================================================================
  * Streaming
  * ======================================================================== */
-
-typedef struct {
-    char *s;
-    size_t n, cap;
-} sbuf_t;
-
-static int sb_reserve(sbuf_t *b, size_t n) {
-    if (n + 1 <= b->cap) return 0;
-    size_t cap = b->cap ? b->cap : 64;
-    while (cap < n + 1) cap *= 2;
-    char *s = (char *)realloc(b->s, cap);
-    if (!s) return -1;
-    b->s = s;
-    b->cap = cap;
-    return 0;
-}
-
-static int sb_append(sbuf_t *b, const char *s) {
-    size_t k = strlen(s);
-    if (sb_reserve(b, b->n + k) != 0) return -1;
-    memcpy(b->s + b->n, s, k + 1);
-    b->n += k;
-    return 0;
-}
-
-static void sb_clear(sbuf_t *b) {
-    b->n = 0;
-    if (b->s) b->s[0] = '\0';
-}
 
 struct quickasr_stream {
     quickasr_model *model;     /* used only while running */
