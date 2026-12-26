@@ -42,6 +42,10 @@ slower on the CPU. All numbers, how they were measured and memory use are in
 
 ## Which Model?
 
+**TL;DR**: use `-m qwen` for better Chinese and more languages; otherwise use `-m cohere`,
+which is more accurate and faster in its [14 languages](docs/usage.md#cohere-transcribe-2).
+Without a GPU, use their lighter versions: `-m qwen-0.6b` and `-m cohere-nano`.
+
 Error rates when streaming (GPU, 2 s chunks, language set; lower is better):
 
 | | Qwen3-ASR 0.6B | Qwen3-ASR 1.7B | Cohere Nano | Cohere 2B |
@@ -92,10 +96,10 @@ make gpu        # CPU plus --device gpu (Metal on macOS, Vulkan elsewhere; needs
                 # and on macOS the Metal Toolchain: xcodebuild -downloadComponent MetalToolchain)
 ```
 
-The model is downloaded on first use (Qwen3-ASR 0.6B) into `~/.cache/quickasr`;
-`-m 1.7b` picks the 1.7B one, more accurate and about half as fast. `quickasr models`
-lists them, and `quickasr download 1.7b` fetches one ahead of time. `-d <dir>` takes a
-model directory instead: an official Hugging Face download or a GGUF model with its
+The model is downloaded on first use into `~/.cache/quickasr`: Qwen3-ASR 1.7B on Apple
+silicon, 0.6B elsewhere; `-m` picks another. `quickasr models` lists them, and
+`quickasr download qwen` fetches one ahead of time. `-d <dir>` takes a model directory
+instead: an official Hugging Face download or a GGUF model with its
 mmproj file ([docs/usage.md](docs/usage.md#models-and-input)).
 
 quickasr also runs Cohere Transcribe 2 (Nano, 456M, and 2B; 14 languages), on the CPU or
@@ -110,18 +114,18 @@ quickasr --stdin --stream -m cohere-nano --language ja
 # Transcribe a file (text streams to stdout as it is decoded); WAV directly,
 # other audio and video formats through ffmpeg
 quickasr audio.m4a
-quickasr meeting.mp4 -m 1.7b --language zh
+quickasr meeting.mp4 -m qwen --language zh
 
 # A WAV or raw 16 kHz s16le stream on stdin
 ffmpeg -i audio.mp3 -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
-    ./quickasr -d qwen3-asr-0.6b --stdin
+    ./quickasr -m qwen-0.6b --stdin
 
 # Live microphone (macOS): streaming mode, on the GPU
 ffmpeg -f avfoundation -i ":0" -ar 16000 -ac 1 -f s16le - 2>/dev/null | \
-    ./quickasr -d qwen3-asr-1.7b --stdin --stream --device gpu
+    ./quickasr -m qwen --stdin --stream --device gpu
 
 # Long recordings: segmented offline mode (much faster than --stream for files)
-./quickasr -d qwen3-asr-0.6b -i lecture.wav -S 30
+./quickasr -m qwen-0.6b -i lecture.wav -S 30
 ```
 
 For applications, `--stream-json` prints one object per line: `commit` is final text to
@@ -137,7 +141,7 @@ Common options:
 |---|---|
 | `--stream` | Streaming mode: 2 s chunks (`--stream-chunk-sec`), text as soon as it is stable |
 | `--stream-json` | JSON lines with `commit` / `tail` (with `--stream`) |
-| `--device cpu\|gpu\|<name>` | Where to run; `--list-devices` lists the GPUs |
+| `--device cpu\|gpu\|<name>` | Where to run (default: `gpu` on Apple silicon, else `cpu`); `--list-devices` lists the GPUs |
 | `-S <secs>` | Segmented offline mode for long files |
 | `--language <name>` | Force the language (otherwise auto-detected), e.g. `Chinese`, `English` |
 | `--prompt <text>` | System prompt to bias spelling, e.g. `"Preserve spelling: PostgreSQL"` |

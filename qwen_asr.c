@@ -29,13 +29,14 @@ const char *qwen_device = NULL;
 int qwen_monitor = 0;
 
 int qwen_list_devices(FILE *out, int json) {
+    int cpu_def = !qwen_device || strcasecmp(qwen_device, "cpu") == 0;
     if (json)
         fprintf(out, "[{\"name\":\"cpu\",\"description\":\"CPU\",\"type\":\"cpu\",\"threads\":%d,"
-                "\"default\":true,\"gpu_default\":false}", qwen_get_threads());
+                "\"default\":%s,\"gpu_default\":false}", qwen_get_threads(), cpu_def ? "true" : "false");
     else
-        fprintf(out, "cpu: CPU (%d threads) [default]\n", qwen_get_threads());
+        fprintf(out, "cpu: CPU (%d threads)%s\n", qwen_get_threads(), cpu_def ? " [default]" : "");
 #ifdef USE_GGML
-    qwen_ggml_list_devices(out, json);
+    qwen_ggml_list_devices(out, json, !cpu_def);
 #endif
     if (json) fprintf(out, "]\n");
     return 0;

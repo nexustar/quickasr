@@ -13,7 +13,8 @@ the code wins.
   (encoding = mel + encoder, decoding = prefill + generation).
 - `--language` is the only language flag; `--past-text` takes exactly `yes|no|auto`
   (auto: yes with `--stream`, no otherwise).
-- `--device cpu` is this program's CPU path, never ggml's CPU backend; `gpu` without a GPU
+- `--device` defaults to `gpu` on Apple silicon (CLI only), else `cpu`. `cpu` is this
+  program's CPU path, never ggml's CPU backend; `gpu` without a GPU
   falls back to it.
 - Streaming never retracts text it emitted.
 - `quickasr.h` (public C API, docs/c-api.md): only append fields to its option structs.

@@ -391,7 +391,7 @@ static void print_json_string(FILE *out, const char *s) {
     fputc('"', out);
 }
 
-int qwen_ggml_list_devices(FILE *out, int json) {
+int qwen_ggml_list_devices(FILE *out, int json, int gpu_is_default) {
     qa_ggml_setup();
     ggml_backend_dev_t def = default_device();
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
@@ -406,12 +406,13 @@ int qwen_ggml_list_devices(FILE *out, int json) {
             print_json_string(out, ggml_backend_dev_name(dev));
             fprintf(out, ",\"description\":");
             print_json_string(out, ggml_backend_dev_description(dev));
-            fprintf(out, ",\"type\":\"%s\",\"free_mib\":%zu,\"total_mib\":%zu,\"default\":false,\"gpu_default\":%s}",
-                   igpu ? "igpu" : "gpu", free_mem >> 20, total >> 20, dev == def ? "true" : "false");
+            fprintf(out, ",\"type\":\"%s\",\"free_mib\":%zu,\"total_mib\":%zu,\"default\":%s,\"gpu_default\":%s}",
+                   igpu ? "igpu" : "gpu", free_mem >> 20, total >> 20,
+                   dev == def && gpu_is_default ? "true" : "false", dev == def ? "true" : "false");
         } else {
             fprintf(out, "%s: %s (%s, %zu MiB free of %zu MiB)%s\n", ggml_backend_dev_name(dev),
                    ggml_backend_dev_description(dev), igpu ? "integrated gpu" : "gpu",
-                   free_mem >> 20, total >> 20, dev == def ? " [gpu]" : "");
+                   free_mem >> 20, total >> 20, dev != def ? "" : gpu_is_default ? " [gpu, default]" : " [gpu]");
         }
     }
     return 0;

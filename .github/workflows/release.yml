@@ -187,20 +187,21 @@ jobs:
 
       - uses: actions/cache@v6
         with:
-          path: qwen3-asr-0.6b
-          key: model-qwen3-asr-0.6b
+          path: cache/models
+          key: models-qwen3-asr-0.6b-bf16
 
-      - run: ./download_model.sh --model small --dir qwen3-asr-0.6b
+      # The original weights; the archive test below takes the GGUF ones
+      - run: QUICKASR_CACHE=cache node npm/bin/quickasr.js download qwen3-asr-0.6b-bf16
 
       - name: Transcribe sample via the npm launcher
         run: |
-          out=$(node npm/bin/quickasr.js -d qwen3-asr-0.6b -i samples/jfk.wav --silent)
+          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --silent)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
       - name: Transcribe from stdin
         run: |
-          out=$(node npm/bin/quickasr.js -d qwen3-asr-0.6b --stdin --silent < samples/jfk.wav)
+          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b --stdin --silent < samples/jfk.wav)
           echo "$out"
           echo "$out" | grep -qi "ask what you can do for your country"
 
@@ -208,7 +209,7 @@ jobs:
       # that --device gpu falls back to the CPU instead of failing
       - name: Transcribe with --device gpu
         run: |
-          out=$(node npm/bin/quickasr.js -d qwen3-asr-0.6b -i samples/jfk.wav --device gpu)
+          out=$(node npm/bin/quickasr.js -d cache/models/qwen3-asr-0.6b -i samples/jfk.wav --device gpu)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
@@ -222,15 +223,15 @@ jobs:
       - name: C API checks
         run: |
           chmod +x sdktest/sdk_test* || true
-          ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav
-          ./sdktest/sdk_test qwen3-asr-0.6b samples/jfk.wav gpu
+          ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav
+          ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav gpu
 
       - uses: actions/download-artifact@v8
         with:
           name: release-${{ matrix.key }}
           path: release/
 
-      # The CLI as downloaded from the release, fetching its default model by
+      # The CLI as downloaded from the release, fetching a model by
       # name (curl, run from the binary) like a first use
       - name: CLI from the release archive
         run: |
@@ -240,7 +241,7 @@ jobs:
             *) tar -xzf quickasr-*.tar.gz ;;
           esac
           dir=$(ls -d quickasr-*/ | head -1)
-          out=$(QUICKASR_CACHE=cache "./${dir}quickasr" ../samples/jfk.wav -m 0.6b --silent)
+          out=$(QUICKASR_CACHE=cache "./${dir}quickasr" ../samples/jfk.wav -m qwen-0.6b --silent)
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 

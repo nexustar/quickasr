@@ -40,7 +40,7 @@ from it.
 mkdir -p out
 for s in zh__aishell00 en__libri00; do
   .venv/bin/python run_stream.py streams/$s.raw out/$s.0.6b-cpu --realtime --limit-sec 180 -- \
-      ../quickasr -d ../qwen3-asr-0.6b --stdin --stream --stream-json
+      ../quickasr -d ../qwen3-asr-0.6b --stdin --stream --stream-json --device cpu
 done
 .venv/bin/python score.py streams out 0.6b-cpu
 ```

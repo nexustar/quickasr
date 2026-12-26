@@ -112,6 +112,11 @@ It scans `samples/**/*.wav` recursively:
 - quality regression runs on WAV files that already have a sibling `.txt` reference
 - focused checks (segmented conditioning, streaming, stream-cache equivalence) use fixed targets
 
+The tests take the original weights from the current directory; to link them there:
+```bash
+for m in 0.6b 1.7b; do ln -s "$(./quickasr download qwen3-asr-$m-bf16)" qwen3-asr-$m; done
+```
+
 Generate references (using the larger model and full-context decode):
 
 ```bash

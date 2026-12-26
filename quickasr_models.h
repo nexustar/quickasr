@@ -1,9 +1,8 @@
 /*
  * quickasr_models.h - model names, the model cache, and downloading (CLI)
  *
- * `-m 0.6b` (the default), `1.7b`, `cohere-nano`, `cohere` (Q8_0 GGUF from the
- * quickasr Hugging Face org) and `0.6b-bf16`, `1.7b-bf16`, `cohere-nano-bf16`,
- * `cohere-bf16` (the original weights) are kept in
+ * `-m qwen3-asr-1.7b` (short: `qwen`) and the others in quickasr_models.c (Q8_0
+ * GGUF from the quickasr Hugging Face org; with -bf16 the original weights) are kept in
  * <cache>/models/ and downloaded with curl on first use. The cache is
  * $QUICKASR_CACHE, else $XDG_CACHE_HOME/quickasr or ~/.cache/quickasr
  * (Windows: %LOCALAPPDATA%\quickasr); $HF_ENDPOINT picks a Hugging Face
@@ -15,12 +14,19 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define QA_DEFAULT_MODEL "0.6b"
+/* Without -m, -d or $QUICKASR_MODEL. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define QA_DEFAULT_MODEL "qwen3-asr-1.7b"
+#define QA_DEFAULT_MODEL_SIZE "2.8 GB"
+#else
+#define QA_DEFAULT_MODEL "qwen3-asr-0.6b"
+#define QA_DEFAULT_MODEL_SIZE "1.2 GB"
+#endif
 
-/* The directory of model `spec`: an existing directory as it is, else a
- * model name (NULL or "": $QUICKASR_MODEL, else QA_DEFAULT_MODEL). A named
- * model missing from the cache is downloaded first when download is set;
- * verbose prints what happens to stderr. 0 on success, else -1 with the
+/* The directory of model `spec`: a model name (NULL or "": $QUICKASR_MODEL,
+ * else QA_DEFAULT_MODEL), else an existing directory or .gguf file as it is.
+ * A named model missing from the cache is downloaded first when download is
+ * set; verbose prints what happens to stderr. 0 on success, else -1 with the
  * reason logged. */
 int qa_model_dir(const char *spec, int download, int verbose, char *out, size_t cap);
 

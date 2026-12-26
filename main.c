@@ -19,6 +19,12 @@
 #include <windows.h>
 #endif
 
+#if defined(USE_GGML) && defined(__APPLE__) && defined(__aarch64__)
+#define DEFAULT_DEVICE "gpu"    /* Apple silicon: faster than the CPU with every model */
+#else
+#define DEFAULT_DEVICE "cpu"
+#endif
+
 /* Token streaming callback: print each piece as it's decoded */
 static void stream_token(const char *piece, void *userdata) {
     (void)userdata;
@@ -92,13 +98,15 @@ static void usage_short(FILE *out, const char *prog) {
         "  %s models                   list the models and where they are kept\n"
         "\n"
         "Any audio or video format: WAV directly, others through ffmpeg (if installed).\n"
-        "The first run downloads the default model (0.6b, 1.2 GB) once.\n"
+        "The first run downloads the default model (" QA_DEFAULT_MODEL ", " QA_DEFAULT_MODEL_SIZE ") once.\n"
         "\n"
         "Options:\n"
-        "  -m <model>         0.6b (default), 1.7b (more accurate, slower), cohere-nano\n"
-        "                     (14 languages, fast), or a model directory (quickasr models)\n"
+        "  -m <model>         qwen (Qwen3-ASR 1.7B), qwen-0.6b (lighter), cohere (14 languages,\n"
+        "                     for a GPU), cohere-nano (the same 14, fast), or a model directory;\n"
+        "                     default " QA_DEFAULT_MODEL " (quickasr models)\n"
         "  --language <lang>  zh, en, ja, ... or Chinese, English, ... (default: detected)\n"
-        "  --device gpu       run on the GPU (Metal, Vulkan) when there is one\n"
+        "  --device gpu       run on the GPU (Metal, Vulkan) when there is one, or cpu;\n"
+        "                     default " DEFAULT_DEVICE "\n"
         "  -S <secs>          long recordings (over ~10 min): decode in segments of about this\n"
         "                     many seconds, e.g. -S 30\n"
         "  --stream           streaming mode for live audio (with --stdin)\n"
@@ -115,7 +123,7 @@ static void usage(const char *prog) {
     fprintf(o, "Usage: %s <audio file> [options]\n", prog);
     fprintf(o, "       %s --stdin [options]\n", prog);
     fprintf(o, "       %s download [model...] [--silent]\n", prog);
-    fprintf(o, "         Download models (default: 0.6b) and print their directories\n");
+    fprintf(o, "         Download models (default: " QA_DEFAULT_MODEL ") and print their directories\n");
     fprintf(o, "       %s models\n", prog);
     fprintf(o, "         List the model names, their sizes, and which are downloaded\n\n");
     fprintf(o, "Input:\n");
@@ -123,19 +131,20 @@ static void usage(const char *prog) {
     fprintf(o, "                anything else through ffmpeg, which must then be installed\n");
     fprintf(o, "  --stdin, -    Read audio from stdin (auto-detect WAV or raw s16le 16kHz mono)\n");
     fprintf(o, "\nModel:\n");
-    fprintf(o, "  -m <model>    A model name, downloaded on first use: 0.6b (default), 1.7b,\n");
-    fprintf(o, "                cohere-nano, cohere (Cohere Transcribe 2), all 8-bit (GGUF Q8_0);\n");
-    fprintf(o, "                small = 0.6b, large = 1.7b; <name>-bf16 for the original weights.\n");
-    fprintf(o, "                Or a model directory or .gguf file. Default: $QUICKASR_MODEL, else\n");
-    fprintf(o, "                0.6b (quickasr models)\n");
+    fprintf(o, "  -m <model>    A model name, downloaded on first use: qwen3-asr-1.7b (qwen),\n");
+    fprintf(o, "                qwen3-asr-0.6b (qwen-0.6b), cohere-transcribe-2 (cohere),\n");
+    fprintf(o, "                cohere-transcribe-2-nano (cohere-nano), all 8-bit (GGUF Q8_0);\n");
+    fprintf(o, "                the full name with -bf16 for the original weights. Or a model\n");
+    fprintf(o, "                directory or .gguf file. Default: $QUICKASR_MODEL, else\n");
+    fprintf(o, "                " QA_DEFAULT_MODEL " (quickasr models)\n");
     fprintf(o, "  -d <dir>      Model directory (with *.safetensors, vocab.json or tokenizer.json),\n");
     fprintf(o, "                or with a GGUF model and its mmproj file: of several, the largest\n");
     fprintf(o, "                that quickasr reads. Or the .gguf file of the model itself\n");
     fprintf(o, "  --mmproj <f>  The mmproj file of a GGUF model (default: $QUICKASR_MMPROJ, else the\n");
     fprintf(o, "                largest one beside the model that fits it)\n");
     fprintf(o, "\nOptions:\n");
-    fprintf(o, "  --device <d>  cpu (default), gpu (the default GPU, through ggml; needs a `make gpu`\n");
-    fprintf(o, "                build), or a GPU name from --list-devices, e.g. Vulkan1\n");
+    fprintf(o, "  --device <d>  cpu, gpu (the default GPU, through ggml; needs a `make gpu` build), or\n");
+    fprintf(o, "                a GPU name from --list-devices, e.g. Vulkan1 (default: " DEFAULT_DEVICE ")\n");
     fprintf(o, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
     fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
     fprintf(o, "                default, gpu_default}\n");
@@ -189,7 +198,7 @@ static int download_main(int argc, char **argv, const char *prog) {
             verbose = 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s download [model...] [--silent]\n"
-                   "Download models (default: 0.6b) and print their directories.\n"
+                   "Download models (default: " QA_DEFAULT_MODEL ") and print their directories.\n"
                    "Models: %s\n", prog, qa_model_names());
             return 0;
         } else if (argv[i][0] == '-') {
@@ -350,6 +359,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!qwen_device) qwen_device = DEFAULT_DEVICE;
     if (list_devices) {
         qwen_verbose = verbosity;
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
@@ -357,7 +367,7 @@ int main(int argc, char **argv) {
     }
     if (warmup) {
         qwen_verbose = verbosity;
-        if ((!model_dir && !model_spec) || !qwen_device || strcasecmp(qwen_device, "cpu") == 0)
+        if ((!model_dir && !model_spec) || strcasecmp(qwen_device, "cpu") == 0)
             return qwen_warmup_device() == 0 ? 0 : 1;
         char path[4096];
         if (!model_dir) {

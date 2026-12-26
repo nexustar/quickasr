@@ -7,19 +7,26 @@ Streaming has its own page: [streaming.md](streaming.md).
 
 ```bash
 quickasr recording.m4a              # the default model, downloaded on first use
-quickasr recording.m4a -m 1.7b      # another model by name
+quickasr recording.m4a -m qwen      # another model by name
 quickasr recording.wav -d my-model  # a model directory
 ```
 
-| `-m` | Model | Download |
-|---|---|---|
-| `0.6b` (`small`, default) | Qwen3-ASR-0.6B | 1.2 GB |
-| `1.7b` (`large`) | Qwen3-ASR-1.7B: more accurate, about half as fast | 2.8 GB |
-| `cohere-nano` | Cohere Transcribe 2 Nano: 14 languages, fast, splits long audio itself ([below](#cohere-transcribe-2)) | 0.5 GB |
-| `cohere` (`cohere-2b`) | Cohere Transcribe 2 (2B): for a GPU, slow on the CPU | 2.3 GB |
-| `0.6b-bf16`, `1.7b-bf16`, `cohere-nano-bf16`, `cohere-bf16` | the original weights | 1.9, 4.7, 0.9, 4.3 GB |
+| `-m` | Short name | | Download |
+|---|---|---|---|
+| `qwen3-asr-1.7b` | `qwen` | 30 languages, more accurate, about half as fast as 0.6B | 2.8 GB |
+| `qwen3-asr-0.6b` | `qwen-0.6b` | 30 languages | 1.2 GB |
+| `cohere-transcribe-2` | `cohere` | Cohere's 2B model: 14 languages, for a GPU, slow on the CPU ([below](#cohere-transcribe-2)) | 2.3 GB |
+| `cohere-transcribe-2-nano` | `cohere-nano` | 14 languages, fast, splits long audio itself | 0.5 GB |
 
-The first four are 8-bit (GGUF Q8_0, from the
+The full name with `-bf16` (`qwen3-asr-1.7b-bf16`) is the model with its original weights
+(4.7, 1.9, 4.3 and 0.9 GB). `1.7b`, `large`, `0.6b` and `cohere-2b` from earlier versions
+still work.
+
+The default is `qwen3-asr-1.7b` on Apple silicon and `qwen3-asr-0.6b` elsewhere. The
+default device differs too: the GPU on Apple silicon, else the CPU. Name both where every
+machine should do the same.
+
+The four are 8-bit (GGUF Q8_0, from the
 [quickasr organization](https://huggingface.co/quickasr) on Hugging Face): as accurate as
 the original weights, with less memory ([performance.md](performance.md)).
 
@@ -29,7 +36,8 @@ Named models are fetched from Hugging Face with `curl` the first time they are u
 `%LOCALAPPDATA%\quickasr`). `quickasr models` lists them and what is downloaded,
 `quickasr download <model>` fetches one ahead of time and prints its directory.
 `-m` also takes a directory or a `.gguf` file, like `-d`: any Qwen3-ASR or Cohere
-Transcribe 2 download.
+Transcribe 2 download. A model name always means the model in the cache; for a directory
+called the same, write `./qwen3-asr-1.7b` or use `-d`.
 
 `-d` and `-m` read these model formats:
 - The official Hugging Face repositories (safetensors, BF16), and fine-tunes in the same
@@ -77,7 +85,7 @@ are those of Qwen3-ASR, with these differences:
 ## Normal Mode (Default)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i recording.wav
+./quickasr -m qwen-0.6b -i recording.wav
 ```
 
 This is the default mode, and defaults to `-S 0` (full-audio offline decode).
@@ -87,8 +95,8 @@ For long files, memory/time grow with sequence length, so segmented mode (`-S 20
 Tokens stream to stdout as they are generated. By default, timing info is printed to stderr (`Inference: ...` and `Audio: ... (Xx realtime)`). Use `--silent` or `--debug` to control verbosity:
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i audio.wav --silent    # no stderr output
-./quickasr -d qwen3-asr-0.6b -i audio.wav --debug      # per-layer/per-chunk details
+./quickasr -m qwen-0.6b -i audio.wav --silent    # no stderr output
+./quickasr -m qwen-0.6b -i audio.wav --debug      # per-layer/per-chunk details
 ```
 
 Token emission behavior depends on mode:
@@ -115,7 +123,7 @@ Large-file tradeoff summary:
 ## Segment Splitting (`-S`)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i long_recording.wav -S 20
+./quickasr -m qwen-0.6b -i long_recording.wav -S 20
 ```
 
 Splits audio into segments of ~N seconds, finding segment-cutting silence boundaries within a search window (`-W`, default 3 seconds). Segments are transcribed and concatenated.
@@ -132,7 +140,7 @@ By default (`--past-text auto`), segmented mode does **not** use past-text condi
 If you want extra continuity bias across boundaries, enable conditioning explicitly:
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i lecture.wav -S 20 --past-text yes
+./quickasr -m qwen-0.6b -i lecture.wav -S 20 --past-text yes
 ```
 
 If repeated conditioned segment collapses are detected, conditioning is disabled automatically for the rest of the run (fail-open behavior).
@@ -142,7 +150,7 @@ If repeated conditioned segment collapses are detected, conditioning is disabled
 ## Silence Skipping (`--skip-silence`)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i recording.wav --skip-silence
+./quickasr -m qwen-0.6b -i recording.wav --skip-silence
 ```
 
 When enabled, long silent spans are removed before transcription (short pauses are kept). This reduces compute on recordings with long dead-air sections.
@@ -157,7 +165,7 @@ Tradeoffs:
 
 ```bash
 make gpu
-./quickasr -d qwen3-asr-1.7b --stdin --stream --device gpu
+./quickasr -m qwen --stdin --stream --device gpu
 ```
 
 With a `make gpu` build, `--device gpu` runs the encoder and decoder on the GPU through
@@ -173,24 +181,25 @@ The first run on a GPU is slower, while the system prepares the shaders. `--warm
 ahead of time and exits:
 
 - **Windows and Linux**: recommended once for each model before its first use, so that the
-  first run does not stall: `quickasr --device gpu --warmup -m qwen3-asr-0.6b` (or `-d <dir>`).
+  first run does not stall: `quickasr --device gpu --warmup -m qwen` (or `-d <dir>`).
 - **macOS**: optional, makes the first run a little faster; needs no model:
   `quickasr --device gpu --warmup`.
 
 A GPU driver or system update may call for it again.
 
-`--device` takes `cpu` (the default), `gpu`, or a GPU name from `--list-devices`:
+`--device` takes `cpu`, `gpu`, or a GPU name from `--list-devices`. The default is `gpu` on
+Apple silicon (in a `make gpu` build) and `cpu` elsewhere:
 ```text
 $ quickasr --list-devices
-cpu: CPU (6 threads) [default]
-MTL0: Apple M1 Pro (gpu, 10922 MiB free of 10922 MiB) [gpu]
+cpu: CPU (6 threads)
+MTL0: Apple M1 Pro (gpu, 10922 MiB free of 10922 MiB) [gpu, default]
 ```
 
 For programs, `--list-devices json` prints the same as one JSON array; `default` marks
 what runs without `--device`, `gpu_default` what `--device gpu` picks:
 ```text
 $ quickasr --list-devices json
-[{"name":"cpu","description":"CPU","type":"cpu","threads":6,"default":true,"gpu_default":false},{"name":"MTL0","description":"Apple M1 Pro","type":"gpu","free_mib":10922,"total_mib":10922,"default":false,"gpu_default":true}]
+[{"name":"cpu","description":"CPU","type":"cpu","threads":6,"default":false,"gpu_default":false},{"name":"MTL0","description":"Apple M1 Pro","type":"gpu","free_mib":10922,"total_mib":10922,"default":true,"gpu_default":true}]
 ```
 
 Notes:
@@ -205,7 +214,7 @@ Notes:
 ## Language (`--language`)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i audio.wav --language Italian
+./quickasr -m qwen-0.6b -i audio.wav --language Italian
 ```
 
 Forces the model to transcribe (or translate) into the specified language by adding language tokens into the decoder prompt. If omitted, language is usually auto-detected from the audio. The 0.6b and 1.7b models can behave differently, with the smaller model being more likely to translate when forced into a different language than the source audio.
@@ -213,7 +222,7 @@ Forces the model to transcribe (or translate) into the specified language by add
 Example of this behavior:
 
 ```
-$ ./quickasr -d qwen3-asr-0.6b -i samples/jfk.wav --language Italian --silent
+$ ./quickasr -m qwen-0.6b -i samples/jfk.wav --language Italian --silent
 E così, miei amici americani, chiedete non ciò che il vostro paese può
 fare per voi, chiedete ciò che voi possiate fare per il vostro paese.
 ```
@@ -223,7 +232,7 @@ Supported languages: Chinese, English, Cantonese, Arabic, German, French, Spanis
 ## System Prompt (`--prompt`)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i audio.wav --prompt "Preserve spelling: PostgreSQL, Redis, CUDA"
+./quickasr -m qwen-0.6b -i audio.wav --prompt "Preserve spelling: PostgreSQL, Redis, CUDA"
 ```
 
 Injects a system prompt into the model's chat template. This slightly biases the model without changing the fundamental transcription behavior. Useful for:
@@ -241,20 +250,20 @@ The **`--stdin` flag** reads audio from standard input. The format is auto-detec
 ```bash
 # Transcribe an MP3 file
 ffmpeg -i podcast.mp3 -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
-    ./quickasr -d qwen3-asr-0.6b --stdin
+    ./quickasr -m qwen-0.6b --stdin
 
 # Pipe a WAV directly
-cat recording.wav | ./quickasr -d qwen3-asr-0.6b --stdin
+cat recording.wav | ./quickasr -m qwen-0.6b --stdin
 
 # Live transcription of a web radio stream
 curl -sL http://stream.live.vc.bbcmedia.co.uk/bbc_world_service | \
     ffmpeg -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 2>/dev/null | \
-    ./quickasr -d qwen3-asr-0.6b --stdin --stream --monitor
+    ./quickasr -m qwen-0.6b --stdin --stream --monitor
 
 # Same flow, but keep WAV framing on stdin
 curl -sL http://stream.live.vc.bbcmedia.co.uk/bbc_world_service | \
     ffmpeg -i pipe:0 -ar 16000 -ac 1 -f wav pipe:1 2>/dev/null | \
-    ./quickasr -d qwen3-asr-0.6b --stdin --stream --monitor
+    ./quickasr -m qwen-0.6b --stdin --stream --monitor
 ```
 
 To convert files to WAV format, just use ffmpeg:

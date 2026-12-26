@@ -13,8 +13,9 @@
 void qa_ggml_setup(void);
 
 /* Print the ggml GPUs to out (--list-devices), marking the one
- * --device gpu picks; with json, as ",{...}" array elements. 0 on success. */
-int qwen_ggml_list_devices(FILE *out, int json);
+ * --device gpu picks, as the default too with gpu_is_default; with json, as
+ * ",{...}" array elements. 0 on success. */
+int qwen_ggml_list_devices(FILE *out, int json, int gpu_is_default);
 /* Initialize the --device GPU and free it again: compiles its shaders */
 int qwen_ggml_warmup(void);
 /* Run the graphs of a loaded model, cut to two layers, over the shapes that

@@ -31,10 +31,11 @@
 #endif
 
 typedef struct {
-    const char *name, *alias;   /* -m names */
+    const char *name;
+    const char *aliases;        /* other -m names, space separated; the first is shown */
     const char *repo;           /* Hugging Face repository */
     const char *dir;            /* directory in the cache */
-    const char *desc, *note;
+    const char *note;
     double gb;
     const char *const *files;
 } model_t;
@@ -61,31 +62,41 @@ static const char *const FILES_GGUF_2B[] = {
 
 /* The Q8_0 GGUF models of the quickasr Hugging Face org, then the original weights. */
 static const model_t MODELS[] = {
-    {"0.6b", "small", "quickasr/Qwen3-ASR-0.6B-GGUF", "qwen3-asr-0.6b-gguf", "Qwen3-ASR-0.6B", "", 1.2, FILES_GGUF_06},
-    {"1.7b", "large", "quickasr/Qwen3-ASR-1.7B-GGUF", "qwen3-asr-1.7b-gguf", "Qwen3-ASR-1.7B",
-     "more accurate, about half as fast", 2.8, FILES_GGUF_17},
-    {"cohere-nano", NULL, "quickasr/cohere-transcribe-2.0-nano-GGUF", "cohere-transcribe-2.0-nano-gguf",
-     "Cohere Transcribe 2 Nano", "14 languages, fast, splits long audio itself", 0.5, FILES_GGUF_NANO},
-    {"cohere", "cohere-2b", "quickasr/cohere-transcribe-2.0-GGUF", "cohere-transcribe-2.0-gguf",
-     "Cohere Transcribe 2 (2B)", "for a GPU: slow on the CPU", 2.3, FILES_GGUF_2B},
-    {"0.6b-bf16", NULL, "Qwen/Qwen3-ASR-0.6B", "qwen3-asr-0.6b", "Qwen3-ASR-0.6B", "original bf16 weights", 1.9, FILES_ONE},
-    {"1.7b-bf16", NULL, "Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b", "Qwen3-ASR-1.7B", "original bf16 weights", 4.7, FILES_TWO},
-    {"cohere-nano-bf16", NULL, "CohereLabs/cohere-transcribe-2.0-nano", "cohere-transcribe-2.0-nano",
-     "Cohere Transcribe 2 Nano", "original bf16 weights", 0.9, FILES_COHERE},
-    {"cohere-bf16", NULL, "CohereLabs/cohere-transcribe-2.0", "cohere-transcribe-2.0",
-     "Cohere Transcribe 2 (2B)", "original bf16 weights", 4.3, FILES_COHERE},
+    {"qwen3-asr-0.6b", "qwen-0.6b 0.6b", "quickasr/Qwen3-ASR-0.6B-GGUF", "qwen3-asr-0.6b-gguf",
+     "30 languages", 1.2, FILES_GGUF_06},
+    {"qwen3-asr-1.7b", "qwen 1.7b large", "quickasr/Qwen3-ASR-1.7B-GGUF", "qwen3-asr-1.7b-gguf",
+     "30 languages, more accurate, about half as fast", 2.8, FILES_GGUF_17},
+    {"cohere-transcribe-2-nano", "cohere-nano", "quickasr/cohere-transcribe-2.0-nano-GGUF",
+     "cohere-transcribe-2.0-nano-gguf", "14 languages, fast, splits long audio itself", 0.5, FILES_GGUF_NANO},
+    {"cohere-transcribe-2", "cohere cohere-2b", "quickasr/cohere-transcribe-2.0-GGUF",
+     "cohere-transcribe-2.0-gguf", "14 languages, for a GPU: slow on the CPU", 2.3, FILES_GGUF_2B},
+    {"qwen3-asr-0.6b-bf16", "0.6b-bf16", "Qwen/Qwen3-ASR-0.6B", "qwen3-asr-0.6b",
+     "original weights", 1.9, FILES_ONE},
+    {"qwen3-asr-1.7b-bf16", "1.7b-bf16", "Qwen/Qwen3-ASR-1.7B", "qwen3-asr-1.7b",
+     "original weights", 4.7, FILES_TWO},
+    {"cohere-transcribe-2-nano-bf16", "cohere-nano-bf16", "CohereLabs/cohere-transcribe-2.0-nano",
+     "cohere-transcribe-2.0-nano", "original weights", 0.9, FILES_COHERE},
+    {"cohere-transcribe-2-bf16", "cohere-bf16", "CohereLabs/cohere-transcribe-2.0",
+     "cohere-transcribe-2.0", "original weights", 4.3, FILES_COHERE},
 };
 #define N_MODELS ((int)(sizeof(MODELS) / sizeof(MODELS[0])))
 
 const char *qa_model_names(void) {
-    return "0.6b (default), 1.7b, cohere-nano, cohere (small = 0.6b, large = 1.7b); "
-           "the original weights: 0.6b-bf16, 1.7b-bf16, cohere-nano-bf16, cohere-bf16";
+    return "qwen3-asr-1.7b (qwen), qwen3-asr-0.6b (qwen-0.6b), cohere-transcribe-2 (cohere), "
+           "cohere-transcribe-2-nano (cohere-nano), or one of these with -bf16 for the original "
+           "weights; default: " QA_DEFAULT_MODEL;
 }
 
 static const model_t *find_model(const char *name) {
-    for (int i = 0; i < N_MODELS; i++)
-        if (strcasecmp(name, MODELS[i].name) == 0 || (MODELS[i].alias && strcasecmp(name, MODELS[i].alias) == 0))
-            return &MODELS[i];
+    size_t n = strlen(name);
+    for (int i = 0; i < N_MODELS; i++) {
+        if (strcasecmp(name, MODELS[i].name) == 0) return &MODELS[i];
+        for (const char *a = MODELS[i].aliases; *a; ) {
+            size_t l = strcspn(a, " ");
+            if (l == n && strncasecmp(name, a, n) == 0) return &MODELS[i];
+            a += l + (a[l] == ' ');
+        }
+    }
     return NULL;
 }
 
@@ -277,7 +288,7 @@ static int download(const model_t *m, const char *dir, int verbose) {
         snprintf(dest, sizeof(dest), "%s" SEP "%s", dir, m->files[i]);
         if (is_file(dest)) continue;   /* earlier run, or the process we waited for */
         if (verbose && !announced) {
-            qa_log("Downloading model %s (%s, %.1f GB) to %s - first use only\n", m->name, m->desc, m->gb, dir);
+            qa_log("Downloading model %s (%.1f GB) to %s - first use only\n", m->name, m->gb, dir);
             announced = 1;
         }
         if (verbose) qa_log("  %s\n", m->files[i]);
@@ -309,12 +320,13 @@ static int download(const model_t *m, const char *dir, int verbose) {
 int qa_model_dir(const char *spec, int dl, int verbose, char *out, size_t cap) {
     if (!spec || !*spec) spec = getenv("QUICKASR_MODEL");
     if (!spec || !*spec) spec = QA_DEFAULT_MODEL;
+    /* A name is a name even beside a directory called the same: ./<dir> or -d for that */
+    const model_t *m = find_model(spec);
     size_t sl = strlen(spec);
-    if (is_dir(spec) || (sl > 5 && strcmp(spec + sl - 5, ".gguf") == 0 && is_file(spec))) {
+    if (!m && (is_dir(spec) || (sl > 5 && strcmp(spec + sl - 5, ".gguf") == 0 && is_file(spec)))) {
         if (snprintf(out, cap, "%s", spec) >= (int)cap) return -1;
         return 0;
     }
-    const model_t *m = find_model(spec);
     if (!m) {
         qa_log("Unknown model \"%s\": not a directory or .gguf file, nor one of %s\n", spec, qa_model_names());
         return -1;
@@ -341,14 +353,11 @@ void qa_models_print(FILE *out) {
     fprintf(out, "Models for -m (downloaded on first use to %s):\n", root);
     for (int i = 0; i < N_MODELS; i++) {
         const model_t *m = &MODELS[i];
-        char dir[4200], name[32];
+        char dir[4200], name[64];
         snprintf(dir, sizeof(dir), "%s" SEP "%s", root, m->dir);
-        if (m->alias) snprintf(name, sizeof(name), "%s (%s)", m->name, m->alias);
-        else snprintf(name, sizeof(name), "%s", m->name);
-        int is_def = find_model(def) == m;
-        fprintf(out, "  %-19s %4.1f GB  %-10s %s%s%s%s\n", name, m->gb,
-                have_root && complete(m, dir) ? "downloaded" : "-", m->desc,
-                m->note[0] ? ", " : "", m->note, is_def ? " [default]" : "");
+        snprintf(name, sizeof(name), "%s (%.*s)", m->name, (int)strcspn(m->aliases, " "), m->aliases);
+        fprintf(out, "  %-48s %3.1f GB  %-10s  %s%s\n", name, m->gb,
+                have_root && complete(m, dir) ? "downloaded" : "-", m->note, find_model(def) == m ? " [default]" : "");
     }
     fprintf(out, "The first four are 8-bit (GGUF Q8_0): as accurate as the original weights, less memory.\n"
                  "-m also takes a model directory or .gguf file: any Qwen3-ASR or Cohere Transcribe 2\n"

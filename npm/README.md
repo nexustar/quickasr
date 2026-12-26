@@ -22,8 +22,8 @@ Supported platforms:
   on the CPU otherwise.
 - macOS 13.3+ on Apple Silicon or Intel (every Intel Mac that runs macOS 13
   has the AVX2/FMA the binary needs), using the system Accelerate framework.
-  On Apple Silicon, `--device gpu` runs on the GPU (Metal); the first run
-  compiles the GPU shaders, which takes 10-20 s.
+  On Apple Silicon it runs on the GPU (Metal) by default; `--device cpu` uses
+  the CPU.
 - Windows x86-64 with AVX2/FMA (x86-64-v3, Haswell or newer). OpenBLAS and
   the MinGW runtime are statically linked; no DLLs to install.
   `--device gpu` runs on the GPU through Vulkan (included with current GPU
@@ -39,12 +39,13 @@ installs only the one for the machine.
 
 ```bash
 quickasr audio.m4a                    # WAV directly, other formats through ffmpeg
-quickasr meeting.mp4 -m 1.7b --language zh
+quickasr meeting.mp4 -m qwen --language zh
 cat audio.wav | quickasr --stdin
 quickasr -h
 ```
 
-The model is downloaded on first use (0.6b, 1.2 GB; `-m 1.7b`: 2.8 GB) into
+The model is downloaded on first use (Apple Silicon: Qwen3-ASR 1.7B, 2.8 GB;
+elsewhere 0.6B, 1.2 GB; `-m` picks another) into
 `~/.cache/quickasr` (Windows: `%LOCALAPPDATA%\quickasr`; `QUICKASR_CACHE` moves it).
 `quickasr models` lists the models, `-d <dir>` takes a model directory instead.
 

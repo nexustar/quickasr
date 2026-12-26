@@ -395,6 +395,7 @@ def run_stream_cache_once(
 ) -> Tuple[int, str, str, float]:
     cmd = [
         str(binary),
+        "--device", "cpu",
         "-t", str(threads),
         "-d", str(model_dir),
         "-i", str(wav),
@@ -778,7 +779,8 @@ def parse_args() -> argparse.Namespace:
         "--arg",
         action="append",
         default=[],
-        help="Extra arg forwarded to quickasr (can be repeated)",
+        help="Extra arg forwarded to quickasr (can be repeated); runs on the CPU unless "
+             "it names a device (--arg=--device --arg=gpu)",
     )
     ap.add_argument(
         "--generate-missing",
@@ -872,6 +874,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if "--device" not in args.arg:   # quickasr defaults to the GPU on Apple silicon
+        args.arg = ["--device", "cpu"] + args.arg
 
     samples_root = Path(args.samples_root).resolve()
     binary = Path(args.binary).resolve()

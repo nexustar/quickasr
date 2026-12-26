@@ -1,7 +1,7 @@
 # Streaming (`--stream`)
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i long_recording.wav --stream
+./quickasr -m qwen-0.6b -i long_recording.wav --stream
 ```
 
 Text comes out while the audio arrives. Qwen3-ASR and Cohere Transcribe 2 take the same
@@ -70,16 +70,16 @@ Streaming tuning:
 
 ```bash
 # default streaming
-./quickasr -d qwen3-asr-0.6b -i audio.wav --stream
+./quickasr -m qwen-0.6b -i audio.wav --stream
 
 # larger chunk for slower hardware (see notes below)
-./quickasr -d qwen3-asr-1.7b -i audio.wav --stream --stream-chunk-sec 4
+./quickasr -m qwen -i audio.wav --stream --stream-chunk-sec 4
 
 # narrower encoder window (less compute per chunk; may reduce quality)
-./quickasr -d qwen3-asr-0.6b -i audio.wav --stream --enc-window-sec 4
+./quickasr -m qwen-0.6b -i audio.wav --stream --enc-window-sec 4
 
 # allow more text generation per chunk
-./quickasr -d qwen3-asr-0.6b -i audio.wav --stream --stream-max-new-tokens 64
+./quickasr -m qwen-0.6b -i audio.wav --stream --stream-max-new-tokens 64
 ```
 
 Picking `--stream-chunk-sec`:
@@ -176,7 +176,7 @@ that were not said, offline as well.
 Qwen3-ASR only.
 
 ```bash
-./quickasr -d qwen3-asr-0.6b -i audio.wav --stream --monitor
+./quickasr -m qwen-0.6b -i audio.wav --stream --monitor
 ```
 
 Shows inline Unicode symbols on stderr alongside the transcription, useful for diagnosing streaming pipeline behavior in real time:
