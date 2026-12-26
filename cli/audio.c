@@ -1,8 +1,10 @@
 /*
- * audio.c - reading audio for the CLI: files (WAV, the rest through ffmpeg) and stdin
+ * audio.c - reading audio for the CLI: files (WAV, MP3, FLAC, the rest
+ * through ffmpeg) and stdin
  */
 
 #include "audio.h"
+#include "decode.h"
 #include "quickasr_fs.h"
 #include "quickasr_proc.h"
 #include "quickasr_resample.h"
@@ -19,6 +21,19 @@
 #include <io.h>
 #endif
 
+/* The whole file, or NULL. */
+static unsigned char *read_file(FILE *f, size_t *size) {
+    unsigned char *d = NULL;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (n > 0 && fseek(f, 0, SEEK_SET) == 0) d = (unsigned char *)malloc((size_t)n);
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) {
+        free(d);
+        d = NULL;
+    }
+    *size = d ? (size_t)n : 0;
+    return d;
+}
+
 float *load_audio(const char *path, int *out_n_samples) {
     *out_n_samples = 0;
     FILE *f = qa_fopen(path, "rb");
@@ -28,12 +43,18 @@ float *load_audio(const char *path, int *out_n_samples) {
     }
     unsigned char head[12] = {0};
     size_t got = fread(head, 1, sizeof(head), f);
-    fclose(f);
+    float *x = NULL;
     if (got == sizeof(head) && memcmp(head, "RIFF", 4) == 0 && memcmp(head + 8, "WAVE", 4) == 0) {
-        float *x = qwen_load_wav(path, out_n_samples);
-        if (x) return x;
-        /* a WAV we cannot read (ADPCM, ...): ffmpeg may */
+        x = qwen_load_wav(path, out_n_samples);
+        /* else a WAV we cannot read (ADPCM, ...): ffmpeg may */
+    } else if (memcmp(head, "ID3", 3) == 0 || memcmp(head, "fLaC", 4) == 0 || head[0] == 0xff) {
+        size_t size;
+        unsigned char *data = read_file(f, &size);
+        if (data) x = decode_audio(data, size, out_n_samples);
+        free(data);
     }
+    fclose(f);
+    if (x) return x;
 
     const char *argv[] = {"ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
                           "-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000",
@@ -43,7 +64,7 @@ float *load_audio(const char *path, int *out_n_samples) {
     int rc = qa_run(argv, &pcm, &n, 0, NULL, NULL);
     if (rc == QA_RUN_NOT_FOUND || rc == 127) {
         free(pcm);
-        fprintf(stderr, "%s is not a WAV file, and reading other formats needs ffmpeg, which was not found.\n"
+        fprintf(stderr, "%s is not a WAV, MP3 or FLAC file, and other formats need ffmpeg, which was not found.\n"
                "Install it (macOS: brew install ffmpeg, Debian/Ubuntu: apt install ffmpeg, Windows: "
                "winget install ffmpeg), or convert the file to WAV first.\n", path);
         return NULL;
@@ -55,7 +76,7 @@ float *load_audio(const char *path, int *out_n_samples) {
     }
     size_t frames = n / 2;
     if (frames > INT_MAX) frames = INT_MAX;
-    float *x = (float *)malloc(frames * sizeof(float));
+    x = (float *)malloc(frames * sizeof(float));
     if (!x) {
         free(pcm);
         return NULL;

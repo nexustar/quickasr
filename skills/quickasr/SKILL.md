@@ -18,7 +18,7 @@ rather than taking all of it into context.
 - **First use downloads the model** (Qwen3-ASR 0.6B, 1.2 GB; on Apple Silicon 1.7B, 2.8 GB) into the cache and can take a few
   minutes: run with a long timeout or in the background, and do not interrupt it.
   Later runs start in about a second. `quickasr download` fetches it ahead of time.
-- **Formats**: WAV is read directly; anything else needs ffmpeg (macOS
+- **Formats**: WAV, MP3 and FLAC are read directly; anything else needs ffmpeg (macOS
   `brew install ffmpeg`, Debian/Ubuntu `apt install ffmpeg`, Windows
   `winget install ffmpeg`). The error message says so when it is missing.
 - **Options**:

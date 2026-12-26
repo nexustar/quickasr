@@ -12,9 +12,9 @@ UNAME_S := $(shell uname -s)
 
 # Source files
 SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c quickasr_resample.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c)
-HDRS = $(wildcard src/*.h cli/*.h)
+HDRS = $(wildcard src/*.h cli/*.h cli/vendor/*.h)
 OBJS = $(SRCS:.c=.o)
-CLI_OBJS = cli/main.o cli/audio.o
+CLI_OBJS = cli/main.o cli/audio.o cli/decode.o
 ifeq ($(OS),Windows_NT)
 TARGET = quickasr.exe
 else
@@ -163,7 +163,7 @@ endif
 # in pkg/: one library, with the CLI's code in it, that the small CLI and addon next to
 # it share.
 PKG = pkg/$(LIB_SHARED) pkg/$(TARGET) $(NODE_ADDON:%=pkg/%)
-PKG_OBJS = $(LIB_OBJS) cli/audio.o cli/main_lib.o
+PKG_OBJS = $(LIB_OBJS) cli/audio.o cli/decode.o cli/main_lib.o
 ifeq ($(UNAME_S),Darwin)
 PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,@loader_path
 else ifeq ($(OS),Windows_NT)

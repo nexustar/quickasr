@@ -6,8 +6,8 @@
 
 #include "quickasr_audio.h"
 
-/* Audio of any file as 16 kHz mono float: WAV directly, anything else (mp3,
- * m4a, mp4, ...) through ffmpeg. NULL on failure, with the reason on stderr. */
+/* Audio of any file as 16 kHz mono float: WAV, MP3 and FLAC directly,
+ * anything else (m4a, mp4, ...) through ffmpeg. NULL on failure, with the reason on stderr. */
 float *load_audio(const char *path, int *out_n_samples);
 
 /* All of stdin as 16 kHz mono float: a WAV, or raw s16le 16 kHz mono. */

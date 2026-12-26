@@ -15,7 +15,7 @@ text = model.transcribe("talk.wav", language="en")    # or mono samples (numpy, 
 `download_model` keeps the model in the cache of the `quickasr` CLI and downloads it
 only once (`progress=` reports how far it is, `models()` lists the names); `Model` takes any
 model directory or `.gguf` file. Audio other than WAV is for you to decode: the library takes
-samples (the CLI has ffmpeg do it).
+samples (only the CLI reads other formats).
 
 The package has the `quickasr` command too: `quickasr talk.mp3`, or without installing
 `uvx quickasr talk.mp3`.

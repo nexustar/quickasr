@@ -102,7 +102,7 @@ static void usage_short(FILE *out, const char *prog) {
         "  %s download [model]         download a model now (otherwise on first use)\n"
         "  %s models                   list the models and where they are kept\n"
         "\n"
-        "Any audio or video format: WAV directly, others through ffmpeg (if installed).\n"
+        "Any audio or video format: WAV, MP3 and FLAC directly, others through ffmpeg (if installed).\n"
         "The first run downloads the default model (" QA_DEFAULT_MODEL ", " QA_DEFAULT_MODEL_SIZE ") once.\n"
         "\n"
         "Options:\n"
@@ -132,7 +132,7 @@ static void usage(const char *prog) {
     fprintf(o, "       %s models\n", prog);
     fprintf(o, "         List the model names, their sizes, and which are downloaded\n\n");
     fprintf(o, "Input:\n");
-    fprintf(o, "  <file>, -i <file>  Audio or video file: WAV (PCM or float, any rate and channels),\n");
+    fprintf(o, "  <file>, -i <file>  Audio or video file: WAV (PCM or float), MP3 and FLAC directly,\n");
     fprintf(o, "                anything else through ffmpeg, which must then be installed\n");
     fprintf(o, "  --stdin, -    Read audio from stdin (auto-detect WAV or raw s16le 16kHz mono)\n");
     fprintf(o, "\nModel:\n");

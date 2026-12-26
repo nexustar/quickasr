@@ -38,7 +38,7 @@ installs only the one for the machine.
 ## Usage
 
 ```bash
-quickasr audio.m4a                    # WAV directly, other formats through ffmpeg
+quickasr audio.m4a                    # WAV, MP3 and FLAC directly, others through ffmpeg
 quickasr meeting.mp4 -m qwen --language zh
 cat audio.wav | quickasr --stdin
 quickasr -h
@@ -83,8 +83,8 @@ stream runs at a time per process (another rejects with `code`
 stream, `model.cancel()` whatever runs on the model. `findModel(name)` only looks in the
 cache (`QUICKASR_ERR_NOT_FOUND`); `listModels()` gives the names, sizes and what is
 downloaded, and `downloadModel(name, { onProgress: (done, total) => … })` reports how far
-it is. Audio other than WAV is for you to decode: the library takes samples (the CLI has
-ffmpeg do it). Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
+it is. Audio other than WAV is for you to decode: the library takes samples (only the CLI
+reads other formats). Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
 
 Programs that run the binary themselves (rather than through the `quickasr`
 launcher) can get its path:

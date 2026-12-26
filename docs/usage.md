@@ -62,7 +62,7 @@ Environment: `QUICKASR_MODEL` sets the default for `-m`, `QUICKASR_MMPROJ` the o
 directory, `HF_ENDPOINT` a Hugging Face mirror (e.g. `https://hf-mirror.com`).
 
 Input: WAV files are read directly (PCM 8/16/24/32-bit or float, any sample rate and
-channel count). Other audio and video formats (mp3, m4a, mp4, ogg, flac, ...) are
+channel count), as are MP3 and FLAC. Other audio and video formats (m4a, mp4, ogg, ...) are
 decoded with `ffmpeg`, which must then be installed. `--stdin` (or `-`) reads a WAV
 or raw s16le 16 kHz mono stream.
 
