@@ -18,6 +18,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@ typedef struct {
         struct ggml_tensor *wq, *bq, *wk, *bk, *wv, *bv, *wo, *bo;
         struct ggml_tensor *ln1_w, *ln1_b, *fc1, *b1, *fc2, *b2, *ln2_w, *ln2_b;
     } enc[QWEN_MAX_ENC_LAYERS];
+    int no_stem;                    /* warmup: encoder graphs without the convolutions */
 } gdec_t;
 
 static int upload_f32_as_f16(struct ggml_tensor *t, const float *src) {
@@ -446,6 +448,44 @@ int qwen_ggml_warmup(void) {
     return 0;
 }
 
+static int backends_new(gdec_t *g, ggml_backend_dev_t dev) {
+    g->dev = ggml_backend_dev_init(dev, NULL);
+    g->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
+    if (!g->dev || !g->cpu) {
+        qa_log("ggml: cannot initialize %s\n", ggml_backend_dev_name(dev));
+        if (g->dev) ggml_backend_free(g->dev);
+        if (g->cpu) ggml_backend_free(g->cpu);
+        g->dev = g->cpu = NULL;
+        return -1;
+    }
+    set_threads(g->dev);
+    set_threads(g->cpu);
+    return 0;
+}
+
+/* What the graphs need besides the weights: KV cache, scheduler, arena. */
+static int state_new(gdec_t *g, const qwen_config_t *cfg) {
+    if (kv_alloc(g, cfg, 2048) != 0) return -1;
+    ggml_backend_t backends[2] = { g->dev, g->cpu };
+    g->sched = ggml_backend_sched_new(backends, NULL, 2, GRAPH_MAX, false, true);
+    struct ggml_init_params pp = { ggml_graph_overhead(), NULL, true };
+    g->probe_ctx = ggml_init(pp);
+    if (g->probe_ctx) g->probe = ggml_new_graph(g->probe_ctx);
+    g->meta_size = ggml_tensor_overhead() * GRAPH_MAX + ggml_graph_overhead_custom(GRAPH_MAX, false);
+    g->meta = malloc(g->meta_size);
+    return g->sched && g->probe_ctx && g->meta ? 0 : -1;
+}
+
+static void state_free(gdec_t *g) {
+    if (g->sched) ggml_backend_sched_free(g->sched);
+    if (g->probe_ctx) ggml_free(g->probe_ctx);
+    if (g->kvbuf) ggml_backend_buffer_free(g->kvbuf);
+    if (g->kvctx) ggml_free(g->kvctx);
+    free(g->meta);
+    free(g->mask);
+    free(g->logits);
+}
+
 int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
     const qwen_config_t *cfg = &ctx->config;
     qwen_decoder_t *dec = &ctx->decoder;
@@ -456,17 +496,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
 
     gdec_t *g = (gdec_t *)calloc(1, sizeof(*g));
     if (!g) return -1;
-    g->dev = ggml_backend_dev_init(dev, NULL);
-    g->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
-    if (!g->dev || !g->cpu) {
-        qa_log("ggml: cannot initialize %s\n", ggml_backend_dev_name(dev));
-        if (g->dev) ggml_backend_free(g->dev);
-        if (g->cpu) ggml_backend_free(g->cpu);
-        free(g);
-        return -1;
-    }
-    set_threads(g->dev);
-    set_threads(g->cpu);
+    if (backends_new(g, dev) != 0) { free(g); return -1; }
     if (qwen_verbose >= 1)
         qa_log("GPU: %s\n", ggml_backend_name(g->dev));
 
@@ -523,16 +553,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
         ggml_backend_tensor_set(L->in_norm, l->input_norm, 0, (size_t)dim * sizeof(float));
         ggml_backend_tensor_set(L->post_norm, l->post_attn_norm, 0, (size_t)dim * sizeof(float));
     }
-    if (bad || kv_alloc(g, cfg, 2048) != 0) { qa_log("ggml: upload failed\n"); free(g); return -1; }
-
-    ggml_backend_t backends[2] = { g->dev, g->cpu };
-    g->sched = ggml_backend_sched_new(backends, NULL, 2, GRAPH_MAX, false, true);
-    struct ggml_init_params pp = { ggml_graph_overhead(), NULL, true };
-    g->probe_ctx = ggml_init(pp);
-    g->probe = ggml_new_graph(g->probe_ctx);
-    g->meta_size = ggml_tensor_overhead() * GRAPH_MAX + ggml_graph_overhead_custom(GRAPH_MAX, false);
-    g->meta = malloc(g->meta_size);
-    if (!g->sched || !g->meta) { free(g); return -1; }
+    if (bad || state_new(g, cfg) != 0) { qa_log("ggml: upload failed\n"); free(g); return -1; }
 
     ctx->ggml_dec = g;
     return 0;
@@ -565,10 +586,7 @@ void qwen_ggml_lost(qwen_ctx_t *ctx) {
 void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
     gdec_t *g = (gdec_t *)ctx->ggml_dec;
     if (!g) return;
-    ggml_backend_sched_free(g->sched);
-    if (g->probe_ctx) ggml_free(g->probe_ctx);
-    ggml_backend_buffer_free(g->kvbuf);
-    ggml_free(g->kvctx);
+    state_free(g);
     ggml_backend_buffer_free(g->wbuf);
     ggml_free(g->wctx);
     if (g->ebuf) ggml_backend_buffer_free(g->ebuf);
@@ -576,9 +594,6 @@ void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
     qa_ggml_files_free(g->files);
     ggml_backend_free(g->cpu);
     ggml_backend_free(g->dev);
-    free(g->meta);
-    free(g->mask);
-    free(g->logits);
     free(g);
     ctx->ggml_dec = NULL;
 }
@@ -860,6 +875,11 @@ static float *encoder_forward_once(qwen_ctx_t *ctx, const float *mel, int mel_fr
     struct ggml_tensor *pe = ggml_new_tensor_2d(c, GGML_TYPE_F32, d, tpc);
     ggml_set_input(pe);
     struct ggml_tensor *in_full = NULL, *in_part = NULL, *x = NULL;
+    if (g->no_stem) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, d, T);
+        ggml_set_input(x);
+        n_full = rem = 0;
+    }
     if (n_full > 0) {
         in_full = ggml_new_tensor_4d(c, GGML_TYPE_F32, cs, 128, 1, n_full);
         ggml_set_input(in_full);
@@ -915,7 +935,7 @@ static float *encoder_forward_once(qwen_ctx_t *ctx, const float *mel, int mel_fr
         free(pe_host); free(buf); free(m); free(out); ggml_free(c); qwen_ggml_lost(ctx); return NULL;
     }
     qwen_sinusoidal_pe(pe_host, tpc, d);
-    ggml_backend_tensor_set(pe, pe_host, 0, (size_t)tpc * d * sizeof(float));
+    if (!g->no_stem) ggml_backend_tensor_set(pe, pe_host, 0, (size_t)tpc * d * sizeof(float));
     /* mel is [128][mel_frames]; chunks are [128][cs] slices of it */
     for (int k = 0; k < n_full; k++)
         for (int b = 0; b < 128; b++)
@@ -983,6 +1003,136 @@ float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_fram
     free(slice);
     *out_seq_len = total;
     return out;
+}
+
+/* ========================================================================
+ * Warmup
+ * ======================================================================== */
+
+/* ggml's Vulkan backend compiles a pipeline when a graph first needs it, and picks it by
+ * op, types and shape. The layers all use the same ones, so a model cut to two layers (the
+ * last one stops early in a plain prefill) reaches them all; its graphs are quick,
+ * so go through the shapes densely rather than track ggml's thresholds. Most of the time is
+ * the driver compiling on one core: several threads, each with its own backend and caches
+ * over the same weights, compile different pipelines at once. */
+
+#define WARM_THREADS 4            /* more gain little time and each needs its own memory */
+
+int qa_warm_next(qa_warm_t *w) {
+    int k = __atomic_fetch_add(&w->next, 1, __ATOMIC_RELAXED);
+    return k < w->n ? (int)((size_t)k * w->stride % w->n) : -1;
+}
+
+int qa_warm_run(qa_warm_t *w, void *(*worker)(void *), void *arg) {
+    /* in an order that has the threads need different pipelines from the start */
+    int a, b;
+    for (w->stride = w->n * 5 / 8 | 1;; w->stride += 2) {
+        for (a = w->stride, b = w->n; b; ) { int t = a % b; a = b; b = t; }
+        if (a == 1) break;
+    }
+    w->next = w->failed = 0;
+    pthread_t th[WARM_THREADS];
+    int nt = qwen_get_threads(), started = 0;
+    if (nt > WARM_THREADS) nt = WARM_THREADS;
+    for (int i = 1; i < nt; i++)
+        if (pthread_create(&th[started], NULL, worker, arg) == 0) started++;
+    worker(arg);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    if (w->failed) qa_log("warmup: a GPU computation failed\n");
+    return w->failed ? -1 : 0;
+}
+
+/* mel > 0: encoder over that many frames. Else n decoder rows ending at position len. */
+typedef enum { WARM_LOGITS, WARM_PREFILL, WARM_PROBE } warm_kind_t;
+typedef struct { int mel, no_stem, n, len; warm_kind_t kind; } warm_shape_t;
+typedef struct {
+    qa_warm_t run;                /* first: shared by the threads */
+    const qwen_ctx_t *ctx;
+    const warm_shape_t *shapes;
+} warm_qwen_t;
+
+#define WARM_STEM 400             /* mel frames up to which the convolutions run too: they need
+                                   * much memory on long audio, where their pipelines are the same */
+#define WARM_MAX_LEN 2048
+#define WARM_MAX_BATCH 16         /* rows with logits: the draft check's batches */
+
+static int warm_shape(qwen_ctx_t *ctx, const warm_shape_t *s, const float *zeros) {
+    gdec_t *g = (gdec_t *)ctx->ggml_dec;
+    if (s->mel > 0) {
+        int len;
+        g->no_stem = s->no_stem;
+        float *out = encoder_forward_once(ctx, zeros, s->mel, &len);
+        free(out);
+        return out ? 0 : -1;
+    }
+    ctx->kv_cache_len = s->len - s->n;
+    ctx->probe_row = s->kind == WARM_PROBE ? s->n - 1 : -1;
+    return qwen_ggml_decode(ctx, zeros, s->n, s->kind == WARM_LOGITS);
+}
+
+static void *warm_worker(void *arg) {
+    warm_qwen_t *w = (warm_qwen_t *)arg;
+    const gdec_t *g0 = (const gdec_t *)w->ctx->ggml_dec;
+    qwen_ctx_t *ctx = (qwen_ctx_t *)malloc(sizeof(*ctx));
+    gdec_t *g = (gdec_t *)malloc(sizeof(*g));
+    size_t mel = 128 * WARM_STEM, emb = (size_t)WARM_MAX_LEN * w->ctx->config.dec_hidden;
+    float *zeros = (float *)calloc(mel > emb ? mel : emb, sizeof(float));
+    int ok = ctx && g && zeros;
+    if (ok) {
+        *ctx = *w->ctx;
+        *g = *g0;                 /* the weights; the rest is this thread's own */
+        ctx->ggml_dec = g;
+        g->dev = g->cpu = NULL;
+        g->sched = NULL;
+        g->probe_ctx = g->kvctx = NULL;
+        g->kvbuf = NULL;
+        g->meta = NULL;
+        g->mask = NULL;
+        g->logits = NULL;
+        g->mask_cap = g->logits_cap = 0;
+        ok = backends_new(g, ggml_backend_get_device(g0->dev)) == 0 && state_new(g, &ctx->config) == 0;
+        for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; )
+            ok = warm_shape(ctx, &w->shapes[k], zeros) == 0;
+        state_free(g);
+        if (g->cpu) ggml_backend_free(g->cpu);
+        if (g->dev) ggml_backend_free(g->dev);
+    }
+    if (!ok) __atomic_store_n(&w->run.failed, 1, __ATOMIC_RELAXED);
+    free(zeros);
+    free(g);
+    free(ctx);
+    return NULL;
+}
+
+int qa_ggml_warmup_model(qwen_ctx_t *ctx) {
+    static const int lens[] = {1, 8, 16, 24, 32, 50, 64, 100, 128, 200, 256, 384, 500, 512, 768, 1000, 1024, 2048};
+    static const int prefill[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 40, 48, 50, 64, 65, 96, 100, 128,
+                                  130, 192, 200, 256, 300, 384, 500, 512, 700, 768, 1000, 1024};
+#define N_OF(a) (int)(sizeof(a) / sizeof(*(a)))
+    warm_shape_t *s = (warm_shape_t *)calloc(1000 + N_OF(lens) * WARM_MAX_BATCH + N_OF(prefill) * 4, sizeof(*s));
+    if (!s) return -1;
+    int n = 0;
+    if (ctx->ggml_enc) {
+        for (int f = 1; f < 100; f++) s[n++] = (warm_shape_t){.mel = f};
+        for (int f = 100; f <= WARM_STEM; f += 25) s[n++] = (warm_shape_t){.mel = f};
+        /* every token count of one attention window, then up to the four of a graph */
+        for (int f = 4; f <= 800; f += 8) s[n++] = (warm_shape_t){.mel = f, .no_stem = 1};
+        for (int f = 804; f <= 3200; f += 8) {
+            int t = f / 100 * 13 + (f % 100 + 7) / 8;
+            if (t % 32 == 0 || t % 50 == 0 || t % 104 == 0) s[n++] = (warm_shape_t){.mel = f, .no_stem = 1};
+        }
+    }
+    for (int i = 0; i < N_OF(lens); i++)
+        for (int b = 1; b <= WARM_MAX_BATCH; b++)
+            s[n++] = (warm_shape_t){.n = b, .len = lens[i] > b ? lens[i] : b, .kind = WARM_LOGITS};
+    for (int i = 0; i < N_OF(prefill); i++)
+        for (int k = 0; k < 4; k++)     /* from the start, and after a reused prefix */
+            s[n++] = (warm_shape_t){.n = prefill[i], .len = prefill[i] + (k & 1 ? 300 : 0),
+                                    .kind = k & 2 ? WARM_PROBE : WARM_PREFILL};
+    warm_qwen_t w = {{.n = n}, ctx, s};
+    int rc = qa_warm_run(&w.run, warm_worker, &w);
+    free(s);
+    return rc;
 }
 
 #if defined(__APPLE__) && defined(QUICKASR_METALLIB_DIR)

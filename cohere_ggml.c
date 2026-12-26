@@ -60,6 +60,8 @@ typedef struct {
     struct ggml_tensor *kc[CO_MAX_DEC_LAYERS], *vc[CO_MAX_DEC_LAYERS];
     struct ggml_tensor *xk[CO_MAX_DEC_LAYERS], *xv[CO_MAX_DEC_LAYERS];
     int S;
+    struct ggml_tensor *logits;   /* of the last co_gpu_decode, readable until the next graph */
+    int no_subsample;             /* warmup: the encoder graph starts after the convolutions */
 
     void *meta;
     size_t meta_size;
@@ -143,20 +145,57 @@ static void g_report(gco_t *g, struct ggml_cgraph *gf, const char *what) {
            ggml_backend_sched_get_n_splits(g->sched), ggml_backend_name(g->dev), n_dev, n_cpu);
 }
 
-void co_gpu_free(co_model_t *m) {
-    gco_t *g = (gco_t *)m->gpu;
-    if (!g) return;
+/* What running graphs needs besides the weights: the backends, scheduler and caches */
+static void g_state_free(gco_t *g) {
     if (g->sched) ggml_backend_sched_free(g->sched);
     if (g->probe_ctx) ggml_free(g->probe_ctx);
     if (g->sbuf) ggml_backend_buffer_free(g->sbuf);
     if (g->sctx) ggml_free(g->sctx);
+    free(g->meta);
+    free(g->mask);
+}
+
+static int g_backends_new(gco_t *g, ggml_backend_dev_t dev) {
+    g->dev = ggml_backend_dev_init(dev, NULL);
+    g->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
+    if (!g->dev || !g->cpu) return -1;
+    g_threads(g->dev);
+    g_threads(g->cpu);
+    return 0;
+}
+
+static int g_state_new(gco_t *g, const co_model_t *m) {
+    int kvd = m->dkv * m->dhd, cd = m->dh * m->dhd;
+    struct ggml_init_params sp = {(size_t)4 * m->n_dec * ggml_tensor_overhead(), NULL, true};
+    g->sctx = ggml_init(sp);
+    for (int i = 0; i < m->n_dec; i++) {
+        g->kc[i] = ggml_new_tensor_2d(g->sctx, GGML_TYPE_F16, kvd, CO_MAX_LEN);
+        g->vc[i] = ggml_new_tensor_2d(g->sctx, GGML_TYPE_F16, kvd, CO_MAX_LEN);
+        g->xk[i] = ggml_new_tensor_2d(g->sctx, GGML_TYPE_F16, cd, G_S_MAX);
+        g->xv[i] = ggml_new_tensor_2d(g->sctx, GGML_TYPE_F16, cd, G_S_MAX);
+    }
+    g->sbuf = ggml_backend_alloc_ctx_tensors(g->sctx, g->dev);
+    if (!g->sbuf) return -1;
+
+    ggml_backend_t backends[2] = {g->dev, g->cpu};
+    g->sched = ggml_backend_sched_new(backends, NULL, 2, G_GRAPH_MAX, false, true);
+    struct ggml_init_params pp = {ggml_graph_overhead(), NULL, true};
+    g->probe_ctx = ggml_init(pp);
+    g->probe = ggml_new_graph(g->probe_ctx);
+    g->meta_size = ggml_tensor_overhead() * G_GRAPH_MAX + ggml_graph_overhead_custom(G_GRAPH_MAX, false);
+    g->meta = malloc(g->meta_size);
+    return g->sched && g->meta ? 0 : -1;
+}
+
+void co_gpu_free(co_model_t *m) {
+    gco_t *g = (gco_t *)m->gpu;
+    if (!g) return;
+    g_state_free(g);
     if (g->wbuf) ggml_backend_buffer_free(g->wbuf);
     if (g->wctx) ggml_free(g->wctx);
     qa_ggml_files_free(g->files);
     if (g->cpu) ggml_backend_free(g->cpu);
     if (g->dev) ggml_backend_free(g->dev);
-    free(g->meta);
-    free(g->mask);
     free(g);
     m->gpu = NULL;
 }
@@ -178,17 +217,13 @@ int co_gpu_init(co_model_t *m, void *safetensors) {
     gco_t *g = (gco_t *)calloc(1, sizeof(*g));
     if (!g) return -1;
     m->gpu = g;
-    g->dev = ggml_backend_dev_init(dev, NULL);
-    g->cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
-    if (!g->dev || !g->cpu) { co_gpu_free(m); return -1; }
-    g_threads(g->dev);
-    g_threads(g->cpu);
+    if (g_backends_new(g, dev) != 0) { co_gpu_free(m); return -1; }
     if (qwen_verbose >= 1) qa_log("GPU: %s\n", ggml_backend_name(g->dev));
 
     g->files = qa_ggml_files_new(g->dev, safetensors);
     if (!g->files) { co_gpu_free(m); return -1; }
     int D = m->D, C = m->sub_ch, I = m->inter, K = m->ksize, hd = m->hd;
-    int Hd = m->Hd, kvd = m->dkv * m->dhd, cd = m->dh * m->dhd;
+    int Hd = m->Hd;
     size_t n_t = 32 + (size_t)m->n_layers * 40 + (size_t)m->n_dec * 24;
     struct ggml_init_params p = {n_t * ggml_tensor_overhead(), NULL, true};
     g->wctx = ggml_init(p);
@@ -301,25 +336,7 @@ int co_gpu_init(co_model_t *m, void *safetensors) {
     }
     if (bad) { qa_log("ggml: weight upload failed\n"); co_gpu_free(m); return -1; }
 
-    struct ggml_init_params sp = {(size_t)4 * m->n_dec * ggml_tensor_overhead(), NULL, true};
-    g->sctx = ggml_init(sp);
-    for (int i = 0; i < m->n_dec; i++) {
-        g->kc[i] = ggml_new_tensor_2d(g->sctx, F16, kvd, CO_MAX_LEN);
-        g->vc[i] = ggml_new_tensor_2d(g->sctx, F16, kvd, CO_MAX_LEN);
-        g->xk[i] = ggml_new_tensor_2d(g->sctx, F16, cd, G_S_MAX);
-        g->xv[i] = ggml_new_tensor_2d(g->sctx, F16, cd, G_S_MAX);
-    }
-    g->sbuf = ggml_backend_alloc_ctx_tensors(g->sctx, g->dev);
-    if (!g->sbuf) { co_gpu_free(m); return -1; }
-
-    ggml_backend_t backends[2] = {g->dev, g->cpu};
-    g->sched = ggml_backend_sched_new(backends, NULL, 2, G_GRAPH_MAX, false, true);
-    struct ggml_init_params pp = {ggml_graph_overhead(), NULL, true};
-    g->probe_ctx = ggml_init(pp);
-    g->probe = ggml_new_graph(g->probe_ctx);
-    g->meta_size = ggml_tensor_overhead() * G_GRAPH_MAX + ggml_graph_overhead_custom(G_GRAPH_MAX, false);
-    g->meta = malloc(g->meta_size);
-    if (!g->sched || !g->meta) { co_gpu_free(m); return -1; }
+    if (g_state_new(g, m) != 0) { co_gpu_free(m); return -1; }
     return 0;
 }
 
@@ -371,21 +388,25 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
     struct ggml_context *c = ggml_init(p);
     struct ggml_cgraph *gf = ggml_new_graph_custom(c, G_GRAPH_MAX, false);
 
-    struct ggml_tensor *in = ggml_new_tensor_4d(c, GGML_TYPE_F32, CO_MEL, T, 1, 1);
+    struct ggml_tensor *in = g->no_subsample ? ggml_new_tensor_2d(c, GGML_TYPE_F32, D, S)
+                                             : ggml_new_tensor_4d(c, GGML_TYPE_F32, CO_MEL, T, 1, 1);
     struct ggml_tensor *pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, S);
     ggml_set_input(in);
     ggml_set_input(pos);
 
-    /* subsampling: [128, T, 1] -> [64, T1, C] -> [32, T2, C] -> [16, S, C] */
-    struct ggml_tensor *x = ggml_silu(c, ggml_add(c, ggml_conv_2d(c, g->c0w, in, 2, 2, 1, 1, 1, 1), g->c0b));
-    x = ggml_add(c, ggml_conv_2d_dw_direct(c, g->c2w, x, 2, 2, 1, 1, 1, 1), g->c2b);
-    x = pointwise(c, x, g->c3w, g->c3b);
-    x = ggml_add(c, ggml_conv_2d_dw_direct(c, g->c5w, x, 2, 2, 1, 1, 1, 1), g->c5b);
-    x = pointwise(c, x, g->c6w, g->c6b);
-    /* [16, S, C] -> [16, C, S] -> [16 * C, S] (feature c * 16 + f) */
-    x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
-    x = ggml_reshape_2d(c, x, x->ne[0] * x->ne[1], S);
-    x = lin(c, g->pre_out, g->pre_out_b, x);                                     /* [D, S] */
+    struct ggml_tensor *x = in;
+    if (!g->no_subsample) {
+        /* subsampling: [128, T, 1] -> [64, T1, C] -> [32, T2, C] -> [16, S, C] */
+        x = ggml_silu(c, ggml_add(c, ggml_conv_2d(c, g->c0w, in, 2, 2, 1, 1, 1, 1), g->c0b));
+        x = ggml_add(c, ggml_conv_2d_dw_direct(c, g->c2w, x, 2, 2, 1, 1, 1, 1), g->c2b);
+        x = pointwise(c, x, g->c3w, g->c3b);
+        x = ggml_add(c, ggml_conv_2d_dw_direct(c, g->c5w, x, 2, 2, 1, 1, 1, 1), g->c5b);
+        x = pointwise(c, x, g->c6w, g->c6b);
+        /* [16, S, C] -> [16, C, S] -> [16 * C, S] (feature c * 16 + f) */
+        x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
+        x = ggml_reshape_2d(c, x, x->ne[0] * x->ne[1], S);
+        x = lin(c, g->pre_out, g->pre_out_b, x);                                     /* [D, S] */
+    }
 
     float scale = 1.0f / sqrtf((float)hd);
     struct ggml_tensor *hid_t = NULL;
@@ -450,7 +471,7 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
     ggml_backend_sched_reset(g->sched);
     if (!ggml_backend_sched_alloc_graph(g->sched, gf)) { ggml_free(c); g_lost(m); return -1; }
     double tc = g_ms();
-    ggml_backend_tensor_set(in, mel, 0, (size_t)T * CO_MEL * sizeof(float));
+    if (!g->no_subsample) ggml_backend_tensor_set(in, mel, 0, (size_t)T * CO_MEL * sizeof(float));
     int32_t *pv = (int32_t *)malloc((size_t)S * sizeof(int32_t));
     for (int i = 0; i < S; i++) pv[i] = i;
     ggml_backend_tensor_set(pos, pv, 0, (size_t)S * sizeof(int32_t));
@@ -472,11 +493,8 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
     return S;
 }
 
-/* logits tensor of the last co_gpu_decode, readable until the next graph */
-static struct ggml_tensor *g_last_logits;
-
 void co_gpu_logits_row(co_model_t *m, int r, float *out) {
-    ggml_backend_tensor_get(g_last_logits, out, (size_t)r * m->vocab * sizeof(float), (size_t)m->vocab * sizeof(float));
+    ggml_backend_tensor_get(((gco_t *)m->gpu)->logits, out, (size_t)r * m->vocab * sizeof(float), (size_t)m->vocab * sizeof(float));
 }
 
 int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
@@ -563,9 +581,86 @@ int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
     ggml_backend_tensor_get(am, best, 0, (size_t)n * sizeof(int32_t));
     double te = g_ms();
     d_t_build += ta - tb; d_t_alloc += ts - ta; d_t_set += tc - ts; d_t_comp += td - tc; d_t_get += te - td; d_n++;
-    g_last_logits = lg;
+    g->logits = lg;
     ggml_free(c);
     return 0;
+}
+
+/* ---- warmup ---- */
+
+/* As for Qwen3-ASR (qwen_asr_ggml.c, "Warmup"): run a model cut to two layers (the first
+ * with the CTC output, the second without) densely over the shapes that pick Vulkan
+ * pipelines: tokens per batch, cache length, encoder frames. */
+
+#define G_WARM_SUBSAMPLE 64       /* frames up to which the convolutions run too: they need much
+                                   * memory on long windows, where their pipelines are the same */
+typedef struct { int S, n, len; } g_shape_t;   /* n = 0: encoder over S frames */
+
+typedef struct {
+    const co_model_t *m;
+    const g_shape_t *shapes;
+    qa_warm_t run;                /* shared by the threads */
+} g_warm_t;
+
+static void *g_warm_worker(void *arg) {
+    g_warm_t *w = (g_warm_t *)arg;
+    const gco_t *g0 = (const gco_t *)w->m->gpu;
+    co_model_t *m = (co_model_t *)malloc(sizeof(*m));
+    gco_t *g = (gco_t *)malloc(sizeof(*g));
+    float *mel = (float *)calloc((size_t)G_WARM_SUBSAMPLE * 8 * CO_MEL, sizeof(float)), *hid;
+    int toks[64] = {0}, best[64], ok = m && g && mel;
+    if (ok) {
+        *m = *w->m;
+        *g = *g0;                 /* the weights; the rest is this thread's own */
+        m->gpu = g;
+        g->dev = g->cpu = NULL;
+        g->sched = NULL;
+        g->probe_ctx = g->sctx = NULL;
+        g->sbuf = NULL;
+        g->meta = NULL;
+        g->mask = NULL;
+        g->mask_cap = 0;
+        ok = g_backends_new(g, ggml_backend_get_device(g0->dev)) == 0 && g_state_new(g, m) == 0;
+        for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; ) {
+            const g_shape_t *s = &w->shapes[k];
+            if (s->n > 0) {
+                g->S = s->S;
+                ok = co_gpu_decode(m, toks, s->n, s->len - s->n, best) == 0;
+                continue;
+            }
+            g->no_subsample = s->S > G_WARM_SUBSAMPLE;
+            ok = co_gpu_encode(m, mel, s->S * 8, NULL) > 0 && co_gpu_encode(m, mel, s->S * 8, &hid) > 0;
+            if (ok) free(hid);
+        }
+        g_state_free(g);
+        if (g->cpu) ggml_backend_free(g->cpu);
+        if (g->dev) ggml_backend_free(g->dev);
+    }
+    if (!ok) __atomic_store_n(&w->run.failed, 1, __ATOMIC_RELAXED);
+    free(mel);
+    free(g);
+    free(m);
+    return NULL;
+}
+
+int co_gpu_warmup(co_model_t *m, int max_batch) {
+    static const int frames[] = {1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 25, 32, 50, 64, 100, 128, 175, 256, 438};
+    static const int cache[] = {1, 16, 24, 32, 50, 64, 100, 128, 200, 256, 384, 511};
+    static const int cross[] = {13, 32, 100, 256, 438};
+#define N_OF(a) (int)(sizeof(a) / sizeof(*(a)))
+    if (max_batch > 64) return -1;
+    g_shape_t *shapes = (g_shape_t *)malloc((N_OF(frames) + (size_t)N_OF(cross) * N_OF(cache) * max_batch) * sizeof(*shapes));
+    if (!shapes) return -1;
+    int n = 0;
+    for (int i = 0; i < N_OF(frames); i++) shapes[n++] = (g_shape_t){frames[i], 0, 0};
+    for (int s = 0; s < N_OF(cross); s++)
+        for (int k = 0; k < N_OF(cache); k++)
+            for (int b = 1; b <= max_batch; b++)
+                shapes[n++] = (g_shape_t){cross[s], b, cache[k] > b ? cache[k] : b};
+    g_warm_t w = {m, shapes, {.n = n}};
+    int rc = qa_warm_run(&w.run, g_warm_worker, &w);
+    free(shapes);
+    return rc;
 }
 
 #endif /* USE_GGML */

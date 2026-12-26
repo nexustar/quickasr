@@ -1266,12 +1266,18 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
 
 /* ---- load ---- */
 
-void *cohere_load(const char *model_dir, void *safetensors) {
+/* max_layers > 0 (warmup): only the first layers of the encoder and decoder, no CTC head */
+static co_model_t *co_load(const char *model_dir, void *safetensors, int max_layers) {
     multi_safetensors_t *ms = (multi_safetensors_t *)safetensors;
     co_model_t *m = (co_model_t *)calloc(1, sizeof(co_model_t));
     if (!m) return NULL;
     if (parse_config(m, model_dir) != 0) { qa_log("cohere: bad config.json\n"); cohere_free(m); return NULL; }
     if (load_tokenizer(m, model_dir) != 0) { qa_log("cohere: bad tokenizer.json\n"); cohere_free(m); return NULL; }
+    if (max_layers > 0) {
+        if (m->n_layers > max_layers) m->n_layers = max_layers;
+        if (m->n_dec > max_layers) m->n_dec = max_layers;
+        m->ctc_layer = 0;
+    }
 
     char n[256];
     int C = m->sub_ch, D = m->D, I = m->inter, K = m->ksize, ok = 1;
@@ -1369,7 +1375,7 @@ void *cohere_load(const char *model_dir, void *safetensors) {
 #undef W
 #undef BF
     if (!ok) { cohere_free(m); return NULL; }
-    {
+    if (max_layers <= 0) {
         /* optional: the CTC head times text for streaming (window trimming) */
         safetensors_file_t *sf = NULL;
         snprintf(n, sizeof(n), "aux_ctc.heads.%d.net.1.weight", m->ctc_layer);
@@ -1414,11 +1420,26 @@ void *cohere_load(const char *model_dir, void *safetensors) {
         cohere_free(m);
         return NULL;
     }
-    if (qwen_verbose >= 1)
+    if (qwen_verbose >= 1 && max_layers <= 0)
         qa_log("Cohere Transcribe: encoder %d x %d (%s weights), decoder %d x %d, vocab %d\n",
                m->n_layers, m->D, m->enc_f32 ? "f32" : qwen_q8_set(&m->L[0].wq.q) ? "8-bit" : "bf16",
                m->n_dec, m->Hd, m->vocab);
     return m;
+}
+
+void *cohere_load(const char *model_dir, void *safetensors) {
+    return co_load(model_dir, safetensors, 0);
+}
+
+int cohere_warmup(const char *model_dir, void *safetensors) {
+    co_model_t *m = co_load(model_dir, safetensors, 2);
+    if (!m) return -1;
+    int rc = 0;
+#ifdef USE_GGML
+    if (m->gpu) rc = co_gpu_warmup(m, CO_MULTI);
+#endif
+    cohere_free(m);
+    return rc;
 }
 
 void cohere_free(void *cv) {

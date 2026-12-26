@@ -357,7 +357,15 @@ int main(int argc, char **argv) {
     }
     if (warmup) {
         qwen_verbose = verbosity;
-        return qwen_warmup_device() == 0 ? 0 : 1;
+        if ((!model_dir && !model_spec) || !qwen_device || strcasecmp(qwen_device, "cpu") == 0)
+            return qwen_warmup_device() == 0 ? 0 : 1;
+        char path[4096];
+        if (!model_dir) {
+            if (qa_model_dir(model_spec, 1, verbosity >= 1, path, sizeof(path)) != 0) return 1;
+            model_dir = path;
+        }
+        qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
+        return qa_warmup_model(model_dir) == 0 ? 0 : 1;
     }
     if (!input_wav && !use_stdin) {
         fprintf(stderr, "Error: no audio: give a file (%s <file>) or --stdin (%s -h for help)\n",

@@ -286,7 +286,8 @@ int qa_enc_f32(void) {
     return e && *e && *e != '0';
 }
 
-qwen_ctx_t *qa_load(const char *model_dir) {
+/* max_layers > 0 cuts a Qwen3-ASR model to that many (qa_warmup_model) */
+static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
     qwen_ctx_t *ctx = (qwen_ctx_t *)calloc(1, sizeof(qwen_ctx_t));
     if (!ctx) return NULL;
     snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);
@@ -323,6 +324,7 @@ qwen_ctx_t *qa_load(const char *model_dir) {
 
     /* Detect model configuration */
     detect_config(ctx);
+    if (max_layers > 0) ctx->config.enc_layers = ctx->config.dec_layers = max_layers;
 
     /* Load encoder weights */
     if (qwen_verbose >= 1) qa_log("Loading encoder weights...\n");
@@ -389,6 +391,29 @@ qwen_ctx_t *qa_load(const char *model_dir) {
 
     if (qwen_verbose >= 1) qa_log("Model loaded.\n");
     return ctx;
+}
+
+qwen_ctx_t *qa_load(const char *model_dir) {
+    return load_model(model_dir, 0);
+}
+
+int qa_warmup_model(const char *model_dir) {
+    multi_safetensors_t *ms = multi_safetensors_open(model_dir);
+    if (!ms) { qa_log("warmup: cannot open the model in %s\n", model_dir); return -1; }
+    if (cohere_is_model_dir(model_dir)) {
+        int rc = cohere_warmup(model_dir, ms);
+        multi_safetensors_close(ms);
+        return rc;
+    }
+    multi_safetensors_close(ms);
+    qwen_ctx_t *ctx = load_model(model_dir, 2);
+    if (!ctx) return -1;
+    int rc = 0;
+#ifdef USE_GGML
+    if (ctx->ggml_dec) rc = qa_ggml_warmup_model(ctx);
+#endif
+    qwen_free(ctx);
+    return rc;
 }
 
 /* ========================================================================

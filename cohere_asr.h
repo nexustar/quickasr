@@ -17,6 +17,10 @@ int cohere_is_model_dir(const char *model_dir);
 void *cohere_load(const char *model_dir, void *safetensors);
 void cohere_free(void *co);
 
+/* Have the --device GPU compile the shaders this model uses, with only two layers of
+ * it loaded; the driver caches them for later runs. -1 on error. */
+int cohere_warmup(const char *model_dir, void *safetensors);
+
 /* Language as a code ("ja") or an English name ("Japanese"); NULL or "" = auto.
  * Returns -1 if the model does not support it. */
 int cohere_set_language(void *co, const char *language);

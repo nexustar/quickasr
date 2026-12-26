@@ -17,6 +17,15 @@ void qa_ggml_setup(void);
 int qwen_ggml_list_devices(FILE *out, int json);
 /* Initialize the --device GPU and free it again: compiles its shaders */
 int qwen_ggml_warmup(void);
+/* Run the graphs of a loaded model, cut to two layers, over the shapes that
+ * decide which Vulkan pipelines they use. 0 on success. */
+int qa_ggml_warmup_model(qwen_ctx_t *ctx);
+
+/* Shared by the model warmups: up to four threads run worker(arg), which takes
+ * shapes 0..n-1 off qa_warm_next() (-1: done) and sets failed on an error. */
+typedef struct { int n, stride, next, failed; } qa_warm_t;
+int qa_warm_next(qa_warm_t *w);
+int qa_warm_run(qa_warm_t *w, void *(*worker)(void *), void *arg);
 
 /* Upload the loaded decoder weights to the qwen_device GPU. 0 on success,
  * -1 when "gpu" finds none, -2 when no GPU has that name. */

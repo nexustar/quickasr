@@ -122,6 +122,7 @@ int co_gpu_init(co_model_t *m, void *safetensors);   /* multi_safetensors_t* */
 void co_gpu_free(co_model_t *m);
 int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid);
 int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best);
+int co_gpu_warmup(co_model_t *m, int max_batch);     /* run every graph shape (cohere_warmup) */
 void co_gpu_logits_row(co_model_t *m, int r, float *out);  /* row r of the last co_gpu_decode */
 #endif
 

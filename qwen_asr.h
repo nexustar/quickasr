@@ -399,6 +399,9 @@ int qwen_list_devices(FILE *out, int json);
  * the system caches its compiled shaders for the next run; 0 on success (or
  * nothing to do), -1 on failure */
 int qwen_warmup_device(void);
+/* The same for the shaders one model uses, on any GPU, loading a small part of it.
+ * 0 on success. */
+int qa_warmup_model(const char *model_dir);
 
 /* Monitor mode: show inline Unicode symbols on stderr for streaming diagnostics.
  * Symbols: ▶ encoder  · prefill  ▪ decode  ▸ slow decode  ⟳ window eviction */

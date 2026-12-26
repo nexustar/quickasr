@@ -169,12 +169,15 @@ Q8_0 weights are used on the device as they are (on Apple silicon read straight 
 model file, without a copy), others as f16; [performance.md](performance.md) has the
 memory use.
 
-The shaders ship compiled, but the system still turns each one into code for the GPU the
-first time it is used (after an update that changed them, or when it dropped its cache),
-so the first GPU run can take a few seconds longer (M1 Pro, 0.6B: 1-2 s, including the
-first start of a new binary). On macOS an app can do part of this ahead of time with
-`quickasr --device gpu --warmup`, which starts the GPU without a model and exits; the rest
-happens in the first second of audio. Elsewhere it exits at once.
+The first run on a GPU is slower, while the system prepares the shaders. `--warmup` does this
+ahead of time and exits:
+
+- **Windows and Linux**: recommended once for each model before its first use, so that the
+  first run does not stall: `quickasr --device gpu --warmup -m qwen3-asr-0.6b` (or `-d <dir>`).
+- **macOS**: optional, makes the first run a little faster; needs no model:
+  `quickasr --device gpu --warmup`.
+
+A GPU driver or system update may call for it again.
 
 `--device` takes `cpu` (the default), `gpu`, or a GPU name from `--list-devices`:
 ```text
