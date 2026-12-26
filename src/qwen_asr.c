@@ -378,6 +378,13 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
         return NULL;
     }
 
+    /* Kept with the model: parsing the vocabulary and merges takes about 0.25 s, more
+     * than decoding a short clip. The warmup (max_layers) writes no text. */
+    if (!max_layers && !(ctx->tokenizer = qwen_tokenizer_load(model_dir))) {
+        qwen_free(ctx);
+        return NULL;
+    }
+
     /* Default transcription mode: full-audio offline decode (no splitting). */
     ctx->segment_sec = 0.0f;
     ctx->search_sec = 3.0f;
@@ -426,6 +433,7 @@ int qa_warmup_model(const char *model_dir) {
 
 void qwen_free(qwen_ctx_t *ctx) {
     if (!ctx) return;
+    qwen_tokenizer_free(ctx->tokenizer);
     if (ctx->cohere) { cohere_free(ctx->cohere); ctx->cohere = NULL; }
 
     #define FREE0(p) do { free(p); (p) = NULL; } while (0)
@@ -682,7 +690,7 @@ static float *compact_silence(const float *samples, int n_samples, int *out_samp
 }
 
 /* Prepare cached prompt-related tokens once per context. */
-static int prepare_prompt_tokens(qwen_ctx_t *ctx, qwen_tokenizer_t *tokenizer) {
+static int prepare_prompt_tokens(qwen_ctx_t *ctx, const qwen_tokenizer_t *tokenizer) {
     if (ctx->prompt_tokens_ready) return 0;
 
     reset_prompt_cache(ctx);
@@ -767,13 +775,12 @@ static int find_split_point(const float *samples, int n_samples,
 
 /*
  * Transcribe a single audio segment. Returns malloc'd text or NULL.
- * The tokenizer is passed in so we only load it once.
  */
 static int stream_tail_repeat_blocks(const int *tokens, int n_tokens, int max_period,
                                      int *out_period);
 
 static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
-                                int n_samples, qwen_tokenizer_t *tokenizer,
+                                int n_samples, const qwen_tokenizer_t *tokenizer,
                                 const int *past_tokens, int n_past_tokens,
                                 int *out_text_tokens) {
     const qwen_config_t *cfg = &ctx->config;
@@ -1138,14 +1145,8 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
         qa_log("Audio: %d samples (%.1f seconds)\n",
                audio_n_samples, (float)audio_n_samples / QWEN_SAMPLE_RATE);
 
-    /* Load tokenizer once for all segments */
-    qwen_tokenizer_t *tokenizer = qwen_tokenizer_load(ctx->model_dir);
-    if (!tokenizer) {
-        free(compacted_samples);
-        return NULL;
-    }
+    const qwen_tokenizer_t *tokenizer = ctx->tokenizer;
     if (prepare_prompt_tokens(ctx, tokenizer) != 0) {
-        qwen_tokenizer_free(tokenizer);
         free(compacted_samples);
         return NULL;
     }
@@ -1161,7 +1162,6 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
     /* No splitting if segment_sec is 0 or audio fits in one segment */
     if (ctx->segment_sec <= 0 || audio_n_samples <= target_samples + margin_samples) {
         char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, NULL);
-        qwen_tokenizer_free(tokenizer);
         free(compacted_samples);
         return text;
     }
@@ -1323,7 +1323,6 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
 
     ctx->token_cb = saved_cb;
     ctx->token_cb_userdata = saved_cb_userdata;
-    qwen_tokenizer_free(tokenizer);
     free(compacted_samples);
     return result;
 }
@@ -1798,12 +1797,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                    ctx->past_text_conditioning ? "on" : "off");
     }
 
-    /* Load tokenizer */
-    qwen_tokenizer_t *tokenizer = qwen_tokenizer_load(ctx->model_dir);
-    if (!tokenizer) {
-        free(compacted_samples);
-        return NULL;
-    }
+    const qwen_tokenizer_t *tokenizer = ctx->tokenizer;
     if (lang_upd) {
         int n_names = (int)(sizeof(QWEN_SUPPORTED_LANGUAGES) / sizeof(QWEN_SUPPORTED_LANGUAGES[0]));
         for (int i = 0; i < n_names && n_lang_tab < 32; i++) {
@@ -1820,7 +1814,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         }
     }
     if (prepare_prompt_tokens(ctx, tokenizer) != 0) {
-        qwen_tokenizer_free(tokenizer);
         free(compacted_samples);
         return NULL;
     }
@@ -1883,7 +1876,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         free(stable_text_tokens);
         free(emitted_text_tokens);
         free(result);
-        qwen_tokenizer_free(tokenizer);
         free(compacted_samples);
         return NULL;
     }
@@ -1896,7 +1888,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
         free(stable_text_tokens);
         free(emitted_text_tokens);
         free(result);
-        qwen_tokenizer_free(tokenizer);
         free(compacted_samples);
         return NULL;
     }
@@ -3500,7 +3491,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     free(ep_sorted);
     free(upd_tail.buf);
     free(upd_last_tail.buf);
-    qwen_tokenizer_free(tokenizer);
     free(compacted_samples);
     free(local_samples);
 

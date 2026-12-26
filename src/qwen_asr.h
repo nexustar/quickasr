@@ -193,6 +193,7 @@ typedef struct {
     /* Model files (kept open for mmap) */
     void *safetensors;         /* multi_safetensors_t* */
     char model_dir[512];
+    struct qwen_tokenizer *tokenizer;  /* loaded and freed with the model (not in a warmup) */
 
     /* KV cache for decoder */
     float *kv_cache_k;         /* [layers, max_seq, kv_heads * head_dim] */

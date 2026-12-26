@@ -9,7 +9,7 @@
 #ifndef QWEN_TOKENIZER_H
 #define QWEN_TOKENIZER_H
 
-typedef struct {
+typedef struct qwen_tokenizer {
     char **id_to_text;   /* [vocab_size] decoded text strings */
     char **id_to_bpe;    /* [vocab_size] raw BPE token strings from vocab.json */
     int vocab_size;
