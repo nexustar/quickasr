@@ -173,7 +173,7 @@ jobs:
           path: bindings/node/platforms/
           merge-multiple: true
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
@@ -198,7 +198,8 @@ jobs:
         include:
           # No macOS: its hosted runners often never start (a release waited
           # hours for one); the Mac builds are checked locally instead
-          - { os: ubuntu-latest, key: linux-x64 }
+          # 24.04: later images have no Python 3.9, the oldest the package supports
+          - { os: ubuntu-24.04, key: linux-x64 }
           - { os: ubuntu-24.04-arm, key: linux-arm64 }
           - { os: windows-latest, key: win32-x64 }
     runs-on: ${{ matrix.os }}
@@ -263,7 +264,7 @@ jobs:
         run: QUICKASR_TEST_MODEL=cache/models/qwen3-asr-0.6b node --test bindings/node/test/addon.test.js
 
       # The Python package, from its wheel, on the oldest Python it takes
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.9'
 
