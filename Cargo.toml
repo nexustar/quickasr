@@ -1,6 +1,6 @@
 [package]
 name = "quickasr"
-version = "0.8.0-alpha.1"
+version = "0.8.0-alpha.3"
 edition = "2021"
 license = "MIT"
 description = "Speech to text on this machine (Qwen3-ASR, Cohere Transcribe 2), offline and streaming"

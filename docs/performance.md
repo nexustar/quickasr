@@ -166,6 +166,10 @@ Accuracy is that of the original weights. Streaming on the GPU with 2 s chunks:
 | German / Spanish / French, FLEURS (WER) | 6.8 / 6.1 / 10.0% | 5.9 / 6.1 / 9.9% | 5.0 / 4.6 / 6.5% | 5.0 / 4.6 / 6.5% |
 | Japanese / Korean / Chinese, FLEURS (CER) | 9.5 / 4.9 / 10.1% | 9.5 / 5.3 / 10.1% | 5.3 / 3.0 / 9.8% | 5.2 / 3.0 / 9.8% |
 
+The Japanese conversations are 66 hand-annotated clips (93 min); FLEURS is about 8 min per
+language, LibriSpeech 10 min each of test-clean and test-other, AISHELL-1 10 min. The
+README's model table uses the same sets.
+
 The two large models score like their originals too: on the Japanese conversations
 Qwen3-ASR 1.7B has 10.8% as Q8_0 against 11.1%, and Cohere 2B the same error rate in both
 formats.
