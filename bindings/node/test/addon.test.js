@@ -136,6 +136,7 @@ test('model', needModel, async (t) => {
     offline = await model.transcribe(audio);
     assert.match(offline, /ask not what your country can do for you/i);
     assert.strictEqual(await model.transcribe(JFK), offline);
+    assert.strictEqual(await model.transcribe(JFK, { sampleRate: 48000 }), offline); // a WAV has its own
     assert.strictEqual(await model.transcribe(fs.readFileSync(JFK)), offline);
     assert.strictEqual(await model.transcribe(toInt16(audio)), offline);
     assert.ok(model.stats().audioMs > 10000);
@@ -232,6 +233,18 @@ test('model', needModel, async (t) => {
     assert.throws(() => m2.stream(), (e) => e.code === 'QUICKASR_ERR_STATE');
     assert.throws(() => m2.stats(), (e) => e.code === 'QUICKASR_ERR_STATE');
   });
+});
+
+test('sampleRate', needModel, async (t) => {
+  const model = await q.Model.load(MODEL, { device: DEVICE });
+  t.after(() => model.close());
+  const audio = await q.readWav(JFK);
+  const x = Float32Array.from({ length: audio.length * 3 }, (_, i) => audio[Math.floor(i / 3)]);
+  assert.match(await model.transcribe(x, { sampleRate: 48000 }), /ask not what your country can do for you/i);
+  assert.ok(Math.abs(model.stats().audioMs - audio.length / 16) < 1);
+  assert.match((await streamAll(model, x, 'int16', { sampleRate: 48000 })).text, /ask not what your country can do for you/i);
+  await rejectsWith(model.transcribe(x, { sampleRate: 0 }), 'QUICKASR_ERR_INVALID');
+  assert.throws(() => model.stream({ sampleRate: 1e6 }), (e) => e.code === 'QUICKASR_ERR_INVALID');
 });
 
 // A process that ends with a model loaded and a stream decoding exits normally

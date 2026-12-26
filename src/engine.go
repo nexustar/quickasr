@@ -404,6 +404,8 @@ type TranscribeOptions struct {
 	PastText bool
 	// Drop long silent spans first.
 	SkipSilence bool
+	// Of the samples, 4000..384000 Hz (default 16000).
+	SampleRate int
 }
 
 func cbool(b bool) C.int {
@@ -413,7 +415,7 @@ func cbool(b bool) C.int {
 	return 0
 }
 
-// Transcribe 16 kHz mono samples. When ctx ends first it stops and returns
+// Transcribe mono samples. When ctx ends first it stops and returns
 // ctx.Err(); Cancel and Close stop it with ErrCancelled. opts may be nil.
 func (m *Model) Transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (string, error) {
 	var o TranscribeOptions
@@ -431,6 +433,9 @@ func (m *Model) Transcribe(ctx context.Context, samples []float32, opts *Transcr
 		p.search_sec = C.float(max(0, o.Search.Seconds()))
 	}
 	p.past_text, p.skip_silence = cbool(o.PastText), cbool(o.SkipSilence)
+	if o.SampleRate != 0 {
+		p.sample_rate = C.int(o.SampleRate)
+	}
 
 	flag := newCancelFlag()
 	defer flag.pin.Unpin()
@@ -489,6 +494,8 @@ type StreamOptions struct {
 	PauseReset time.Duration
 	// Do not feed committed text back as context.
 	NoPastText bool
+	// Of the audio pushed, 4000..384000 Hz (default 16000).
+	SampleRate int
 }
 
 // millis gives an option in ms: 0 the default, negative off (0 in the C API).
@@ -541,6 +548,9 @@ func (m *Model) StartStream(opts *StreamOptions) (*Stream, error) {
 	p.idle_flush_ms = millis(o.IdleFlush, p.idle_flush_ms)
 	p.pause_reset_ms = millis(o.PauseReset, p.pause_reset_ms)
 	p.skip_silence, p.past_text = cbool(!o.KeepSilence), cbool(!o.NoPastText)
+	if o.SampleRate != 0 {
+		p.sample_rate = C.int(o.SampleRate)
+	}
 	var s *C.quickasr_stream
 	err := m.with(func(cm *C.quickasr_model) error {
 		return call(func() C.int { return C.quickasr_stream_start(cm, &p, &s) })
@@ -562,7 +572,7 @@ func (s *Stream) with(f func(*C.quickasr_stream) error) error {
 	return f(s.s)
 }
 
-// Push appends 16 kHz mono samples. It never waits for decoding.
+// Push appends mono samples. It never waits for decoding.
 func (s *Stream) Push(samples []float32) error {
 	if len(samples) == 0 {
 		return nil
@@ -574,7 +584,7 @@ func (s *Stream) Push(samples []float32) error {
 	})
 }
 
-// PushInt16 appends 16 kHz mono 16-bit samples.
+// PushInt16 appends mono 16-bit samples.
 func (s *Stream) PushInt16(samples []int16) error {
 	if len(samples) == 0 {
 		return nil

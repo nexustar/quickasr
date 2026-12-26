@@ -388,6 +388,41 @@ int main(int argc, char **argv) {
         last_tail = NULL;
     }
 
+    /* Another sample rate: 48 kHz, each sample three times */
+    {
+        float *x3 = malloc(3 * n * sizeof(float));
+        for (size_t i = 0; i < 3 * n; i++) x3[i] = audio[i / 3];
+        quickasr_transcribe_params_init(&tp, sizeof tp);
+        tp.sample_rate = 100;
+        check(quickasr_transcribe(model, x3, 3 * n, &tp, &text) == QUICKASR_ERR_INVALID, "transcribe: sample_rate 100 is INVALID");
+        tp.sample_rate = 48000;
+        check(quickasr_transcribe(model, x3, 2, &tp, &text) == 0 && text && !text[0], "transcribe: less than one 16 kHz sample gives \"\"");
+        quickasr_free(text);
+        rc = quickasr_transcribe(model, x3, 3 * n, &tp, &text);
+        quickasr_model_stats(model, &st);
+        check(rc == 0 && strlen(text) > 10 && st.audio_ms > n / 16.0 - 1 && st.audio_ms < n / 16.0 + 1, "transcribe at 48 kHz");
+        printf("     %s\n", text ? text : "(null)");
+        quickasr_free(text);
+        quickasr_stream_params_init(&sp, sizeof sp);
+        sp.sample_rate = 48000;
+        rc = quickasr_stream_start(model, &sp, &s);
+        check(rc == 0, "stream start (48 kHz)");
+        if (rc == 0) {
+            rc = run_stream(s, x3, 3 * n, 0, &commits, &last_tail, &n_updates);
+            stext = quickasr_stream_text(s);
+            quickasr_model_stats(model, &st);
+            check(rc == QUICKASR_END && stext && strlen(stext) > 10 && st.audio_ms > n / 16.0 - 1 &&
+                  st.audio_ms < n / 16.0 + 1, "stream at 48 kHz");
+            printf("     %s\n", stext ? stext : "(null)");
+            quickasr_stream_free(s);
+            free(commits.s);
+            commits = (buf_t){0};
+            free(last_tail);
+            last_tail = NULL;
+        }
+        free(x3);
+    }
+
     /* Cancel a transcription from another thread */
     {
         /* 3 min or more, so the cancel comes first even on a fast GPU */

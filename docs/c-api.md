@@ -80,7 +80,7 @@ Nothing else downloads: `quickasr_model_load` takes a path, of a model directory
 
 ## Streaming
 
-Push audio (16 kHz mono, float or int16) as it arrives; read updates with
+Push audio (mono, float or int16) as it arrives; read updates with
 `quickasr_stream_next`. Decoding runs on a thread of the stream, so pushing never
 waits, and no callback crosses into the caller: a binding reads updates from
 whatever thread suits it.
@@ -113,6 +113,13 @@ The stream behaves like `--stdin --stream`: silence skipping on, idle flush afte
 800 ms without audio, pause reset after 3 s, speech gate 0.5 with a language. Each
 is an option in `quickasr_stream_params`. `quickasr_stream_cancel` stops after the
 step in progress, dropping text not committed yet.
+
+## Sample rate
+
+The models hear 16 kHz mono. Audio of another rate, such as a microphone's 48 kHz, needs
+its rate in `sample_rate` of `quickasr_transcribe_params` or `quickasr_stream_params`
+(4000..384000), and is then resampled; the library cannot tell a wrong rate, only the text
+suffers. `quickasr_read_wav` and `quickasr_decode_wav` already return 16 kHz.
 
 ## Cancelling
 

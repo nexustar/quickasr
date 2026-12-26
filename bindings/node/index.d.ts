@@ -38,6 +38,8 @@ export interface TranscribeOptions {
   pastText?: boolean;
   /** Drop long silent spans first (default false). */
   skipSilence?: boolean;
+  /** Of the samples, 4000..384000 Hz (default 16000). */
+  sampleRate?: number;
   /** Aborting stops this transcription, which rejects with the signal's reason. */
   signal?: AbortSignal;
 }
@@ -60,6 +62,8 @@ export interface StreamOptions {
   pauseResetMs?: number;
   /** Feed committed text back as context (default true). */
   pastText?: boolean;
+  /** Of the audio pushed, 4000..384000 Hz (default 16000). */
+  sampleRate?: number;
 }
 
 export interface StreamUpdate {
@@ -89,7 +93,7 @@ export class Model {
   readonly device: string;
   /** What the language options accept. */
   readonly languages: string[];
-  /** audio: 16 kHz mono samples, a WAV file path, or WAV bytes. */
+  /** audio: mono samples (16 kHz, or options.sampleRate), a WAV file path, or WAV bytes. */
   transcribe(audio: Float32Array | Int16Array | string | Uint8Array, options?: TranscribeOptions): Promise<string>;
   /** Start a stream; push audio, read updates with next() or for await. */
   stream(options?: StreamOptions): Stream;
@@ -102,8 +106,8 @@ export class Model {
 
 export class Stream implements AsyncIterable<StreamUpdate> {
   /**
-   * 16 kHz mono: Float32Array, Int16Array, or a Buffer of s16le samples (a WAV is not
-   * recognized here: its header would be taken for samples). Never blocks.
+   * Mono, 16 kHz or the stream's sampleRate: Float32Array, Int16Array, or a Buffer of s16le
+   * samples (a WAV is not recognized here: its header would be taken for samples). Never blocks.
    */
   push(samples: Float32Array | Int16Array | Uint8Array): void;
   /** No more audio: the rest is decoded and committed, then next() gives null. */

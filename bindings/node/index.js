@@ -155,7 +155,7 @@ class Model {
     return new Model(await addon().modelLoad(path, options));
   }
 
-  // audio: Float32Array or Int16Array (16 kHz mono), a WAV file path, or WAV bytes.
+  // audio: Float32Array or Int16Array (mono, options.sampleRate), a WAV file path, or WAV bytes.
   async transcribe(audio, options = {}) {
     return cancellable(options.signal, this._stops, (token) => addon().transcribe(this._h, audio, options, token));
   }
@@ -185,7 +185,7 @@ class Stream {
     this._h = handle;
   }
 
-  // Float32Array, Int16Array, or a Buffer of s16le samples (not of a WAV); 16 kHz mono.
+  // Float32Array, Int16Array, or a Buffer of s16le samples (not of a WAV); mono.
   push(samples) {
     addon().streamPush(this._h, samples);
   }

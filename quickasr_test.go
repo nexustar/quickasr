@@ -137,8 +137,8 @@ func loadTestModel(t *testing.T) (*Model, []float32) {
 }
 
 // stream feeds x in 100 ms pieces, then collects every update.
-func stream(t *testing.T, m *Model, x []float32, int16s bool) (commits, tail, text string) {
-	s, err := m.StartStream(&StreamOptions{MaxNewTokens: 32}) // the rest default
+func stream(t *testing.T, m *Model, x []float32, int16s bool, rate int) (commits, tail, text string) {
+	s, err := m.StartStream(&StreamOptions{MaxNewTokens: 32, SampleRate: rate}) // the rest default
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,10 +194,29 @@ func TestModel(t *testing.T) {
 	}
 
 	for _, int16s := range []bool{false, true} {
-		commits, tail, stext := stream(t, m, x, int16s)
+		commits, tail, stext := stream(t, m, x, int16s, 0)
 		if !jfkText.MatchString(stext) || strings.TrimSpace(commits) != stext || tail != "" {
 			t.Errorf("stream (int16 %v): commits %q, tail %q, text %q", int16s, commits, tail, stext)
 		}
+	}
+}
+
+func TestSampleRate(t *testing.T) {
+	m, x := loadTestModel(t)
+	x3 := make([]float32, 3*len(x))
+	for i := range x3 {
+		x3[i] = x[i/3]
+	}
+	ctx := context.Background()
+	text, err := m.Transcribe(ctx, x3, &TranscribeOptions{SampleRate: 48000})
+	if err != nil || !jfkText.MatchString(text) {
+		t.Errorf("Transcribe at 48 kHz: %q %v", text, err)
+	}
+	if _, _, text := stream(t, m, x3, true, 48000); !jfkText.MatchString(text) {
+		t.Errorf("stream at 48 kHz: %q", text)
+	}
+	if _, err := m.Transcribe(ctx, x, &TranscribeOptions{SampleRate: 100}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("SampleRate 100: %v", err)
 	}
 }
 

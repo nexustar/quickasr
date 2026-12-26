@@ -3533,12 +3533,3 @@ char *qwen_transcribe(qwen_ctx_t *ctx, const char *wav_path) {
     free(samples);
     return text;
 }
-
-char *qwen_transcribe_stdin(qwen_ctx_t *ctx) {
-    int n_samples = 0;
-    float *samples = qwen_read_pcm_stdin(&n_samples);
-    if (!samples) return NULL;
-    char *text = qwen_transcribe_audio(ctx, samples, n_samples);
-    free(samples);
-    return text;
-}

@@ -578,16 +578,17 @@ int main(int argc, char **argv) {
     char *text = NULL;
     if (stream_mode && use_stdin) {
         /* Live incremental streaming from stdin */
-        qwen_live_audio_t *live = qwen_live_audio_start_stdin();
+        qwen_live_audio_t *live = live_stdin_start();
         if (live) {
             text = qwen_transcribe_stream_live(ctx, live);
-            qwen_live_audio_free(live);
+            live_stdin_free(live);
         }
     } else if (stream_mode) {
         /* File-based streaming: load audio fully, then stream-transcribe */
         text = qwen_transcribe_stream(ctx, file_samples, file_n);
     } else if (use_stdin) {
-        text = qwen_transcribe_stdin(ctx);
+        file_samples = read_stdin_audio(&file_n);
+        if (file_samples) text = qwen_transcribe_audio(ctx, file_samples, file_n);
     } else {
         text = qwen_transcribe_audio(ctx, file_samples, file_n);
     }

@@ -42,6 +42,7 @@ quickasr.dll
 quickasr.pc
 examples/c/transcribe
 tests/sdk_test
+tests/resample_test
 
 # release build outputs (scripts/package-cli.sh, scripts/build-lib.sh)
 dist/

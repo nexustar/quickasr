@@ -236,7 +236,9 @@ on Windows, from an MSYS2 UCRT64 shell with `mingw-w64-ucrt-x86_64-{gcc,pkgconf,
 
 `tests/asr_regression.py --sdk-check-only --model-dir <dir>` (after `make lib && make
 tests/sdk_test`) runs `tests/sdk_test` and checks that its offline and streaming texts
-equal the CLI's (`-i`, `--stdin --stream`).
+equal the CLI's (`-i`, `--stdin --stream`). `make tests/resample_test && tests/resample_test`
+checks the resampler (`src/quickasr_resample.c`): response, aliasing, and the same output
+however the input is cut.
 
 ## Stream loop internals
 

@@ -68,10 +68,10 @@ class Library(unittest.TestCase):
         def fields(p):
             return [getattr(p, n) for n, _ in p._fields_[1:]]
 
-        self.assertEqual(fields(_lib.params(_lib.StreamParams)), [None, None, 2.0, 32, 1, 0.5, 800, 3000, 1])
+        self.assertEqual(fields(_lib.params(_lib.StreamParams)), [None, None, 2.0, 32, 1, 0.5, 800, 3000, 1, 16000])
         t = fields(_lib.params(_lib.TranscribeParams))
-        self.assertEqual(t[:-1], [None, None, 0.0, 3.0, 0, 0])
-        self.assertFalse(t[-1])
+        self.assertEqual(t[:-2] + t[-1:], [None, None, 0.0, 3.0, 0, 0, 16000])
+        self.assertFalse(t[-2])
         self.assertEqual(fields(_lib.params(_lib.ModelParams)), [None, 8.0, None])
 
     def test_samples(self):
@@ -198,6 +198,22 @@ class WithModel(unittest.TestCase):
                 self.assertIn(SAYS, s.text.lower())
                 self.assertEqual((commits.strip(), last), (s.text, ""))
                 self.assertIsNone(s.next())
+
+    def test_sample_rate(self):
+        x = array("f", (v for v in self.audio for _ in range(3)))
+        self.assertIn(SAYS, self.model.transcribe(x, sample_rate=48000).lower())
+        self.assertAlmostEqual(self.model.stats().audio, len(self.audio) / 16000, 2)
+        self.assertIn(SAYS, self.model.transcribe(int16(x), sample_rate=48000).lower())
+        self.assertIn(SAYS, self.model.transcribe(JFK, sample_rate=48000).lower())
+        with self.model.stream(sample_rate=48000) as s:
+            for i in range(0, len(x), 4801):
+                s.push(int16(x[i : i + 4801]))
+            s.finish()
+            for _ in s:
+                pass
+            self.assertIn(SAYS, s.text.lower())
+        self.assertRaises(quickasr.Error, self.model.transcribe, x, sample_rate=100)
+        self.assertRaises(quickasr.Error, self.model.stream, sample_rate=100)
 
     def test_stream_states(self):
         with self.model.stream() as s:

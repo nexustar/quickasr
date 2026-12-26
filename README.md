@@ -116,7 +116,7 @@ quickasr --stdin --stream -m cohere-nano --language ja
 quickasr audio.m4a
 quickasr meeting.mp4 -m qwen --language zh
 
-# A WAV or raw 16 kHz s16le stream on stdin
+# A WAV (any rate) or raw 16 kHz mono s16le stream on stdin
 ffmpeg -i audio.mp3 -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
     ./quickasr -m qwen-0.6b --stdin
 
@@ -195,7 +195,7 @@ for update in stream.updates() { /* update?.commit: final; .tail: provisional */
 
 In all of them `downloadModel` (`findModel`: without downloading) takes the names of `-m`,
 loading takes a path (your own model directory too), and the default device is the CPU.
-Audio is a WAV file or 16 kHz mono samples; other formats are the CLI's (through ffmpeg).
+Audio is a WAV file or mono samples, 16 kHz unless `sampleRate` says otherwise; other formats are the CLI's (through ffmpeg).
 The npm and Python packages have the GPU path; Go and Rust build the CPU one from source. For
 the GPU in Go and Rust, `make gpu-lib && make install` here, then `-tags quickasr_system` or
 the crate's `system` feature links that library (found with `pkg-config`). C: [docs/c-api.md](docs/c-api.md). One transcription or stream runs at a time

@@ -11,7 +11,7 @@ LDFLAGS = -lm -lpthread
 UNAME_S := $(shell uname -s)
 
 # Source files
-SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c)
+SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c quickasr_resample.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c)
 HDRS = $(wildcard src/*.h cli/*.h)
 OBJS = $(SRCS:.c=.o)
 CLI_OBJS = cli/main.o cli/audio.o
@@ -240,8 +240,12 @@ examples/c/transcribe: examples/c/transcribe.c src/quickasr.h $(LIB_STATIC)
 tests/sdk_test: tests/sdk_test.c src/quickasr.h $(LIB_STATIC)
 	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
 
+tests/resample_test: tests/resample_test.c src/quickasr_resample.c src/quickasr_resample.h
+	$(CC) $(CFLAGS_BASE) -Isrc -o $@ tests/resample_test.c src/quickasr_resample.c -lm
+
 MODEL ?= qwen3-asr-0.6b
-sdk-test: tests/sdk_test
+sdk-test: tests/sdk_test tests/resample_test
+	./tests/resample_test
 	./tests/sdk_test $(MODEL) samples/jfk.wav
 
 # =============================================================================
@@ -280,7 +284,7 @@ debug:
 clean:
 	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe libggml*.so* ggml*.dll
 	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc quickasr.node
-	rm -f examples/c/transcribe tests/sdk_test cli/main_lib.o
+	rm -f examples/c/transcribe tests/sdk_test tests/resample_test cli/main_lib.o
 	rm -rf pkg
 
 info:

@@ -273,11 +273,11 @@ typedef struct {
 } qwen_ctx_t;
 
 /* ========================================================================
- * Live Audio (incremental stdin streaming)
+ * Live Audio (quickasr_audio.h)
  * ======================================================================== */
 
 typedef struct {
-    /* Written by reader thread under mutex */
+    /* Written by the thread that pushes, under mutex */
     float *samples;
     int64_t sample_offset;      /* global index of samples[0] */
     int64_t n_samples;          /* number of valid samples in buffer */
@@ -286,7 +286,6 @@ typedef struct {
     int abort;                  /* stop streaming now, without decoding the rest */
     pthread_mutex_t mutex;
     pthread_cond_t cond;
-    pthread_t thread;
 } qwen_live_audio_t;
 
 /* ========================================================================
@@ -344,9 +343,6 @@ char *qwen_transcribe(qwen_ctx_t *ctx, const char *wav_path);
 
 /* Transcribe from raw audio samples (mono float32, 16kHz) */
 char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples);
-
-/* Transcribe from stdin (auto-detect WAV or raw s16le) */
-char *qwen_transcribe_stdin(qwen_ctx_t *ctx);
 
 /* Streaming transcription: process audio in chunks with prefix rollback.
  * Re-encodes growing audio and uses previous text as decoder context.

@@ -599,6 +599,7 @@ static void transcribe_execute(job_t *j) {
     if (j->flags & 2) p.search_sec = (float)j->d[1];
     if (j->flags & 4) p.past_text = (int)j->d[2];
     if (j->flags & 8) p.skip_silence = (int)j->d[3];
+    if ((j->flags & 16) && !j->file && !j->wav) p.sample_rate = (int)j->d[4];   /* a WAV has its own */
     j->rc = quickasr_transcribe(j->model->m, j->samples, j->n, &p, &j->text);
 }
 
@@ -619,7 +620,7 @@ static napi_value js_transcribe(napi_env env, napi_callback_info info) {
          napi_get_typedarray_info(env, argv[1], &type, &len, &data, NULL, NULL) != napi_ok ||
          (type != napi_float32_array && type != napi_int16_array && type != napi_uint8_array)))
         return throw_status(env, QUICKASR_ERR_INVALID,
-                            "transcribe(Float32Array or Int16Array of 16 kHz mono samples, WAV file path or WAV bytes)");
+                            "transcribe(Float32Array or Int16Array of mono samples, WAV file path or WAV bytes)");
     job_t *j = (job_t *)calloc(1, sizeof(job_t));
     if (!j) return throw_status(env, QUICKASR_ERR_NOMEM, "out of memory");
     napi_value o = argc > 2 ? argv[2] : NULL;
@@ -629,6 +630,7 @@ static napi_value js_transcribe(napi_env env, napi_callback_info info) {
     if (!bad && (r = opt_double(env, o, "searchSec", &j->d[1])) != 0) { if (r < 0) bad = 1; else j->flags |= 2; }
     if (!bad && (r = opt_bool(env, o, "pastText", &b)) != 0) { if (r < 0) bad = 1; else { j->flags |= 4; j->d[2] = b; } }
     if (!bad && (r = opt_bool(env, o, "skipSilence", &b)) != 0) { if (r < 0) bad = 1; else { j->flags |= 8; j->d[3] = b; } }
+    if (!bad && (r = opt_double(env, o, "sampleRate", &j->d[4])) != 0) { if (r < 0) bad = 1; else j->flags |= 16; }
     if (!bad && job_token(env, j, argv[3]) != 0) bad = 1;
     if (!bad && vt == napi_string) {
         bad = !(j->file = get_string(env, argv[1]));
@@ -716,6 +718,7 @@ static napi_value js_stream_start(napi_env env, napi_callback_info info) {
     if (!bad && (r = opt_double(env, o, "idleFlushMs", &d)) != 0) { if (r < 0) bad = 1; else p.idle_flush_ms = (int)ceil(d); }
     if (!bad && (r = opt_double(env, o, "pauseResetMs", &d)) != 0) { if (r < 0) bad = 1; else p.pause_reset_ms = (int)ceil(d); }
     if (!bad && (r = opt_bool(env, o, "pastText", &b)) != 0) { if (r < 0) bad = 1; else p.past_text = b; }
+    if (!bad && (r = opt_double(env, o, "sampleRate", &d)) != 0) { if (r < 0) bad = 1; else p.sample_rate = (int)d; }
     quickasr_stream *s = NULL;
     int rc = QUICKASR_OK;
     if (!bad) {

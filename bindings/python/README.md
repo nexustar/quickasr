@@ -9,7 +9,7 @@ needs no other packages.
 import quickasr
 
 model = quickasr.Model(quickasr.download_model("qwen-0.6b"), device="gpu")  # default: "cpu"
-text = model.transcribe("talk.wav", language="en")    # or 16 kHz mono samples (numpy, array)
+text = model.transcribe("talk.wav", language="en")    # or mono samples (numpy, array; 16 kHz, or sample_rate=)
 ```
 
 `download_model` keeps the model in the cache of the `quickasr` CLI and downloads it

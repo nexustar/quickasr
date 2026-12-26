@@ -74,6 +74,7 @@ fn option_layouts() {
     assert_eq!((s.idle_flush, s.pause_reset, s.past_text), (Some(Duration::from_millis(800)), Some(Duration::from_millis(3000)), true));
     let t = TranscribeOptions::default();
     assert_eq!((t.segment, t.search, t.past_text, t.skip_silence), (None, Duration::from_secs(3), false, false));
+    assert_eq!((s.sample_rate, t.sample_rate), (16000, 16000));
     assert_eq!(ModelOptions::default().enc_window, Duration::from_secs(8));
 }
 
@@ -100,6 +101,18 @@ fn with_model() {
     assert_eq!(m.transcribe(&x, &bad).unwrap_err().status, Status::Unsupported);
     let segments = TranscribeOptions { segment: Some(Duration::from_secs(5)), ..Default::default() };
     assert!(!m.transcribe(&x, &segments).unwrap().is_empty());
+    let x3: Vec<f32> = x.iter().flat_map(|&v| [v; 3]).collect();
+    let text = m.transcribe(&x3, &TranscribeOptions { sample_rate: 48000, ..Default::default() }).unwrap();
+    assert!(says_jfk(&text), "{text}");
+    let s = m.stream(&StreamOptions { sample_rate: 48000, ..Default::default() }).unwrap();
+    for f in x3.chunks(4801) {
+        s.push(f).unwrap();
+    }
+    s.finish().unwrap();
+    assert!(s.updates().all(|u| u.is_ok()) && says_jfk(&s.text().unwrap()), "{:?}", s.text());
+    drop(s);
+    let bad = TranscribeOptions { sample_rate: 100, ..Default::default() };
+    assert_eq!(m.transcribe(&x, &bad).unwrap_err().status, Status::Invalid);
     assert!(m.languages().iter().any(|l| l == "English" || l == "en"), "{:?}", m.languages());
 
     // stream, pushed from another thread while this one reads

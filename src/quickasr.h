@@ -6,7 +6,8 @@
  * against this header keeps working with a newer library of the same
  * QUICKASR_API_VERSION.
  *
- * Audio is 16 kHz mono: float samples in [-1, 1] or signed 16-bit.
+ * Audio is mono: float samples in [-1, 1] or signed 16-bit, 16 kHz unless
+ * sample_rate says otherwise (the models hear 16 kHz: it is resampled).
  * quickasr_read_wav / quickasr_decode_wav convert WAV files.
  *
  * Threads
@@ -228,11 +229,12 @@ typedef struct {
     const int *cancel;       /* NULL, or a flag another thread sets nonzero (atomically)
                                 to stop this call, even before it has started:
                                 QUICKASR_ERR_CANCELLED */
+    int sample_rate;         /* of the samples, 4000..384000 Hz (default 16000) */
 } quickasr_transcribe_params;
 
 QUICKASR_API void quickasr_transcribe_params_init(quickasr_transcribe_params *p, size_t struct_size);
 
-/* Transcribe 16 kHz mono audio. Blocks until done (params->cancel or
+/* Transcribe mono audio. Blocks until done (params->cancel or
  * quickasr_model_cancel stops it). *out_text is freed with quickasr_free. */
 QUICKASR_API int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_samples,
                                      const quickasr_transcribe_params *params, char **out_text);
@@ -268,6 +270,7 @@ typedef struct {
     int idle_flush_ms;       /* 0 = off (default 800) */
     int pause_reset_ms;      /* 0 = off (default 3000) */
     int past_text;           /* feed committed text back as context, 0/1 (default 1) */
+    int sample_rate;         /* of the audio pushed, 4000..384000 Hz (default 16000) */
 } quickasr_stream_params;
 
 QUICKASR_API void quickasr_stream_params_init(quickasr_stream_params *p, size_t struct_size);

@@ -96,6 +96,7 @@ class TranscribeParams(ctypes.Structure):
         ("past_text", c_int),
         ("skip_silence", c_int),
         ("cancel", POINTER(c_int)),
+        ("sample_rate", c_int),
     ]
 
 
@@ -111,6 +112,7 @@ class StreamParams(ctypes.Structure):
         ("idle_flush_ms", c_int),
         ("pause_reset_ms", c_int),
         ("past_text", c_int),
+        ("sample_rate", c_int),
     ]
 
 

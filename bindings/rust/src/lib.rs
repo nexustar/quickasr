@@ -405,7 +405,7 @@ impl Model {
         }
     }
 
-    /// Transcribe 16 kHz mono samples; blocks until done ([`TranscribeOptions::cancel`]
+    /// Transcribe mono samples; blocks until done ([`TranscribeOptions::cancel`]
     /// and [`Model::cancel`] stop it: [`Status::Cancelled`]).
     pub fn transcribe(&self, samples: &[f32], options: &TranscribeOptions) -> Result<String> {
         let language = c_opt(&options.language)?;
@@ -419,6 +419,7 @@ impl Model {
         p.cancel = flag_of(options.cancel.as_ref());
         p.past_text = options.past_text as c_int;
         p.skip_silence = options.skip_silence as c_int;
+        p.sample_rate = options.sample_rate as c_int;
         let mut out: *mut c_char = ptr::null_mut();
         check(unsafe { sys::quickasr_transcribe(self.ptr(), samples.as_ptr(), samples.len(), &p, &mut out) })?;
         let text = cstr(out);
@@ -441,6 +442,7 @@ impl Model {
         p.idle_flush_ms = millis(options.idle_flush);
         p.pause_reset_ms = millis(options.pause_reset);
         p.past_text = options.past_text as c_int;
+        p.sample_rate = options.sample_rate as c_int;
         let mut s = ptr::null_mut();
         check(unsafe { sys::quickasr_stream_start(self.ptr(), &p, &mut s) })?;
         Ok(Stream {
@@ -466,6 +468,8 @@ pub struct TranscribeOptions {
     pub past_text: bool,
     /// Drop long silent spans first.
     pub skip_silence: bool,
+    /// Of the samples, 4000..384000 Hz.
+    pub sample_rate: u32,
     /// Stops the call.
     pub cancel: Option<CancelToken>,
 }
@@ -481,6 +485,7 @@ impl Default for TranscribeOptions {
             search: Duration::from_secs_f32(p.search_sec),
             past_text: p.past_text != 0,
             skip_silence: p.skip_silence != 0,
+            sample_rate: p.sample_rate as u32,
             cancel: None,
         }
     }
@@ -506,6 +511,8 @@ pub struct StreamOptions {
     pub pause_reset: Option<Duration>,
     /// Feed committed text back as context.
     pub past_text: bool,
+    /// Of the audio pushed, 4000..384000 Hz.
+    pub sample_rate: u32,
 }
 
 impl Default for StreamOptions {
@@ -522,6 +529,7 @@ impl Default for StreamOptions {
             idle_flush: (p.idle_flush_ms > 0).then(|| Duration::from_millis(p.idle_flush_ms as u64)),
             pause_reset: (p.pause_reset_ms > 0).then(|| Duration::from_millis(p.pause_reset_ms as u64)),
             past_text: p.past_text != 0,
+            sample_rate: p.sample_rate as u32,
         }
     }
 }
@@ -556,12 +564,12 @@ unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 impl Stream {
-    /// Append 16 kHz mono samples; never waits for decoding.
+    /// Append mono samples; never waits for decoding.
     pub fn push(&self, samples: &[f32]) -> Result<()> {
         check(unsafe { sys::quickasr_stream_push(self.raw.as_ptr(), samples.as_ptr(), samples.len()) }).map(|_| ())
     }
 
-    /// Append 16 kHz mono 16-bit samples.
+    /// Append mono 16-bit samples.
     pub fn push_i16(&self, samples: &[i16]) -> Result<()> {
         check(unsafe { sys::quickasr_stream_push_s16(self.raw.as_ptr(), samples.as_ptr(), samples.len()) }).map(|_| ())
     }

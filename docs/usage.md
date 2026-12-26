@@ -245,7 +245,7 @@ The prompt is encoded once and prepended to every segment/chunk. Its effect is s
 
 ## Reading Audio from Stdin
 
-The **`--stdin` flag** reads audio from standard input. The format is auto-detected: if the data starts with a RIFF header it is parsed as WAV, otherwise it is treated as **raw signed 16-bit little-endian, 16 kHz, mono** (`s16le`).
+The **`--stdin` flag** reads audio from standard input. The format is auto-detected: if the data starts with a RIFF header it is parsed as WAV (any rate and channels, with `--stream` too), otherwise it is treated as **raw signed 16-bit little-endian, 16 kHz, mono** (`s16le`).
 
 ```bash
 # Transcribe an MP3 file
@@ -262,7 +262,7 @@ curl -sL http://stream.live.vc.bbcmedia.co.uk/bbc_world_service | \
 
 # Same flow, but keep WAV framing on stdin
 curl -sL http://stream.live.vc.bbcmedia.co.uk/bbc_world_service | \
-    ffmpeg -i pipe:0 -ar 16000 -ac 1 -f wav pipe:1 2>/dev/null | \
+    ffmpeg -i pipe:0 -f wav pipe:1 2>/dev/null | \
     ./quickasr -m qwen-0.6b --stdin --stream --monitor
 ```
 

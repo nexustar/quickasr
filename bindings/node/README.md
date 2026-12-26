@@ -62,7 +62,7 @@ const { Model, downloadModel } = require('quickasr');
 
 const path = await downloadModel('qwen-0.6b');              // once, then found in the cache; or your own model dir
 const model = await Model.load(path, { device: 'gpu' });    // default: cpu
-const text = await model.transcribe('talk.wav', {           // or 16 kHz mono samples: Float32Array, Int16Array
+const text = await model.transcribe('talk.wav', {           // or mono samples: Float32Array, Int16Array (16 kHz, or sampleRate)
   signal: AbortSignal.timeout(60_000),                      // optional
 });
 

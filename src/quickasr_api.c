@@ -19,6 +19,7 @@
 #include "quickasr_fs.h"
 #include "quickasr_gguf.h"
 #include "quickasr_models.h"
+#include "quickasr_resample.h"
 #include "cohere_asr.h"
 #include <errno.h>
 #include <limits.h>
@@ -522,10 +523,17 @@ static void transcribe_defaults(quickasr_transcribe_params *p) {
     p->search_sec = 3.0f;
     p->past_text = 0;
     p->skip_silence = 0;
+    p->sample_rate = QWEN_SAMPLE_RATE;
 }
 
 void quickasr_transcribe_params_init(quickasr_transcribe_params *p, size_t struct_size) {
     PARAMS_INIT(quickasr_transcribe_params, p, struct_size, transcribe_defaults);
+}
+
+static int check_rate(int rate) {
+    if (rate >= QA_RESAMPLE_MIN_RATE && rate <= QA_RESAMPLE_MAX_RATE) return QUICKASR_OK;
+    return fail(QUICKASR_ERR_INVALID, "sample_rate must be in [%d, %d], got %d",
+                QA_RESAMPLE_MIN_RATE, QA_RESAMPLE_MAX_RATE, rate);
 }
 
 typedef struct {
@@ -559,18 +567,29 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     PARAMS_READ(quickasr_transcribe_params, &p, params, transcribe_defaults);
     if (p.segment_sec < 0.0f || p.search_sec < 0.0f)
         return fail(QUICKASR_ERR_INVALID, "segment_sec and search_sec must be >= 0");
+    int rc = check_rate(p.sample_rate);
+    if (rc != QUICKASR_OK) return rc;
     if (p.cancel && __atomic_load_n(p.cancel, __ATOMIC_RELAXED))
         return fail(QUICKASR_ERR_CANCELLED, "cancelled");
-    if (n_samples == 0) {
+    if ((double)n_samples * QWEN_SAMPLE_RATE / p.sample_rate < 1.0) {
         *out_text = strdup("");
         return *out_text ? QUICKASR_OK : fail(QUICKASR_ERR_NOMEM, "out of memory");
     }
 
-    int rc = acquire();
+    rc = acquire();
     if (rc != QUICKASR_OK) return rc;
     qwen_ctx_t *ctx = model->ctx;
     rc = check_gpu(ctx);
     if (rc == QUICKASR_OK) rc = apply_text_opts(ctx, p.language, p.prompt);
+    float *resampled = NULL;
+    if (rc == QUICKASR_OK && p.sample_rate != QWEN_SAMPLE_RATE) {
+        int n = 0;
+        qa_log_clear_last();
+        resampled = qa_resample_16k(samples, n_samples, p.sample_rate, &n);
+        if (!resampled) rc = fail_d(QUICKASR_ERR_NOMEM, qa_log_last_line(), "cannot resample the audio");
+        samples = resampled;
+        n_samples = (size_t)n;
+    }
     if (rc != QUICKASR_OK) {
         release();
         return rc;
@@ -589,6 +608,7 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     pthread_t t;
     if (spawn(&t, offline_main, &job) == 0) pthread_join(t, NULL);
     else offline_main(&job);
+    free(resampled);
 
     pthread_mutex_lock(&g_mu);
     save_stats_locked(model);
@@ -615,6 +635,8 @@ struct quickasr_stream {
     qwen_ctx_t *ctx;
     int running;               /* the decoding thread holds the process (guarded by g_mu) */
     qwen_live_audio_t *live;
+    pthread_mutex_t push_mu;   /* one push or finish at a time */
+    qa_resampler_t *resampler; /* NULL: the audio is 16 kHz */
     pthread_t thread;
     int started, joined;
 
@@ -642,6 +664,7 @@ static void stream_defaults(quickasr_stream_params *p) {
     p->idle_flush_ms = 800;
     p->pause_reset_ms = 3000;
     p->past_text = 1;
+    p->sample_rate = QWEN_SAMPLE_RATE;
 }
 
 void quickasr_stream_params_init(quickasr_stream_params *p, size_t struct_size) {
@@ -699,6 +722,8 @@ static void *stream_main(void *arg) {
 
 static void stream_destroy(quickasr_stream *s) {
     if (s->live) qwen_live_audio_free(s->live);
+    qa_resampler_free(s->resampler);
+    pthread_mutex_destroy(&s->push_mu);
     pthread_mutex_destroy(&s->mu);
     pthread_cond_destroy(&s->cv);
     free(s->commit.s);
@@ -723,21 +748,25 @@ int quickasr_stream_start(quickasr_model *model, const quickasr_stream_params *p
         return fail(QUICKASR_ERR_INVALID, "speech_gate must be in [0, 1]");
     if (p.idle_flush_ms < 0 || p.pause_reset_ms < 0)
         return fail(QUICKASR_ERR_INVALID, "idle_flush_ms and pause_reset_ms must be >= 0");
+    int rc = check_rate(p.sample_rate);
+    if (rc != QUICKASR_OK) return rc;
 
     quickasr_stream *s = (quickasr_stream *)calloc(1, sizeof(*s));
     if (!s) return fail(QUICKASR_ERR_NOMEM, "out of memory");
+    pthread_mutex_init(&s->push_mu, NULL);
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->cv, NULL);
     s->model = model;
     s->live = qa_live_audio_new();
-    if (!s->live || sb_reserve(&s->commit, 0) || sb_reserve(&s->tail, 0) ||
+    if (p.sample_rate != QWEN_SAMPLE_RATE) s->resampler = qa_resampler_new(p.sample_rate, QWEN_SAMPLE_RATE);
+    if (!s->live || (!s->resampler && p.sample_rate != QWEN_SAMPLE_RATE) || sb_reserve(&s->commit, 0) || sb_reserve(&s->tail, 0) ||
         sb_reserve(&s->out_commit, 0) || sb_reserve(&s->out_tail, 0)) {
         stream_destroy(s);
         return fail(QUICKASR_ERR_NOMEM, "out of memory");
     }
     s->commit.s[0] = s->tail.s[0] = s->out_commit.s[0] = s->out_tail.s[0] = '\0';
 
-    int rc = acquire();
+    rc = acquire();
     if (rc != QUICKASR_OK) {
         stream_destroy(s);
         return rc;
@@ -790,38 +819,54 @@ static int push_check(quickasr_stream *s) {
     return QUICKASR_OK;
 }
 
-int quickasr_stream_push(quickasr_stream *stream, const float *samples, size_t n_samples) {
-    if (!stream || (!samples && n_samples)) return fail(QUICKASR_ERR_INVALID, "NULL argument");
-    int rc = push_check(stream);
-    if (rc != QUICKASR_OK || n_samples == 0) return rc;
-    if (qa_live_audio_push(stream->live, samples, (int64_t)n_samples) != 0)
+/* Under push_mu: hand samples, or with `end` the resampler's rest, to the stream. */
+static int push_locked(quickasr_stream *s, const float *samples, size_t n, int end) {
+    if (s->resampler) {
+        samples = qa_resampler_run(s->resampler, samples, n, end, &n);
+        if (!samples) return fail(QUICKASR_ERR_NOMEM, "out of memory");
+    }
+    if (n > 0 && qa_live_audio_push(s->live, samples, (int64_t)n) != 0)
         return fail(QUICKASR_ERR_NOMEM, "out of memory");
     return QUICKASR_OK;
 }
 
+int quickasr_stream_push(quickasr_stream *stream, const float *samples, size_t n_samples) {
+    if (!stream || (!samples && n_samples)) return fail(QUICKASR_ERR_INVALID, "NULL argument");
+    pthread_mutex_lock(&stream->push_mu);
+    int rc = push_check(stream);
+    if (rc == QUICKASR_OK && n_samples > 0) rc = push_locked(stream, samples, n_samples, 0);
+    pthread_mutex_unlock(&stream->push_mu);
+    return rc;
+}
+
 int quickasr_stream_push_s16(quickasr_stream *stream, const int16_t *samples, size_t n_samples) {
     if (!stream || (!samples && n_samples)) return fail(QUICKASR_ERR_INVALID, "NULL argument");
+    pthread_mutex_lock(&stream->push_mu);
     int rc = push_check(stream);
-    if (rc != QUICKASR_OK) return rc;
     float buf[4096];
-    while (n_samples > 0) {
+    while (rc == QUICKASR_OK && n_samples > 0) {
         size_t k = n_samples < 4096 ? n_samples : 4096;
         for (size_t i = 0; i < k; i++) buf[i] = samples[i] / 32768.0f;
-        if (qa_live_audio_push(stream->live, buf, (int64_t)k) != 0)
-            return fail(QUICKASR_ERR_NOMEM, "out of memory");
+        rc = push_locked(stream, buf, k, 0);
         samples += k;
         n_samples -= k;
     }
-    return QUICKASR_OK;
+    pthread_mutex_unlock(&stream->push_mu);
+    return rc;
 }
 
 int quickasr_stream_finish(quickasr_stream *stream) {
     if (!stream) return fail(QUICKASR_ERR_INVALID, "NULL argument");
+    int rc = QUICKASR_OK;
+    pthread_mutex_lock(&stream->push_mu);
     pthread_mutex_lock(&stream->mu);
+    int first = !stream->input_done;
     stream->input_done = 1;
     pthread_mutex_unlock(&stream->mu);
+    if (first && stream->resampler) rc = push_locked(stream, NULL, 0, 1);
     qa_live_audio_end(stream->live, 0);
-    return QUICKASR_OK;
+    pthread_mutex_unlock(&stream->push_mu);
+    return rc;
 }
 
 /* Mark cancelled and end the input; the caller stops the step in progress

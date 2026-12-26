@@ -10,7 +10,7 @@
         for update in stream:             # stream.finish() at its end
             print(update.commit, update.tail)
 
-Audio is 16 kHz mono. Times are in seconds; an option left at None has the library's
+Audio is mono, 16 kHz unless sample_rate says otherwise. Times are in seconds; an option left at None has the library's
 default. Calls that wait release the GIL, and Ctrl-C stops them. One transcription or
 stream runs at a time per process; another raises BusyError.
 """
@@ -417,10 +417,11 @@ class Model(_Handle):
         search: Optional[float] = None,
         past_text: Optional[bool] = None,
         skip_silence: Optional[bool] = None,
+        sample_rate: Optional[int] = None,
         cancel: Optional[CancelToken] = None,
     ) -> str:
-        """The text of audio: the path of a WAV file, its content as bytes, or 16 kHz mono
-        samples (a numpy array or array.array, float or int16).
+        """The text of audio: the path of a WAV file, its content as bytes, or mono samples
+        (a numpy array or array.array, float or int16).
 
         language: force it, by name ("Chinese") or code ("zh"); None detects it.
         prompt: context that biases spelling (Qwen only).
@@ -428,12 +429,13 @@ class Model(_Handle):
         search: look for a pause this far around a segment's end to cut there (default 3).
         past_text: condition segments on the previous text (default False).
         skip_silence: drop long silent spans first (default False).
+        sample_rate: of the samples, 4000..384000 Hz (default 16000); a WAV file has its own.
         cancel: a CancelToken that stops it with CancelledError.
         """
         if isinstance(audio, (str, os.PathLike)):
-            audio = read_wav(audio)
+            audio, sample_rate = read_wav(audio), None
         elif isinstance(audio, (bytes, bytearray)):
-            audio = decode_wav(audio)
+            audio, sample_rate = decode_wav(audio), None
         samples, n, int16 = _pcm(audio)
         if int16:  # converted by the library, as a WAV file
             size = 2 * n
@@ -446,7 +448,7 @@ class Model(_Handle):
                 out = c_void_p()
                 o = params(
                     _lib.TranscribeParams, language=language, prompt=prompt, segment_sec=segment, search_sec=search,
-                    past_text=past_text, skip_silence=skip_silence, cancel=flag.pointer,
+                    past_text=past_text, skip_silence=skip_silence, sample_rate=sample_rate, cancel=flag.pointer,
                 )
                 check(lib.quickasr_transcribe(p, samples, n, byref(o), byref(out)))
                 return take_string(out)
@@ -465,6 +467,7 @@ class Model(_Handle):
         idle_flush: Optional[float] = None,
         pause_reset: Optional[float] = None,
         past_text: Optional[bool] = None,
+        sample_rate: Optional[int] = None,
     ) -> Stream:
         """Start a stream.
 
@@ -477,11 +480,12 @@ class Model(_Handle):
         idle_flush: decode what is buffered after this long without audio (default 0.8; 0: off).
         pause_reset: drop the text context after a pause this long (default 3; 0: off).
         past_text: feed committed text back as context (default True).
+        sample_rate: of the audio pushed, 4000..384000 Hz (default 16000).
         """
         o = params(
             _lib.StreamParams, language=language, prompt=prompt, chunk_sec=chunk, max_new_tokens=max_new_tokens,
             skip_silence=skip_silence, speech_gate=speech_gate, idle_flush_ms=_ms(idle_flush),
-            pause_reset_ms=_ms(pause_reset), past_text=past_text,
+            pause_reset_ms=_ms(pause_reset), past_text=past_text, sample_rate=sample_rate,
         )
         with self._use() as p:
             s = c_void_p()
@@ -526,7 +530,7 @@ class Stream(_Handle):
         self._reader = threading.Lock()
 
     def push(self, samples: Any) -> None:
-        """Append 16 kHz mono samples: a numpy array or array.array (float or int16), or
+        """Append mono samples: a numpy array or array.array (float or int16), or
         bytes of 16-bit PCM. Never waits for decoding."""
         data, n, int16 = _pcm(samples)
         with self._use() as p:

@@ -69,6 +69,7 @@ pub struct quickasr_transcribe_params {
     pub past_text: c_int,
     pub skip_silence: c_int,
     pub cancel: *const c_int,
+    pub sample_rate: c_int,
 }
 
 #[repr(C)]
@@ -83,6 +84,7 @@ pub struct quickasr_stream_params {
     pub idle_flush_ms: c_int,
     pub pause_reset_ms: c_int,
     pub past_text: c_int,
+    pub sample_rate: c_int,
 }
 
 /// One line of the library's log; must not call quickasr functions.
