@@ -99,25 +99,24 @@ static int is_file(const char *p) {
     return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* <cache>/models */
-static int models_root(char *out, size_t cap) {
+static int cache_path(const char *sub, char *out, size_t cap) {
     const char *e = getenv("QUICKASR_CACHE");
     int n;
     if (e && *e) {
-        n = snprintf(out, cap, "%s" SEP "models", e);
+        n = snprintf(out, cap, "%s" SEP "%s", e, sub);
     } else {
 #ifdef _WIN32
         e = getenv("LOCALAPPDATA");
         if (!e || !*e) return -1;
-        n = snprintf(out, cap, "%s\\quickasr\\models", e);
+        n = snprintf(out, cap, "%s\\quickasr\\%s", e, sub);
 #else
         const char *x = getenv("XDG_CACHE_HOME");
         if (x && *x) {
-            n = snprintf(out, cap, "%s/quickasr/models", x);
+            n = snprintf(out, cap, "%s/quickasr/%s", x, sub);
         } else {
             e = getenv("HOME");
             if (!e || !*e) return -1;
-            n = snprintf(out, cap, "%s/.cache/quickasr/models", e);
+            n = snprintf(out, cap, "%s/.cache/quickasr/%s", e, sub);
         }
 #endif
     }
@@ -136,6 +135,10 @@ static int mkdirs(const char *path) {
         }
     }
     return is_dir(p) || mkdir_one(p) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+int qa_cache_dir(const char *sub, char *out, size_t cap) {
+    return cache_path(sub, out, cap) == 0 && mkdirs(out) == 0 ? 0 : -1;
 }
 
 static int complete(const model_t *m, const char *dir) {
@@ -317,7 +320,7 @@ int qa_model_dir(const char *spec, int dl, int verbose, char *out, size_t cap) {
         return -1;
     }
     char root[4096];
-    if (models_root(root, sizeof(root)) != 0) {
+    if (cache_path("models", root, sizeof(root)) != 0) {
         qa_log("No directory for downloaded models: set QUICKASR_CACHE\n");
         return -1;
     }
@@ -332,7 +335,7 @@ int qa_model_dir(const char *spec, int dl, int verbose, char *out, size_t cap) {
 
 void qa_models_print(FILE *out) {
     char root[4096] = "(no cache directory: set QUICKASR_CACHE)";
-    int have_root = models_root(root, sizeof(root)) == 0;
+    int have_root = cache_path("models", root, sizeof(root)) == 0;
     const char *def = getenv("QUICKASR_MODEL");
     if (!def || !*def) def = QA_DEFAULT_MODEL;
     fprintf(out, "Models for -m (downloaded on first use to %s):\n", root);

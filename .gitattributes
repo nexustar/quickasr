@@ -1,3 +1,4 @@
-# Windows checkouts must keep LF for bash
+# Windows checkouts must keep LF for bash and patch
 *.sh text eol=lf
 *.py text eol=lf
+*.patch text eol=lf

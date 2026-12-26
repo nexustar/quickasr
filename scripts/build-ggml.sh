@@ -12,10 +12,9 @@ set -euo pipefail
 
 GGML_VERSION=1.3.0
 GGML_SHA256=23607509b44d9a6ced6f0ebfbc19505c014a47395e8edd1082b1a9fc61322832
-# Patches applied to the release (scripts/ggml-*.patch), all for Metal (MSYS2 has
-# no patch by default); part of the source stamp
-PATCHES=
-[ "$(uname -s)" != Darwin ] || PATCHES=$(ls "$(dirname "$0")"/ggml-*.patch 2>/dev/null | sort)
+# Patches applied to the release, for the backend built here; part of the source stamp
+case "$(uname -s)" in Darwin) backend=metal ;; *) backend=vulkan ;; esac
+PATCHES=$(ls "$(dirname "$0")"/ggml-$backend-*.patch 2>/dev/null | sort)
 stamp="$GGML_VERSION $(cat $PATCHES /dev/null | cksum | cut -d' ' -f1)"
 
 out=${1:-.ggml}

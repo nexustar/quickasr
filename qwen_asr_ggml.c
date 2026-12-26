@@ -13,6 +13,7 @@
 #include "qwen_asr_ggml.h"
 #include "qwen_asr_kernels.h"
 #include "qwen_asr_safetensors.h"
+#include "quickasr_models.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -346,6 +347,15 @@ void qa_ggml_setup(void) {
      * executable or in the current directory (ggml's own search). Without a
      * driver only the CPU backend loads. */
     char dir[4096];
+    /* Vulkan: keep the SPIR-V ggml makes of its shaders (every process compiles it
+     * otherwise; scripts/ggml-vulkan-spirv-cache.patch) */
+    if (!getenv("GGML_VK_SPIRV_CACHE") && qa_cache_dir("shaders", dir, sizeof(dir)) == 0) {
+#ifdef _WIN32
+        _putenv_s("GGML_VK_SPIRV_CACHE", dir);
+#else
+        setenv("GGML_VK_SPIRV_CACHE", dir, 0);
+#endif
+    }
     size_t before = ggml_backend_reg_count();
     if (module_dir(dir, sizeof(dir)) == 0) {
         if (qwen_verbose >= 2) qa_log("ggml: backends from %s\n", dir);

@@ -27,6 +27,9 @@ int qa_model_dir(const char *spec, int download, int verbose, char *out, size_t 
 /* The model names with their size, and which are in the cache. */
 void qa_models_print(FILE *out);
 
+/* The path of <cache>/<sub>, created if missing. 0 on success. */
+int qa_cache_dir(const char *sub, char *out, size_t cap);
+
 /* Comma-separated model names, for messages. */
 const char *qa_model_names(void);
 

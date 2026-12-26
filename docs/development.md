@@ -37,11 +37,13 @@ macOS had no cached copy. This needs the Metal Toolchain
 need SDK 26 or later. On Linux and Windows it also needs `glslc` and the Vulkan and
 SPIR-V headers and loader: the Vulkan SDK (found through `VULKAN_SDK`), distribution
 packages (e.g. `glslc libvulkan-dev spirv-headers` on Debian/Ubuntu;
-`mingw-w64-ucrt-x86_64-{cmake,vulkan-devel,shaderc,spirv-headers}` in MSYS2), or
+`patch mingw-w64-ucrt-x86_64-{cmake,python,vulkan-devel,shaderc,spirv-headers}` in MSYS2), or
 `scripts/build-vulkan-tools.sh`, which builds `glslc` and installs the headers into
 `.vulkan/` (then `VULKAN_SDK=$PWD/.vulkan make gpu`; the loader still comes from the
 system). libggml and the Vulkan and CPU backend modules are copied next to the binary and
 loaded at run time, so a machine without a Vulkan driver still runs on the CPU.
+`scripts/ggml-vulkan-spirv-cache.patch` keeps the SPIR-V that ggml compiles at run time in
+`shaders` in the cache directory, or in `GGML_VK_SPIRV_CACHE` (again, apply it to a `GGML_SRC` checkout yourself).
 
 ## Prebuilt binary (npm)
 

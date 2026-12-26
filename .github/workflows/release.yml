@@ -43,6 +43,7 @@ jobs:
       - run: |
           dnf install -y vulkan-loader-devel
           command -v cmake || dnf install -y cmake
+          command -v patch || dnf install -y patch
 
       # Python for the shaderc build
       - run: PATH=/opt/python/cp312-cp312/bin:$PATH scripts/build-linux.sh
@@ -124,7 +125,7 @@ jobs:
         with:
           msystem: UCRT64
           install: >-
-            make perl curl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            make perl curl patch mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-vulkan-devel mingw-w64-ucrt-x86_64-shaderc
             mingw-w64-ucrt-x86_64-spirv-headers
 

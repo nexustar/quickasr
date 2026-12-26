@@ -1,0 +1,174 @@
+Keep the SPIR-V that ggml's Vulkan backend compiles from its shader sources at run time
+in $GGML_VK_SPIRV_CACHE, so that a process does not compile it again.
+
+--- a/src/ggml-vulkan/CMakeLists.txt
++++ b/src/ggml-vulkan/CMakeLists.txt
+@@ -163,6 +163,7 @@
+     COMMAND ${CMAKE_COMMAND} -DINPUT_DIR=${_ggml_vk_input_dir} -DOUTPUT=${sources}
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-shader-sources.cmake
+     DEPENDS ${_ggml_vk_shader_files} ${includes} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-shader-sources.cmake
++        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shaderc/sources.json ${CMAKE_CURRENT_SOURCE_DIR}/ggml-vulkan-shaderc.cpp
+     COMMENT "Embed Vulkan shader sources"
+     VERBATIM)
+ 
+--- a/src/ggml-vulkan/cmake/embed-shader-sources.cmake
++++ b/src/ggml-vulkan/cmake/embed-shader-sources.cmake
+@@ -7,6 +7,13 @@
+ 
+ set(arrays "")
+ set(entries "")
++# What the SPIR-V depends on besides the recipe: the sources, the compile options and the Shaderc version
++set(digests "")
++foreach(file ${files} ${CMAKE_CURRENT_LIST_DIR}/shaderc/sources.json ${CMAKE_CURRENT_LIST_DIR}/../ggml-vulkan-shaderc.cpp)
++    file(SHA256 ${file} digest)
++    string(APPEND digests "${digest}")
++endforeach()
++string(SHA256 digest "${digests}")
+ foreach(file ${files})
+     get_filename_component(name ${file} NAME)
+     string(MAKE_C_IDENTIFIER ${name} id)
+@@ -32,6 +39,11 @@
+ 
+ static const embedded_shader_source sources[] = {
+ ${entries}};
++
++const char * ggml_vk_embedded_shader_digest();
++const char * ggml_vk_embedded_shader_digest() {
++    return \"${digest}\";
++}
+ 
+ // Returns the text of a shader source file (e.g. \"mul_mat_vec.comp\"), or nullptr.
+ const char * ggml_vk_embedded_shader_source(const char * name, size_t * size);
+--- a/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
++++ b/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+@@ -6,6 +6,9 @@
+ #include <spirv-tools/libspirv.h>
+ #endif
+ 
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -15,6 +18,14 @@
+ #include <utility>
+ #include <vector>
+ 
++#ifdef _WIN32
++#include <process.h>
++#define ggml_vk_getpid _getpid
++#else
++#include <unistd.h>
++#define ggml_vk_getpid getpid
++#endif
++
+ namespace {
+ 
+ class shader_includer : public shaderc::CompileOptions::IncluderInterface {
+@@ -105,6 +116,85 @@
+     return {result.cbegin(), result.cend()};
+ }
+ 
++// SPIR-V kept between processes, one file per recipe in $GGML_VK_SPIRV_CACHE (unset or empty: no cache).
++// A file is: digest and recipe (the key, compared in full), hash of the code, code. A file that does not
++// match is compiled again and replaced; failing to write one only costs the next process the compilation.
++uint64_t fnv1a(const void * data, size_t size) {
++    uint64_t h = 14695981039346656037ull;
++    for (size_t i = 0; i < size; i++) {
++        h = (h ^ ((const unsigned char *) data)[i]) * 1099511628211ull;
++    }
++    return h;
++}
++
++std::string cache_file(const std::string & recipe) {
++    const char * dir = getenv("GGML_VK_SPIRV_CACHE");
++    if (!dir || !*dir) {
++        return {};
++    }
++    char name[32];
++    snprintf(name, sizeof(name), "/%016llx.spv", (unsigned long long) fnv1a(recipe.data(), recipe.size()));
++    return std::string(dir) + name;
++}
++
++std::vector<uint32_t> cache_read(const std::string & path, const std::string & key) {
++    FILE * f = path.empty() ? nullptr : fopen(path.c_str(), "rb");
++    if (!f) {
++        return {};
++    }
++    std::string head(key.size(), '\0');
++    uint64_t hash = 0;
++    std::vector<uint32_t> code;
++    if (fread(&head[0], 1, head.size(), f) == head.size() && head == key && fread(&hash, sizeof(hash), 1, f) == 1) {
++        uint32_t buf[4096];
++        for (size_t n; (n = fread(buf, sizeof(uint32_t), 4096, f)) > 0;) {
++            code.insert(code.end(), buf, buf + n);
++        }
++    }
++    fclose(f);
++    if (code.size() < 5 || code[0] != 0x07230203 || fnv1a(code.data(), code.size() * sizeof(uint32_t)) != hash) {
++        return {};
++    }
++    return code;
++}
++
++void cache_write(const std::string & path, const std::string & key, const std::vector<uint32_t> & code) {
++    if (path.empty() || code.empty()) {
++        return;
++    }
++    // written aside and renamed, so that no process reads half a file
++    static std::atomic<unsigned> serial{0};
++    const std::string tmp = path + "." + std::to_string(ggml_vk_getpid()) + "." + std::to_string(serial++);
++    FILE * f = fopen(tmp.c_str(), "wb");
++    if (!f) {
++        return;
++    }
++    const uint64_t hash = fnv1a(code.data(), code.size() * sizeof(uint32_t));
++    bool ok = fwrite(key.data(), 1, key.size(), f) == key.size() && fwrite(&hash, sizeof(hash), 1, f) == 1 &&
++              fwrite(code.data(), sizeof(uint32_t), code.size(), f) == code.size();
++    ok = fclose(f) == 0 && ok;
++#ifdef _WIN32
++    if (ok) {
++        remove(path.c_str());  // rename() does not replace
++    }
++#endif
++    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
++        remove(tmp.c_str());
++    }
++}
++
++std::vector<uint32_t> load_variant(size_t size, const char * data, std::string & error) {
++    const std::string recipe(data, size);
++    const std::string path = cache_file(recipe);
++    const std::string key  = std::string(ggml_vk_embedded_shader_digest()) + "\n" + recipe + "\n";
++    std::vector<uint32_t> code = cache_read(path, key);
++    if (code.empty()) {
++        code = compile_variant(size, data, error);
++        cache_write(path, key, code);
++    }
++    return code;
++}
++
+ } // namespace
+ 
+ const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error) {
+@@ -122,7 +212,7 @@
+         std::lock_guard<std::mutex> guard(mutex);
+         shader = &cache[std::move(key)];
+     }
+-    std::call_once(shader->once, [&] { shader->spirv = compile_variant(size, data, shader->error); });
++    std::call_once(shader->once, [&] { shader->spirv = load_variant(size, data, shader->error); });
+     if (shader->spirv.empty()) {
+         *error = shader->error.c_str();
+         return nullptr;
+--- a/src/ggml-vulkan/ggml-vulkan-shaderc.h
++++ b/src/ggml-vulkan/ggml-vulkan-shaderc.h
+@@ -20,5 +20,8 @@
+ 
+ const char * ggml_vk_embedded_shader_source(const char * name, size_t * size);
+ 
++// Hash of everything the SPIR-V of a recipe depends on.
++const char * ggml_vk_embedded_shader_digest();
++
+ // Compiles a shader variant from its recipe on first use and returns its SPIR-V. On failure it returns nullptr and sets *error.
+ extern "C" GGML_VK_SHADERC_API const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error);

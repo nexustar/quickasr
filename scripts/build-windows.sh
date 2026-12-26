@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the Windows release binary (x86-64-v3 with HASWELL kernels) with GPU support
 # through ggml's Vulkan backend. Run in an MSYS2 UCRT64 shell with make, curl,
-# perl and mingw-w64-ucrt-x86_64-{gcc,cmake,vulkan-devel,shaderc,spirv-headers}.
+# perl, patch and mingw-w64-ucrt-x86_64-{gcc,cmake,vulkan-devel,shaderc,spirv-headers}.
 # OpenBLAS and the MinGW runtime are linked statically; the ggml DLLs go next
 # to the binary.
 
