@@ -455,6 +455,9 @@ def run_stream_errors_regression(samples_root: Path, binary: Path, model_dir: Pa
         cp = subprocess.run(base + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s)
         check(code, " ".join(args[:1] + args[-2:]), cp.returncode, cp.stdout)
     n = len(cases)
+    rc, out, _ = run_once([str(binary), "--version"], timeout_s)
+    if rc != 0 or not re.fullmatch(r"quickasr \S+", out.strip()):
+        problems.append(f"--version: rc={rc} {out!r}")
     if "gpu" in extra_args:
         n += 1
         p = subprocess.Popen(base + ["--stdin", *model], stdin=subprocess.PIPE, stdout=subprocess.PIPE,

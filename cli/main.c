@@ -25,6 +25,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef QUICKASR_VERSION_STR
+#define QUICKASR_VERSION_STR "dev"
+#endif
+
 /* Token streaming callback: print each piece as it's decoded */
 static void stream_token(const char *piece, void *userdata) {
     (void)userdata;
@@ -219,7 +223,7 @@ static void usage(const char *prog) {
     fprintf(o, "  --debug       Debug output (per-layer details)\n");
     fprintf(o, "  --silent      No status output (only final transcription on stdout)\n");
     fprintf(o, "                 with -i + --stream, uses non-interactive final refinement\n");
-    fprintf(o, "  -h            Short help; --help-all: this list\n");
+    fprintf(o, "  -h            Short help; --help-all: this list; --version: the version\n");
     fprintf(o, "\nEnvironment: QUICKASR_MODEL (default -m), QUICKASR_MMPROJ (default --mmproj),\n");
     fprintf(o, "QUICKASR_CACHE (where models are downloaded), HF_ENDPOINT (a Hugging Face mirror,\n");
     fprintf(o, "e.g. https://hf-mirror.com)\n");
@@ -456,6 +460,9 @@ int main(int argc, char **argv) {
             verbosity = 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage_short(stdout, argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("quickasr %s\n", QUICKASR_VERSION_STR);
             return 0;
         } else if (strcmp(argv[i], "--help-all") == 0) {
             usage(argv[0]);

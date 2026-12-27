@@ -121,7 +121,9 @@ blas:
 # The shared library exports only the quickasr_* functions. A static link
 # needs the backend's libraries too: Libs.private in quickasr.pc.
 # =============================================================================
-VERSION ?= $(patsubst v%,%,$(shell git describe --tags --always --dirty 2>/dev/null || echo dev))
+# In a release build the tag from CI: MSYS2 there has no git
+VERSION ?= $(patsubst v%,%,$(if $(filter tag,$(GITHUB_REF_TYPE)),$(GITHUB_REF_NAME),$(shell git describe --tags --always --dirty 2>/dev/null || echo dev)))
+VERSION_DEF = -DQUICKASR_VERSION_STR='"$(VERSION)"'
 PREFIX ?= /usr/local
 LIB_STATIC = libquickasr.a
 ifeq ($(UNAME_S),Darwin)
@@ -191,8 +193,11 @@ libs: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 quickasr.node: $(LIB_OBJS) $(NODE_ADDON_SRCS) src/quickasr.h
 	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(LIB_OBJS) $(LDFLAGS) $(GGML_RPATH)
 
+cli/main.o: cli/main.c $(HDRS)
+	$(CC) $(CFLAGS) $(VERSION_DEF) -Isrc -c -o $@ $<
+
 cli/main_lib.o: cli/main.c $(HDRS)
-	$(CC) $(CFLAGS) -DQUICKASR_CLI_IN_LIB -Isrc -c -o $@ $<
+	$(CC) $(CFLAGS) $(VERSION_DEF) -DQUICKASR_CLI_IN_LIB -Isrc -c -o $@ $<
 
 pkg/$(LIB_SHARED): $(PKG_OBJS)
 	@mkdir -p pkg
@@ -212,7 +217,7 @@ $(LIB_SHARED): $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LIB_SHARED_FLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
 
 src/quickasr_api.o: src/quickasr_api.c $(HDRS)
-	$(CC) $(CFLAGS) -DQUICKASR_BUILD -DQUICKASR_VERSION_STR='"$(VERSION)"' -c -o $@ $<
+	$(CC) $(CFLAGS) -DQUICKASR_BUILD $(VERSION_DEF) -c -o $@ $<
 
 # Libs.private: what a static link needs besides libquickasr.a
 quickasr.pc:
