@@ -120,6 +120,42 @@ test('find and download a model', async (t) => {
   assert.ok(files.length > 1 && files.every((f) => fs.readFileSync(path.join(dir, f), 'latin1') === '0123456789'), String(files));
 });
 
+// The connection drops in the middle: gone on from there; a server that never sends the
+// rest is an error, not a model.
+test('a download that is cut off', async (t) => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-'));
+  const saved = { QUICKASR_CACHE: process.env.QUICKASR_CACHE, HF_ENDPOINT: process.env.HF_ENDPOINT };
+  const body = Buffer.from('0123456789');
+  let cuts = 1; // responses still to cut short
+  const server = http.createServer((req, res) => {
+    const from = Number((/bytes=(\d+)-/.exec(req.headers.range || '') || [0, 0])[1]);
+    if (from >= body.length) return res.writeHead(416).end();
+    res.writeHead(from ? 206 : 200, {
+      'content-length': body.length - from,
+      'content-range': `bytes ${from}-${body.length - 1}/${body.length}`,
+    });
+    if (cuts-- <= 0) return res.end(body.subarray(from));
+    res.write(body.subarray(from, from + 1), () => setTimeout(() => res.destroy(), 50));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  process.env.QUICKASR_CACHE = cache;
+  process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    for (const k in saved) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(cache, { recursive: true });
+  });
+
+  const dir = await q.downloadModel('qwen-0.6b');
+  const files = fs.readdirSync(dir);
+  assert.ok(files.length > 1 && files.every((f) => fs.readFileSync(path.join(dir, f), 'latin1') === '0123456789'), String(files));
+
+  cuts = Infinity;
+  await rejectsWith(q.downloadModel('cohere-nano'), 'QUICKASR_ERR_IO');
+  await rejectsWith(q.findModel('cohere-nano'), 'QUICKASR_ERR_NOT_FOUND');
+});
+
 test('model', needModel, async (t) => {
   const model = await q.Model.load(MODEL, { device: DEVICE });
   t.after(() => model.close());

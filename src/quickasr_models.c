@@ -268,25 +268,16 @@ static int lock_take(const char *path, fetch_t *f) {
     }
 }
 
-/* curl url -> dest, through dest.part (resumed when a run was cut short). */
+#define FETCH_TRIES 4
+
+/* curl url -> dest, through dest.part, which a later try or run goes on from.
+ * The tries are ours, not curl's --retry: with that, curl 8.14.1 (macOS's) exits
+ * with 0 when the download failed, and a cut-off file would pass for a whole one. */
 static int fetch(const char *url, const char *dest, fetch_t *f) {
     char part[4400];
     snprintf(part, sizeof(part), "%s.part", dest);
-    for (int attempt = 0; attempt < 2; attempt++) {
-        const char *argv[16];
-        int k = 0;
-        argv[k++] = "curl";
-        argv[k++] = "-fL";
-        argv[k++] = "--retry";
-        argv[k++] = "3";
-        argv[k++] = "--retry-delay";
-        argv[k++] = "2";
-        if (attempt == 0) { argv[k++] = "-C"; argv[k++] = "-"; }
-        argv[k++] = "-sS";
-        argv[k++] = "-o";
-        argv[k++] = part;
-        argv[k++] = url;
-        argv[k] = NULL;
+    const char *argv[] = {"curl", "-fL", "-C", "-", "-sS", "-o", part, url, NULL};
+    for (int try = 1;; try++) {
         int rc = qa_run(argv, NULL, NULL, f->o->quiet, tick, f);
         if (rc == QA_RUN_NOT_FOUND || rc == 127) return QA_RUN_NOT_FOUND;
         if (rc == QA_RUN_CANCELLED) return QA_MODEL_CANCELLED;
@@ -298,17 +289,21 @@ static int fetch(const char *url, const char *dest, fetch_t *f) {
             }
             return 0;
         }
-        /* 22: HTTP error (416 when the part is already whole), 33: range not
-         * served: start over once */
-        if ((rc == 22 || rc == 33) && attempt == 0 && is_file(part)) {
-            qa_remove(part);
-            continue;
+        /* 33: the server can't go on from the part. 22, an HTTP error, may be
+         * for a part that is already whole (416): start over, but only once
+         * waiting didn't help, as it may be gigabytes. */
+        int over = is_file(part) && (rc == 33 || (rc == 22 && try == FETCH_TRIES));
+        if (over) qa_remove(part);
+        if (try >= FETCH_TRIES && !(over && rc == 22)) {
+            qa_log("downloading %s failed (curl exit status %d). Check the connection; to use a "
+                   "Hugging Face mirror, set HF_ENDPOINT (e.g. https://hf-mirror.com).\n", url, rc);
+            return -1;
         }
-        qa_log("downloading %s failed (curl exit status %d). Check the connection; to use a "
-               "Hugging Face mirror, set HF_ENDPOINT (e.g. https://hf-mirror.com).\n", url, rc);
-        return -1;
+        for (int i = 0; i < 20; i++) {
+            if (tick(f)) return QA_MODEL_CANCELLED;
+            sleep_ms(100);
+        }
     }
-    return -1;
 }
 
 static int download(const model_t *m, const char *dir, const qa_download_t *o) {
