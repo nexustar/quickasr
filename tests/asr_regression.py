@@ -21,13 +21,14 @@ The harness always prints two distances per sample:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 # ---- ANSI colors (auto-disabled when stdout is not a tty) ----
 
@@ -382,6 +383,56 @@ def run_stream_stdin_regression(
         f"{C_DIM}{fmt_time(elapsed)}{C_RESET}"
     )
     return 0
+
+
+def run_stream_errors_regression(samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
+                                 extra_args: Sequence[str]) -> int:
+    """With --stream-json a failure ends in {"error":{"code","message"}} on stdout; on the GPU
+    also that quickasr exits then, with its stdin still open."""
+    base = [str(binary), "--stream", "--stream-json", *extra_args]
+    jfk, model = str(samples_root / "jfk.wav"), ["-d", str(model_dir)]
+    cases = [
+        ("usage", ["--no-such-option"]),
+        ("bad_audio", ["no-such-file.wav", *model]),
+        ("bad_audio", ["--stdin", *model]),
+        ("unknown_model", [jfk, "-m", "no-such-model"]),
+        ("load_failed", [jfk, "-d", str(samples_root)]),
+        ("no_device", [jfk, *model, "--device", "NoSuchGPU0"]),
+        ("unsupported_language", [jfk, *model, "--language", "Klingon"]),
+    ]
+    problems = []
+
+    def check(code: str, what: str, rc: Optional[int], out: bytes) -> None:
+        try:
+            error = json.loads(out.decode("utf-8").splitlines()[-1])["error"]
+            ok = rc == 1 and error["code"] == code and error["message"]
+        except (IndexError, KeyError, ValueError):
+            ok = False
+        if not ok:
+            problems.append(f"{what}: want {code}, got rc={rc} {out[-200:]!r}")
+
+    for code, args in cases:
+        cp = subprocess.run(base + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s)
+        check(code, " ".join(args[:1] + args[-2:]), cp.returncode, cp.stdout)
+    n = len(cases)
+    if "gpu" in extra_args:
+        n += 1
+        p = subprocess.Popen(base + ["--stdin", *model], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=dict(os.environ, QUICKASR_GPU_FAIL_AT="20"))
+        try:
+            p.stdin.write(Path(jfk).read_bytes())
+            p.stdin.flush()
+        except BrokenPipeError:   # it has already exited
+            pass
+        try:
+            rc = p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            rc = None
+            p.kill()
+        check("gpu_failed", "GPU failure with stdin open", rc, p.stdout.read())
+    print(f"[DONE: {C_RED + 'FAIL' if problems else C_GREEN + 'OK'}{C_RESET}] stream-errors | {n} cases"
+          + "".join(f"\n  {p}" for p in problems))
+    return 1 if problems else 0
 
 
 def run_stream_cache_once(
@@ -1011,6 +1062,13 @@ def main() -> int:
             max_norm_rate=args.max_norm_rate,
             max_exact_rate=args.max_exact_rate,
             show_output=show_output,
+        )
+        failures += run_stream_errors_regression(
+            samples_root=samples_root,
+            binary=binary,
+            model_dir=model_dir,
+            timeout_s=args.timeout_s,
+            extra_args=args.arg,
         )
 
     if run_stream_cache:

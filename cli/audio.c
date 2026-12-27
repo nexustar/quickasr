@@ -5,6 +5,7 @@
 
 #include "audio.h"
 #include "decode.h"
+#include "quickasr_log.h"
 #include "quickasr_fs.h"
 #include "quickasr_proc.h"
 #include "quickasr_resample.h"
@@ -38,7 +39,7 @@ float *load_audio(const char *path, int *out_n_samples) {
     *out_n_samples = 0;
     FILE *f = qa_fopen(path, "rb");
     if (!f) {
-        fprintf(stderr, "cannot open %s: %s\n", path, strerror(errno));
+        qa_log("cannot open %s: %s\n", path, strerror(errno));
         return NULL;
     }
     unsigned char head[12] = {0};
@@ -64,14 +65,14 @@ float *load_audio(const char *path, int *out_n_samples) {
     int rc = qa_run(argv, &pcm, &n, 0, NULL, NULL);
     if (rc == QA_RUN_NOT_FOUND || rc == 127) {
         free(pcm);
-        fprintf(stderr, "%s is not a WAV, MP3 or FLAC file, and other formats need ffmpeg, which was not found.\n"
+        qa_log("%s is not a WAV, MP3 or FLAC file, and other formats need ffmpeg, which was not found. "
                "Install it (macOS: brew install ffmpeg, Debian/Ubuntu: apt install ffmpeg, Windows: "
                "winget install ffmpeg), or convert the file to WAV first.\n", path);
         return NULL;
     }
     if (rc != 0 || n < 2) {
         free(pcm);
-        fprintf(stderr, "ffmpeg could not decode %s (exit status %d)\n", path, rc);
+        qa_log("ffmpeg could not decode %s (exit status %d)\n", path, rc);
         return NULL;
     }
     size_t frames = n / 2;
@@ -112,12 +113,12 @@ float *read_stdin_audio(int *out_n_samples) {
         buf = bigger;
     }
     if (!buf) {
-        fprintf(stderr, "out of memory\n");
+        qa_log("out of memory\n");
         return NULL;
     }
     float *x = NULL;
     if (size < 4) {
-        fprintf(stderr, "no data on stdin\n");
+        qa_log("no data on stdin\n");
     } else if (memcmp(buf, "RIFF", 4) == 0) {
         x = qwen_parse_wav_buffer(buf, size, out_n_samples);
     } else {
@@ -174,7 +175,7 @@ static void *live_reader(void *arg) {
         rc = live_feed(0);
     }
     if (rc == 0) rc = live_feed(1);
-    if (rc != 0) fprintf(stderr, "out of memory\n");
+    if (rc != 0) qa_log("out of memory\n");
     qa_live_audio_end(g_live.la, 0);
     return NULL;
 }
@@ -187,7 +188,7 @@ qwen_live_audio_t *live_stdin_start(void) {
     setvbuf(stdin, NULL, _IONBF, 0);   /* so stdio keeps nothing from read() */
     size_t n = fread(head, 1, sizeof(head), stdin);
     if (n < 4) {
-        fprintf(stderr, "no data on stdin\n");
+        qa_log("no data on stdin\n");
         return NULL;
     }
     g_live.fmt = RAW;
@@ -208,7 +209,7 @@ qwen_live_audio_t *live_stdin_start(void) {
         g_live.have = n;
         if (pthread_create(&g_live.thread, NULL, live_reader, NULL) == 0) return g_live.la;
     }
-    fprintf(stderr, "cannot read audio from stdin\n");
+    qa_log("cannot read audio from stdin\n");
     qa_resampler_free(g_live.resampler);
     free(g_live.buf);
     free(g_live.x);

@@ -11,6 +11,8 @@ the code wins.
   `Inference: <ms> ms, <tokens> text tokens (<tok/s> tok/s, encoding: <ms>ms, decoding: <ms>ms)`
   `Audio: <audio_s> s processed in <infer_s> s (<x>x realtime)`
   (encoding = mel + encoder, decoding = prefill + generation).
+- With `--stream-json` a failure ends in `{"error":{"code","message"}}` on stdout; keep the
+  codes (docs/streaming.md), apps go by them.
 - `--language` is the only language flag; `--past-text` takes exactly `yes|no|auto`
   (auto: yes with `--stream`, no otherwise).
 - `--device` defaults to `gpu` on Apple silicon (CLI only), else `cpu`. `cpu` is this

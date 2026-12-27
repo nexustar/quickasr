@@ -434,6 +434,7 @@ static ggml_backend_dev_t pick_device(int *err) {
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(qwen_device);
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         qa_log("qa_load: no device named %s\n", qwen_device);
+        qa_no_device = 1;
         *err = -2;
         return NULL;
     }

@@ -389,6 +389,8 @@ extern int qwen_verbose;
  * build), or the CPU when there is none. Otherwise a GPU name from
  * --list-devices (e.g. "Vulkan1"); qa_load() fails if none has it. */
 extern const char *qwen_device;
+/* 1: the last qa_load() failed because no device has that name. */
+extern int qa_no_device;
 
 /* --list-devices: print the devices --device accepts to out, as text or,
  * with json, one JSON array. */

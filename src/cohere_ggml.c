@@ -213,6 +213,7 @@ int co_gpu_init(co_model_t *m, void *safetensors) {
         dev = ggml_backend_dev_by_name(qwen_device);
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             qa_log("qa_load: no device named %s\n", qwen_device);
+            qa_no_device = 1;
             return -2;
         }
     }

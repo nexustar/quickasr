@@ -60,6 +60,8 @@ append, `tail` is a provisional guess to show and replace:
 {"commit":"And so, my fellow","tail":" Americans, ask not."}
 {"commit":" Americans, ask not what your","tail":" country can do."}
 ```
+If it fails, the last line is `{"error":{"code":"...","message":"..."}}`
+([codes](docs/streaming.md#errors)).
 
 Common options:
 

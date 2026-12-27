@@ -116,7 +116,7 @@ published repository, which would break their downloads.
 The repository includes `tests/asr_regression.py`, a stdlib-only regression harness.
 It scans `samples/**/*.wav` recursively:
 - quality regression runs on WAV files that already have a sibling `.txt` reference
-- focused checks (segmented conditioning, streaming, stream-cache equivalence) use fixed targets
+- focused checks (segmented conditioning, streaming and its error lines, stream-cache equivalence) use fixed targets
 
 The tests take the original weights from the current directory; to link them there:
 ```bash

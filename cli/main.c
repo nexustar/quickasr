@@ -13,6 +13,7 @@
 #include "audio.h"
 #include "quickasr_log.h"
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,39 @@ static void stream_update_json(const char *commit, const char *tail, void *userd
     json_put_string(tail);
     fputs("}\n", stdout);
     fflush(stdout);
+}
+
+/* With --stream-json, an error is the last line on stdout, so that programs need not
+ * read the messages on stderr: {"error":{"code":"...","message":"..."}}. The codes
+ * are listed in docs/streaming.md. */
+static int json_errors;
+
+static int json_error(const char *code, const char *message) {
+    if (json_errors) {
+        printf("{\"error\":{\"code\":\"%s\",\"message\":", code);
+        json_put_string(message);
+        fputs("}}\n", stdout);
+        fflush(stdout);
+    }
+    return 1;
+}
+
+/* The same after what the library logged about it. */
+static int logged_error(const char *code) {
+    const char *line = qa_log_last_line();
+    return json_error(code, line[0] ? line : "failed");
+}
+
+/* Both print an error and return the exit status. */
+static int error(const char *code, const char *fmt, ...) QA_PRINTF(2, 3);
+static int error(const char *code, const char *fmt, ...) {
+    char message[4096 + 512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof(message), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "Error: %s\n", message);
+    return json_error(code, message);
 }
 
 /* Parse --past-text value.
@@ -174,7 +208,9 @@ static void usage(const char *prog) {
     fprintf(o, "  --stream-json              With --stream: print one JSON object per line,\n");
     fprintf(o, "                             {\"commit\":..., \"tail\":...}: commit is final text to\n");
     fprintf(o, "                             append, tail is the provisional rest and replaces the\n");
-    fprintf(o, "                             last one. Resets and recoveries are logged to stderr\n");
+    fprintf(o, "                             last one. Resets and recoveries are logged to stderr.\n");
+    fprintf(o, "                             On failure the last line is {\"error\":{\"code\":...,\n");
+    fprintf(o, "                             \"message\":...}}\n");
     fprintf(o, "  --enc-window-sec <secs>    Encoder attention window in seconds (1..8, default 8)\n");
     fprintf(o, "  --past-text <yes|no|auto>  Reuse previously decoded text as context for the next\n");
     fprintf(o, "                             segment/chunk (continuity bias; auto=yes for --stream)\n");
@@ -320,6 +356,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--stream-json") == 0) json_errors = 1;
+
     const char *model_dir = NULL;
     const char *model_spec = NULL;
     const char *input_wav = NULL;
@@ -353,8 +392,7 @@ int main(int argc, char **argv) {
             qa_gguf_set_mmproj(argv[++i]);
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
             if (input_wav) {
-                fprintf(stderr, "Error: one input file at a time (got %s and %s)\n", input_wav, argv[i + 1]);
-                return 1;
+                return error("usage", "one input file at a time (got %s and %s)", input_wav, argv[i + 1]);
             }
             input_wav = argv[++i];
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
@@ -372,20 +410,17 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--stream-pause-reset-ms") == 0 && i + 1 < argc) {
             stream_pause_reset_ms = atoi(argv[++i]);
             if (stream_pause_reset_ms < 0) {
-                fprintf(stderr, "Error: --stream-pause-reset-ms must be >= 0\n");
-                return 1;
+                return error("usage", "--stream-pause-reset-ms must be >= 0");
             }
         } else if (strcmp(argv[i], "--stream-idle-flush-ms") == 0 && i + 1 < argc) {
             stream_idle_flush_ms = atoi(argv[++i]);
             if (stream_idle_flush_ms < 0) {
-                fprintf(stderr, "Error: --stream-idle-flush-ms must be >= 0\n");
-                return 1;
+                return error("usage", "--stream-idle-flush-ms must be >= 0");
             }
         } else if (strcmp(argv[i], "--speech-gate") == 0 && i + 1 < argc) {
             speech_gate = (float)atof(argv[++i]);
             if (speech_gate < 0.0f || speech_gate > 1.0f) {
-                fprintf(stderr, "Error: --speech-gate must be in [0, 1]\n");
-                return 1;
+                return error("usage", "--speech-gate must be in [0, 1]");
             }
         } else if (strcmp(argv[i], "--stream-json") == 0) {
             stream_json = 1;
@@ -394,12 +429,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--past-text") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (parse_past_text_mode(mode, &past_text_conditioning_mode) != 0) {
-                fprintf(stderr, "Error: --past-text must be one of yes|no|auto, got '%s'\n", mode);
-                return 1;
+                return error("usage", "--past-text must be one of yes|no|auto, got '%s'", mode);
             }
         } else if (strcmp(argv[i], "--past-text") == 0) {
-            fprintf(stderr, "Error: --past-text requires an argument: yes|no|auto\n");
-            return 1;
+            return error("usage", "--past-text requires an argument: yes|no|auto");
         } else if (strcmp(argv[i], "--skip-silence") == 0) {
             skip_silence = 1;
         } else if (strcmp(argv[i], "--no-skip-silence") == 0) {
@@ -434,15 +467,13 @@ int main(int argc, char **argv) {
             return 0;
         } else if (argv[i][0] != '-') {
             if (input_wav) {
-                fprintf(stderr, "Error: one input file at a time (got %s and %s)\n", input_wav, argv[i]);
-                return 1;
+                return error("usage", "one input file at a time (got %s and %s)", input_wav, argv[i]);
             }
             input_wav = argv[i];
         } else {
             int takes_value = i + 1 >= argc;
-            fprintf(stderr, "Error: %s %s (%s -h for help)\n", argv[i],
+            return error("usage", "%s %s (%s -h for help)", argv[i],
                     takes_value ? "needs a value, or is unknown" : "is not an option", argv[0]);
-            return 1;
         }
     }
 
@@ -465,33 +496,26 @@ int main(int argc, char **argv) {
         return qa_warmup_model(model_dir) == 0 ? 0 : 1;
     }
     if (!input_wav && !use_stdin) {
-        fprintf(stderr, "Error: no audio: give a file (%s <file>) or --stdin (%s -h for help)\n",
+        return error("usage", "no audio: give a file (%s <file>) or --stdin (%s -h for help)",
                 argv[0], argv[0]);
-        return 1;
     }
     if (model_dir && model_spec) {
-        fprintf(stderr, "Error: -d and -m both name the model; give one\n");
-        return 1;
+        return error("usage", "-d and -m both name the model; give one");
     }
     if (enc_window_sec >= 0 && (enc_window_sec < 1.0f || enc_window_sec > 8.0f)) {
-        fprintf(stderr, "Error: --enc-window-sec must be in [1, 8], got %.3f\n", enc_window_sec);
-        return 1;
+        return error("usage", "--enc-window-sec must be in [1, 8], got %.3f", enc_window_sec);
     }
     if (stream_chunk_sec >= 0 && (stream_chunk_sec < 1.0f || stream_chunk_sec > 8.0f)) {
-        fprintf(stderr, "Error: --stream-chunk-sec must be in [1, 8], got %.3f\n", stream_chunk_sec);
-        return 1;
+        return error("usage", "--stream-chunk-sec must be in [1, 8], got %.3f", stream_chunk_sec);
     }
     if (stream_json && !stream_mode) {
-        fprintf(stderr, "Error: --stream-json requires --stream\n");
-        return 1;
+        return error("usage", "--stream-json requires --stream");
     }
     if (stream_max_new_tokens == 0 || stream_max_new_tokens < -1) {
-        fprintf(stderr, "Error: --stream-max-new-tokens must be > 0\n");
-        return 1;
+        return error("usage", "--stream-max-new-tokens must be > 0");
     }
     if (input_wav && use_stdin) {
-        fprintf(stderr, "Error: a file and --stdin are mutually exclusive\n");
-        return 1;
+        return error("usage", "a file and --stdin are mutually exclusive");
     }
 
     qwen_verbose = verbosity;
@@ -502,15 +526,16 @@ int main(int argc, char **argv) {
     int file_n = 0;
     if (input_wav) {
         file_samples = load_audio(input_wav, &file_n);
-        if (!file_samples) return 1;
+        if (!file_samples) return logged_error("bad_audio");
     }
 
     /* -d, else -m / $QUICKASR_MODEL / the default, downloaded on first use */
     char model_path[4096];
     if (!model_dir) {
-        if (find_model(model_spec, verbosity >= 1, model_path, sizeof(model_path)) != 0) {
+        int rc = find_model(model_spec, verbosity >= 1, model_path, sizeof(model_path));
+        if (rc != 0) {
             free(file_samples);
-            return 1;
+            return logged_error(rc == QA_MODEL_UNKNOWN ? "unknown_model" : "download_failed");
         }
         model_dir = model_path;
     }
@@ -520,11 +545,15 @@ int main(int argc, char **argv) {
     qwen_set_threads(n_threads);
 
     /* Load model */
+    qa_log_clear_last();
     qwen_ctx_t *ctx = qa_load(model_dir);
     if (!ctx) {
         fprintf(stderr, "Failed to load model from %s%s\n", model_dir, strcasecmp(qwen_device, "cpu") == 0 ? "" :
                 " (--list-devices lists the devices; --device cpu does without the GPU)");
-        return 1;
+        if (!qa_no_device) return logged_error("load_failed");
+        char message[256];
+        snprintf(message, sizeof(message), "no device named %s", qwen_device);
+        return json_error("no_device", message);
     }
 
     /* Apply segmentation settings */
@@ -552,17 +581,15 @@ int main(int argc, char **argv) {
     if (skip_silence < 0) skip_silence = stream_mode && use_stdin;
     if (skip_silence) ctx->skip_silence = 1;
     if (prompt_text && qwen_set_prompt(ctx, prompt_text) != 0) {
-        fprintf(stderr, "Failed to set --prompt text\n");
         qwen_free(ctx);
-        return 1;
+        return error("failed", "cannot set the --prompt text");
     }
     if (force_language && qwen_set_force_language(ctx, force_language) != 0) {
-        fprintf(stderr, "Unsupported language for --language: %s\n",
-                force_language);
-        fprintf(stderr, "Supported languages: %s\n",
-                ctx->cohere ? cohere_supported_languages_csv() : qwen_supported_languages_csv());
+        const char *supported = ctx->cohere ? cohere_supported_languages_csv() : qwen_supported_languages_csv();
+        int rc = error("unsupported_language", "unsupported language for --language: %s; supported: %s",
+                       force_language, supported);
         qwen_free(ctx);
-        return 1;
+        return rc;
     }
 
     /* Stream tokens to stdout only in non-silent mode.
@@ -576,18 +603,20 @@ int main(int argc, char **argv) {
 
     /* Transcribe */
     char *text = NULL;
+    int no_audio = 0;
+    qwen_live_audio_t *live = NULL;
+    qa_log_clear_last();
     if (stream_mode && use_stdin) {
         /* Live incremental streaming from stdin */
-        qwen_live_audio_t *live = live_stdin_start();
-        if (live) {
-            text = qwen_transcribe_stream_live(ctx, live);
-            live_stdin_free(live);
-        }
+        live = live_stdin_start();
+        no_audio = !live;
+        if (live) text = qwen_transcribe_stream_live(ctx, live);
     } else if (stream_mode) {
         /* File-based streaming: load audio fully, then stream-transcribe */
         text = qwen_transcribe_stream(ctx, file_samples, file_n);
     } else if (use_stdin) {
         file_samples = read_stdin_audio(&file_n);
+        no_audio = !file_samples;
         if (file_samples) text = qwen_transcribe_audio(ctx, file_samples, file_n);
     } else {
         text = qwen_transcribe_audio(ctx, file_samples, file_n);
@@ -595,19 +624,27 @@ int main(int argc, char **argv) {
     free(file_samples);
     file_samples = NULL;
 
-    if (text) {
-        if (stream_json) { /* everything was already reported line by line */ }
-        else if (emit_tokens) {
-            printf("\n");
-            fflush(stdout);   /* before the summary on stderr */
-        }
-        else printf("%s\n", text);
-        free(text);
-    } else {
+    if (!text || qa_gpu_failed(ctx)) {
         fprintf(stderr, "Transcription failed\n");
+        if (no_audio) logged_error("bad_audio");
+        else if (qa_gpu_failed(ctx)) json_error("gpu_failed", "GPU computation failed (out of GPU memory?); use the CPU");
+        else logged_error("failed");
+        fflush(stdout);
+        /* Without waiting for the reader of stdin, which goes on until the other side
+         * closes it: that side waits for text, or for us to exit */
+        if (live) _exit(1);
+        free(text);
         qwen_free(ctx);
         return 1;
     }
+    if (live) live_stdin_free(live);
+    if (stream_json) { /* everything was already reported line by line */ }
+    else if (emit_tokens) {
+        printf("\n");
+        fflush(stdout);   /* before the summary on stderr */
+    }
+    else printf("%s\n", text);
+    free(text);
 
     if (verbosity >= 1) {
         double tokens_per_sec = 0.0;

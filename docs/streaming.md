@@ -43,6 +43,34 @@ These limits activate automatically when the stream is long enough to exceed the
 
 `commit` is text that will not change; append it. `tail` is the model's current guess at what follows, including the rollback tokens that plain mode holds back and everything decoded during the first `unfixed_chunks`; it replaces the previous tail and can be rewritten or withdrawn. Show it for low latency, but split sentences on `commit` only: the tail routinely ends in a period that the next chunk takes back.
 
+### Errors
+
+When quickasr fails with `--stream-json`, the last line on stdout says why, also with
+`--silent`, and the exit status is 1:
+
+```
+{"error":{"code":"gpu_failed","message":"GPU computation failed (out of GPU memory?); use the CPU"}}
+```
+
+Go by `code`; `message` is for people and may change. There may be more codes later.
+
+| `code` | |
+|---|---|
+| `usage` | A wrong option or value |
+| `bad_audio` | The file or stdin could not be read or decoded, or stdin ended without audio |
+| `unknown_model` | `-m` is no model name, directory or `.gguf` file |
+| `download_failed` | The model could not be downloaded, or is not the expected file |
+| `load_failed` | The model could not be loaded |
+| `no_device` | No device has the name given with `--device` |
+| `unsupported_language` | The model does not have the `--language` |
+| `gpu_failed` | A GPU computation failed, usually out of GPU memory: use the CPU or a smaller model |
+| `failed` | Anything else |
+
+quickasr then exits without waiting for the end of stdin. A process that was killed or
+crashed writes no such line, so look at the exit status too.
+
+### Event log
+
 With `--stream-json` (unless `--silent`) the stream also logs to stderr, one line per event, stamped with the position in the input: pause, stall and periodic resets, loop recoveries with their cause and the looping text, a loop broken with the runner-up token, the detected language when it changes, and, live, input waiting to be decoded when decoding falls behind:
 
 ```

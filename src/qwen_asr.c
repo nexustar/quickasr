@@ -28,6 +28,7 @@
 /* Global verbose flag */
 int qwen_verbose = 0;
 const char *qwen_device = NULL;
+int qa_no_device;
 int qwen_monitor = 0;
 
 int qwen_list_devices(FILE *out, int json) {
@@ -296,6 +297,7 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
     if (!ctx) return NULL;
     snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);
     ctx->probe_row = -1;
+    qa_no_device = 0;
 
     /* Open safetensors (multi-shard) */
     if (qwen_verbose >= 1)
@@ -365,6 +367,7 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
         qa_log("qa_load: built without GPU support (make gpu), running on the CPU\n");
     } else if (on_gpu) {
         qa_log("qa_load: built without GPU support (make gpu), no device %s\n", qwen_device);
+        qa_no_device = 1;
         qwen_free(ctx);
         return NULL;
     }
