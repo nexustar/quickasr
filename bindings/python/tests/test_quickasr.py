@@ -91,6 +91,33 @@ class Library(unittest.TestCase):
             self.assertRaises(TypeError, pcm, numpy.zeros(4, "i4"))
             self.assertEqual(numpy.asarray(quickasr.read_wav(JFK)).dtype, "float32")
 
+    def test_log_callback(self):
+        """In a process of its own: it is for the whole process, and stderr is looked at."""
+        code = f"""if True:
+            import sys
+            sys.path[:0] = {sys.path!r}
+            import quickasr
+            def bad():
+                try: quickasr.Model({str(ROOT / "samples")!r})
+                except quickasr.Error as e: return str(e)
+            lines = []
+            quickasr.set_log_callback(lines.append)
+            message = bad()
+            n = len(lines)
+            assert n > 0 and lines[-1] in message, (lines, message)
+            for _ in range(50):
+                quickasr.set_log_callback(lambda line: None)
+                bad()
+            quickasr.set_log_callback(None)
+            bad()                               # n lines on stderr
+            assert len(lines) == n
+            print(n)
+            quickasr.set_log_callback(lines.append)     # still set at the end
+        """
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(r.stderr.splitlines()), int(r.stdout), r.stderr)
+
     def test_download(self):
         """Against a local server that sends part of a file and hangs, then whole ones."""
         started, slow = threading.Event(), True

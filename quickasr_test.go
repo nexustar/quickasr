@@ -64,6 +64,24 @@ func TestLibrary(t *testing.T) {
 	}
 }
 
+func TestLogCallback(t *testing.T) {
+	var lines []string
+	SetLogCallback(func(line string) { lines = append(lines, line) })
+	defer SetLogCallback(nil)
+	_, err := LoadModel("samples", nil)
+	if err == nil || len(lines) == 0 || !strings.Contains(err.Error(), lines[len(lines)-1]) {
+		t.Fatalf("LoadModel: %v, lines %q", err, lines)
+	}
+	n, other := len(lines), 0
+	SetLogCallback(func(string) { other++ })
+	LoadModel("samples", nil)
+	SetLogCallback(nil)
+	LoadModel("samples", nil) // on stderr
+	if len(lines) != n || other != n {
+		t.Errorf("%d lines, then %d to the first callback and %d to the second", n, len(lines)-n, other)
+	}
+}
+
 // Against a local server that sends half a file, then hangs: ctx stops it; then whole files.
 func TestDownload(t *testing.T) {
 	var slow atomic.Bool

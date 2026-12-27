@@ -172,8 +172,14 @@ export interface ModelInfo {
 }
 export function listModels(): ModelInfo[];
 export function version(): string;
-/** 0 errors only (default), 1 info, 2 debug; to stderr. */
+/** What the library reports: 0 errors only (default), 1 info, 2 debug; to stderr, or setLogCallback's function. */
 export function setLogLevel(level: number): void;
+/**
+ * Get the library's messages, a line at a time, instead of having them on stderr; null: stderr
+ * again. For the whole process. A line comes a moment after it was logged, so perhaps after
+ * the call it is about has settled; waiting for lines does not keep the process running.
+ */
+export function setLogCallback(fn: ((line: string) => void) | null): void;
 /** Inference threads for the process; 0 = one per performance core. */
 export function setThreads(n: number): void;
 export function listDevices(): Array<{ name: string; description: string; type: string; [k: string]: unknown }>;

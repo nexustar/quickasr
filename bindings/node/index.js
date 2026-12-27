@@ -249,6 +249,7 @@ exports.findModel = findModel;
 exports.downloadModel = downloadModel;
 exports.version = () => addon().version();
 exports.setLogLevel = (level) => addon().setLogLevel(level);
+exports.setLogCallback = (fn) => addon().setLogCallback(fn);
 exports.setThreads = (n) => addon().setThreads(n);
 exports.listDevices = () => JSON.parse(addon().listDevices());
 exports.listModels = () => JSON.parse(addon().listModels());

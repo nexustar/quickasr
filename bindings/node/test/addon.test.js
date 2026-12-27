@@ -163,6 +163,44 @@ test('a download that is cut off', async (t) => {
   await rejectsWith(q.findModel('cohere-nano'), 'QUICKASR_ERR_NOT_FOUND');
 });
 
+test('log callback', async () => {
+  // In processes of their own: it is for the whole process
+  const run = (code) => {
+    const r = spawnSync(process.execPath, ['-e', `const q = require(${JSON.stringify(path.join(__dirname, '..'))});
+      const bad = () => q.Model.load(${JSON.stringify(__dirname)}).catch((e) => e);
+      const tick = () => new Promise((r) => setTimeout(r, 50));
+      (async () => { ${code} })();`], { encoding: 'utf8', timeout: 30000 });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+  // Lines go to the callback and not to stderr; it may call the library; null: stderr again
+  let r = run(`const lines = [];
+    q.setLogCallback((l) => { lines.push(l); q.setLogLevel(0); });
+    const e = await bad(); await tick();
+    const n = lines.length;
+    q.setLogCallback(null); await bad(); await tick();
+    console.log(JSON.stringify([n, lines.length, e.message.includes(lines[n - 1])]));`);
+  const [n, after, matches] = JSON.parse(r.out);
+  assert.ok(r.code === 0 && n > 0 && after === n && matches, JSON.stringify(r));
+  assert.strictEqual(r.err.trim().split('\n').length, n, r.err);
+  // One function after another, and the process ends with one set
+  r = run(`for (let i = 0; i < 50; i++) { q.setLogCallback(() => {}); bad(); }
+    let last = 0; q.setLogCallback(() => last++); await bad(); await tick(); console.log(last > 0);`);
+  assert.deepStrictEqual(r, { code: 0, out: 'true\n', err: '' });
+  // A worker's ends with the worker
+  r = run(`const { Worker } = require('worker_threads');
+    const w = new Worker(\`const q = require(${JSON.stringify(path.join(__dirname, '..')).replace(/\\/g, '\\\\')});
+      q.setLogCallback((l) => require('worker_threads').parentPort.postMessage(l));
+      q.Model.load('.').catch(() => {}); setTimeout(() => {}, 200);\`, { eval: true });
+    let got = 0; w.on('message', () => got++);
+    await new Promise((r) => w.on('exit', r));
+    await bad(); console.log(got > 0);`);
+  assert.ok(r.code === 0 && r.out === 'true\n' && /qa_load/.test(r.err), JSON.stringify(r));
+  r = run(`process.on('uncaughtException', (e) => { console.log(e.message); process.exit(3); });
+    q.setLogCallback(() => { throw new Error('from the callback'); }); await bad(); await tick();`);
+  assert.deepStrictEqual(r, { code: 3, out: 'from the callback\n', err: '' });
+  assert.throws(() => q.setLogCallback('x'), (e) => e.code === 'QUICKASR_ERR_INVALID');
+});
+
 // Only what has the expected size and hash becomes a model file.
 test('downloaded files are checked', async (t) => {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-'));

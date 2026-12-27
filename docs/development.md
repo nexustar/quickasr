@@ -219,6 +219,8 @@ The Node, Python, Go and Rust APIs are meant to stay alike: loading takes a path
 `findModel` / `downloadModel` turn a name into one, options left out are the C defaults, each
 transcription has its own cancel (`AbortSignal`, `context`, `CancelToken`s, all the C API's flag),
 a stream is pushed, finished and iterated. What several of them need goes into the C API.
+The log callback only differs in when it is called: Node gets its lines later, on the event loop, the
+others from the thread that logs, where it must not call the library.
 
 `scripts/ggml-metal-exit.patch` keeps ggml's Metal device alive at exit: ggml frees it in a
 static destructor, which aborts if a model is still loaded (`tests/sdk_test <dir> <wav> gpu

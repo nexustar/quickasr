@@ -17,6 +17,27 @@ static FARPROC qa_napi_sym(const char *name) {
     return p;
 }
 
+typedef napi_status(NAPI_CDECL *qa_napi_add_env_cleanup_hook_t)(node_api_basic_env env, napi_cleanup_hook fun, void* arg);
+napi_status NAPI_CDECL napi_add_env_cleanup_hook(node_api_basic_env env, napi_cleanup_hook fun, void* arg) {
+    static qa_napi_add_env_cleanup_hook_t fn;
+    if (!fn) fn = (qa_napi_add_env_cleanup_hook_t)(void *)qa_napi_sym("napi_add_env_cleanup_hook");
+    return fn(env, fun, arg);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_call_function_t)(napi_env env, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result);
+napi_status NAPI_CDECL napi_call_function(napi_env env, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result) {
+    static qa_napi_call_function_t fn;
+    if (!fn) fn = (qa_napi_call_function_t)(void *)qa_napi_sym("napi_call_function");
+    return fn(env, recv, func, argc, argv, result);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_call_threadsafe_function_t)(napi_threadsafe_function func, void* data, napi_threadsafe_function_call_mode is_blocking);
+napi_status NAPI_CDECL napi_call_threadsafe_function(napi_threadsafe_function func, void* data, napi_threadsafe_function_call_mode is_blocking) {
+    static qa_napi_call_threadsafe_function_t fn;
+    if (!fn) fn = (qa_napi_call_threadsafe_function_t)(void *)qa_napi_sym("napi_call_threadsafe_function");
+    return fn(func, data, is_blocking);
+}
+
 typedef napi_status(NAPI_CDECL *qa_napi_create_arraybuffer_t)(napi_env env, size_t byte_length, void** data, napi_value* result);
 napi_status NAPI_CDECL napi_create_arraybuffer(napi_env env, size_t byte_length, void** data, napi_value* result) {
     static qa_napi_create_arraybuffer_t fn;
@@ -94,6 +115,13 @@ napi_status NAPI_CDECL napi_create_string_utf8(napi_env env, const char* str, si
     return fn(env, str, length, result);
 }
 
+typedef napi_status(NAPI_CDECL *qa_napi_create_threadsafe_function_t)(napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name, size_t max_queue_size, size_t initial_thread_count, void* thread_finalize_data, napi_finalize thread_finalize_cb, void* context, napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function* result);
+napi_status NAPI_CDECL napi_create_threadsafe_function(napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name, size_t max_queue_size, size_t initial_thread_count, void* thread_finalize_data, napi_finalize thread_finalize_cb, void* context, napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function* result) {
+    static qa_napi_create_threadsafe_function_t fn;
+    if (!fn) fn = (qa_napi_create_threadsafe_function_t)(void *)qa_napi_sym("napi_create_threadsafe_function");
+    return fn(env, func, async_resource, async_resource_name, max_queue_size, initial_thread_count, thread_finalize_data, thread_finalize_cb, context, call_js_cb, result);
+}
+
 typedef napi_status(NAPI_CDECL *qa_napi_create_typedarray_t)(napi_env env, napi_typedarray_type type, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result);
 napi_status NAPI_CDECL napi_create_typedarray(napi_env env, napi_typedarray_type type, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result) {
     static qa_napi_create_typedarray_t fn;
@@ -113,6 +141,13 @@ napi_status NAPI_CDECL napi_delete_reference(node_api_basic_env env, napi_ref re
     static qa_napi_delete_reference_t fn;
     if (!fn) fn = (qa_napi_delete_reference_t)(void *)qa_napi_sym("napi_delete_reference");
     return fn(env, ref);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_fatal_exception_t)(napi_env env, napi_value err);
+napi_status NAPI_CDECL napi_fatal_exception(napi_env env, napi_value err) {
+    static qa_napi_fatal_exception_t fn;
+    if (!fn) fn = (qa_napi_fatal_exception_t)(void *)qa_napi_sym("napi_fatal_exception");
+    return fn(env, err);
 }
 
 typedef napi_status(NAPI_CDECL *qa_napi_get_and_clear_last_exception_t)(napi_env env, napi_value* result);
@@ -148,6 +183,13 @@ napi_status NAPI_CDECL napi_get_typedarray_info(napi_env env, napi_value typedar
     static qa_napi_get_typedarray_info_t fn;
     if (!fn) fn = (qa_napi_get_typedarray_info_t)(void *)qa_napi_sym("napi_get_typedarray_info");
     return fn(env, typedarray, type, length, data, arraybuffer, byte_offset);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_get_undefined_t)(napi_env env, napi_value* result);
+napi_status NAPI_CDECL napi_get_undefined(napi_env env, napi_value* result) {
+    static qa_napi_get_undefined_t fn;
+    if (!fn) fn = (qa_napi_get_undefined_t)(void *)qa_napi_sym("napi_get_undefined");
+    return fn(env, result);
 }
 
 typedef napi_status(NAPI_CDECL *qa_napi_get_value_bool_t)(napi_env env, napi_value value, bool* result);
@@ -220,6 +262,20 @@ napi_status NAPI_CDECL napi_reject_deferred(napi_env env, napi_deferred deferred
     return fn(env, deferred, rejection);
 }
 
+typedef napi_status(NAPI_CDECL *qa_napi_release_threadsafe_function_t)(napi_threadsafe_function func, napi_threadsafe_function_release_mode mode);
+napi_status NAPI_CDECL napi_release_threadsafe_function(napi_threadsafe_function func, napi_threadsafe_function_release_mode mode) {
+    static qa_napi_release_threadsafe_function_t fn;
+    if (!fn) fn = (qa_napi_release_threadsafe_function_t)(void *)qa_napi_sym("napi_release_threadsafe_function");
+    return fn(func, mode);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_remove_env_cleanup_hook_t)(node_api_basic_env env, napi_cleanup_hook fun, void* arg);
+napi_status NAPI_CDECL napi_remove_env_cleanup_hook(node_api_basic_env env, napi_cleanup_hook fun, void* arg) {
+    static qa_napi_remove_env_cleanup_hook_t fn;
+    if (!fn) fn = (qa_napi_remove_env_cleanup_hook_t)(void *)qa_napi_sym("napi_remove_env_cleanup_hook");
+    return fn(env, fun, arg);
+}
+
 typedef napi_status(NAPI_CDECL *qa_napi_resolve_deferred_t)(napi_env env, napi_deferred deferred, napi_value resolution);
 napi_status NAPI_CDECL napi_resolve_deferred(napi_env env, napi_deferred deferred, napi_value resolution) {
     static qa_napi_resolve_deferred_t fn;
@@ -260,6 +316,13 @@ napi_status NAPI_CDECL napi_typeof(napi_env env, napi_value value, napi_valuetyp
     static qa_napi_typeof_t fn;
     if (!fn) fn = (qa_napi_typeof_t)(void *)qa_napi_sym("napi_typeof");
     return fn(env, value, result);
+}
+
+typedef napi_status(NAPI_CDECL *qa_napi_unref_threadsafe_function_t)(node_api_basic_env env, napi_threadsafe_function func);
+napi_status NAPI_CDECL napi_unref_threadsafe_function(node_api_basic_env env, napi_threadsafe_function func) {
+    static qa_napi_unref_threadsafe_function_t fn;
+    if (!fn) fn = (qa_napi_unref_threadsafe_function_t)(void *)qa_napi_sym("napi_unref_threadsafe_function");
+    return fn(env, func);
 }
 
 #endif

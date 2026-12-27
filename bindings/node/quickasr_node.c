@@ -4,7 +4,8 @@
  *
  * Calls that block (loading, transcribing, waiting for a stream update) run
  * as async work on libuv's thread pool and settle a promise. Stream updates
- * are pulled with quickasr_stream_next, so no callback crosses threads.
+ * are pulled with quickasr_stream_next; only log lines (setLogCallback) come
+ * from other threads, through a thread-safe function.
  * On Windows the napi_* functions come from the host process at run time
  * (quickasr_node_win.c): one build loads in node.exe and electron.exe.
  *
@@ -203,6 +204,86 @@ static napi_value js_set_log_level(napi_env env, napi_callback_info info) {
     NAPI_OK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
     if (argc > 0) NAPI_OK(env, napi_get_value_int32(env, argv[0], &level));
     quickasr_set_log_level(level);
+    return NULL;
+}
+
+/* setLogCallback(fn or null). The library logs from any thread, holding a lock: a
+ * line is queued for the JS thread of the environment that set the callback. */
+typedef struct {
+    napi_threadsafe_function fn;
+} logger_t;
+
+/* The callback is the process's, but each worker thread of Node loads this addon */
+static logger_t *g_logger;
+static char g_logger_lock;
+
+static void on_log(const char *line, void *userdata) {
+    char *s = strdup(line);
+    if (s && napi_call_threadsafe_function(((logger_t *)userdata)->fn, s, napi_tsfn_nonblocking) != napi_ok) free(s);
+}
+
+static void log_deliver(napi_env env, napi_value fn, void *context, void *data) {
+    (void)context;
+    napi_value undefined, line, err;
+    bool thrown = false;
+    if (env && napi_get_undefined(env, &undefined) == napi_ok &&
+        napi_create_string_utf8(env, (char *)data, NAPI_AUTO_LENGTH, &line) == napi_ok) {
+        napi_call_function(env, undefined, fn, 1, &line, NULL);
+        /* An exception in the callback: uncaughtException, as in any event handler */
+        if (napi_is_exception_pending(env, &thrown) == napi_ok && thrown &&
+            napi_get_and_clear_last_exception(env, &err) == napi_ok)
+            napi_fatal_exception(env, err);
+    }
+    free(data);
+}
+
+/* Make l (or NULL: stderr) the library's, if `only` (or NULL: anything) is now. */
+static void logger_swap(logger_t *l, logger_t *only) {
+    while (__atomic_test_and_set(&g_logger_lock, __ATOMIC_ACQUIRE)) {}
+    logger_t *old = g_logger;
+    if (!only || old == only) {
+        /* Once this returns, no thread is in on_log with the old one */
+        quickasr_set_log_callback(l ? on_log : NULL, l);
+        g_logger = l;
+        if (old) napi_release_threadsafe_function(old->fn, napi_tsfn_release);
+    }
+    __atomic_clear(&g_logger_lock, __ATOMIC_RELEASE);
+}
+
+/* The environment ends (before its thread-safe functions do) */
+static void logger_cleanup(void *arg) {
+    logger_swap(NULL, (logger_t *)arg);
+}
+
+static void logger_finalize(napi_env env, void *data, void *hint) {
+    (void)hint;
+    napi_remove_env_cleanup_hook(env, logger_cleanup, data);
+    free(data);
+}
+
+static napi_value js_set_log_callback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1], name;
+    napi_valuetype t = napi_undefined;
+    NAPI_OK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    if (argc > 0) NAPI_OK(env, napi_typeof(env, argv[0], &t));
+    if (t == napi_undefined || t == napi_null) {
+        logger_swap(NULL, NULL);
+        return NULL;
+    }
+    if (t != napi_function) return throw_status(env, QUICKASR_ERR_INVALID, "setLogCallback(function or null)");
+    NAPI_OK(env, napi_create_string_utf8(env, "quickasr.log", NAPI_AUTO_LENGTH, &name));
+    logger_t *l = (logger_t *)calloc(1, sizeof(logger_t));
+    if (!l) return throw_status(env, QUICKASR_ERR_NOMEM, "out of memory");
+    if (napi_create_threadsafe_function(env, argv[0], NULL, name, 0, 1, l, logger_finalize, NULL,
+                                        log_deliver, &l->fn) != napi_ok) {
+        free(l);
+        return throw_status(env, QUICKASR_ERR_FAILED, "cannot set the log callback");
+    }
+    napi_unref_threadsafe_function(env, l->fn);   /* waiting for messages keeps no process alive */
+    /* After the function's own hook, so that it runs before it */
+    napi_add_env_cleanup_hook(env, logger_cleanup, l);
+    logger_swap(l, NULL);
     return NULL;
 }
 
@@ -914,6 +995,7 @@ NAPI_MODULE_INIT() {
     } fns[] = {
         {"version", js_version},
         {"setLogLevel", js_set_log_level},
+        {"setLogCallback", js_set_log_callback},
         {"setThreads", js_set_threads},
         {"listDevices", js_list_devices},
         {"listModels", js_list_models},

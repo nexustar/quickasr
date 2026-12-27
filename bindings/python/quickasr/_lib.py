@@ -59,6 +59,7 @@ def take_string(p: c_void_p) -> str:
 
 
 PROGRESS_FN = ctypes.CFUNCTYPE(None, c_uint64, c_uint64, c_void_p)
+LOG_FN = ctypes.CFUNCTYPE(None, c_char_p, c_void_p)
 
 
 class FindParams(ctypes.Structure):
@@ -140,6 +141,7 @@ _DECLARATIONS = {
     "quickasr_status_name": (c_char_p, [c_int]),
     "quickasr_free": (None, [c_void_p]),
     "quickasr_set_log_level": (None, [c_int]),
+    "quickasr_set_log_callback": (None, [LOG_FN, c_void_p]),
     "quickasr_set_threads": (c_int, [c_int]),
     "quickasr_list_devices": (c_int, [_out]),
     "quickasr_read_wav": (c_int, [c_char_p, _out, POINTER(c_size_t)]),

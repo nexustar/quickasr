@@ -132,9 +132,40 @@ pub fn version() -> String {
     cstr(unsafe { sys::quickasr_version() })
 }
 
-/// What the library reports on stderr: 0 errors (default), 1 info, 2 debug.
+/// What the library reports: 0 errors only (default), 1 info, 2 debug; to stderr, or
+/// [`set_log_callback`]'s function.
 pub fn set_log_level(level: i32) {
     unsafe { sys::quickasr_set_log_level(level) }
+}
+
+/// What [`set_log_callback`] takes.
+pub type LogCallback = Box<dyn FnMut(&str) + Send>;
+
+/// The callback the C library has, from `Box::into_raw`; null: none.
+struct LogPtr(*mut LogCallback);
+unsafe impl Send for LogPtr {}
+
+static LOG: Mutex<LogPtr> = Mutex::new(LogPtr(ptr::null_mut()));
+
+unsafe extern "C" fn on_log(line: *const c_char, userdata: *mut c_void) {
+    (*userdata.cast::<LogCallback>())(&CStr::from_ptr(line).to_string_lossy())
+}
+
+/// Get the library's messages, a line at a time, instead of having them on stderr; `None`:
+/// stderr again. For the whole process. Calls come from the library's threads too, never
+/// two at once; the callback must not panic or call this crate, and the library waits for it.
+pub fn set_log_callback(callback: Option<LogCallback>) {
+    let new = callback.map_or(ptr::null_mut(), |f| Box::into_raw(Box::new(f)));
+    let old = {
+        let mut current = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let f: sys::quickasr_log_fn = if new.is_null() { None } else { Some(on_log) };
+        // Returns when no thread is in the old one
+        unsafe { sys::quickasr_set_log_callback(f, new.cast()) };
+        std::mem::replace(&mut *current, LogPtr(new))
+    };
+    if !old.0.is_null() {
+        drop(unsafe { Box::from_raw(old.0) });
+    }
 }
 
 /// Inference threads of the process; 0: one per performance core.

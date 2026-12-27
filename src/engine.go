@@ -18,6 +18,7 @@ package engine
 #include <stdlib.h>
 #include "quickasr.h"
 extern void quickasrGoProgress(uint64_t done, uint64_t total, void *userdata);
+extern void quickasrGoLog(char *line, void *userdata);
 */
 import "C"
 
@@ -94,8 +95,37 @@ func cstring(s string) *C.char {
 // Version of the C library ("dev" for a source build).
 func Version() string { return C.GoString(C.quickasr_version()) }
 
-// SetLogLevel sets what the library reports on stderr: 0 errors (default), 1 info, 2 debug.
+// SetLogLevel sets what the library reports: 0 errors only (default), 1 info, 2 debug; to
+// stderr, or SetLogCallback's function.
 func SetLogLevel(level int) { C.quickasr_set_log_level(C.int(level)) }
+
+var (
+	logMu sync.Mutex // held to change the callback
+	logFn atomic.Pointer[func(line string)]
+)
+
+//export quickasrGoLog
+func quickasrGoLog(line *C.char, _ unsafe.Pointer) {
+	if fn := logFn.Load(); fn != nil {
+		(*fn)(C.GoString(line))
+	}
+}
+
+// SetLogCallback gives the library's messages to fn, a line at a time, instead of writing
+// them to stderr; nil: stderr again. For the whole process. Calls come from the library's
+// threads too, never two at once; fn must not call this package, and the library waits for it.
+func SetLogCallback(fn func(line string)) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	// The C call returns when no thread is in the callback: the old fn is not called after it
+	if fn == nil {
+		C.quickasr_set_log_callback(nil, nil)
+		logFn.Store(nil)
+		return
+	}
+	logFn.Store(&fn)
+	C.quickasr_set_log_callback(C.quickasr_log_fn(C.quickasrGoLog), nil)
+}
 
 // SetThreads sets the inference threads of the process; 0: one per performance core.
 func SetThreads(n int) error {

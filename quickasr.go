@@ -113,8 +113,14 @@ func Devices() ([]Device, error) { return engine.Devices() }
 // SetThreads sets the inference threads of the process; 0: one per performance core.
 func SetThreads(n int) error { return engine.SetThreads(n) }
 
-// SetLogLevel sets what the library reports on stderr: 0 errors (default), 1 info, 2 debug.
+// SetLogLevel sets what the library reports: 0 errors only (default), 1 info, 2 debug; to
+// stderr, or SetLogCallback's function.
 func SetLogLevel(level int) { engine.SetLogLevel(level) }
+
+// SetLogCallback gives the library's messages to fn, a line at a time, instead of writing
+// them to stderr; nil: stderr again. For the whole process. Calls come from the library's
+// threads too, never two at once; fn must not call this package, and the library waits for it.
+func SetLogCallback(fn func(line string)) { engine.SetLogCallback(fn) }
 
 // Version of the C library ("dev" for a source build).
 func Version() string { return engine.Version() }

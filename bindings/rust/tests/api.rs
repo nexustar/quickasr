@@ -32,6 +32,32 @@ fn library() {
     assert_eq!(Model::load("no/such/dir", &ModelOptions::default()).err().unwrap().status, Status::Invalid);
 }
 
+// Other tests may log meanwhile: look only for the lines of this one's failures (not of
+// Model::load, which would make with_model's calls Busy).
+#[test]
+fn log_callback() {
+    use std::sync::{Arc, Mutex};
+    let bad = || quickasr::read_wav("no/such/log.wav").unwrap_err();
+    let mine = |lines: &Mutex<Vec<String>>| lines.lock().unwrap().iter().filter(|l| l.contains("no/such/log.wav")).count();
+    let collect = || {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let to = lines.clone();
+        quickasr::set_log_callback(Some(Box::new(move |l| to.lock().unwrap().push(l.to_string()))));
+        lines
+    };
+    let first = collect();
+    let err = bad();
+    let n = mine(&first);
+    assert!(n > 0 && first.lock().unwrap().iter().any(|l| err.message.contains(l.as_str())), "{err}: {first:?}");
+    let second = collect();
+    assert_eq!(Arc::strong_count(&first), 1); // the closure is dropped
+    bad();
+    quickasr::set_log_callback(None);
+    assert_eq!(Arc::strong_count(&second), 1);
+    bad(); // on stderr
+    assert_eq!((mine(&first), mine(&second)), (n, n));
+}
+
 // The only test that touches the environment, and no other reads it.
 #[test]
 fn find_and_download() {

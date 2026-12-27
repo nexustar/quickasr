@@ -100,6 +100,9 @@ while ((await stream.next()) !== null) {}        // or let the for await loop th
 stream.close();
 ```
 
+The library reports to stderr: errors, and more with `setLogLevel(1)`.
+`setLogCallback((line) => …)` gets these messages instead.
+
 Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
 
 Programs that run the binary themselves (rather than through the `quickasr`

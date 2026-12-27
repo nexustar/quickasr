@@ -17,6 +17,7 @@ stream runs at a time per process; another raises BusyError.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import math
@@ -37,7 +38,7 @@ __all__ = [
     "BusyError", "CancelToken", "CancelledError", "Device", "Error", "Model", "ModelInfo",
     "NotFoundError", "Stats", "Stream", "Update", "decode_wav", "devices", "download_model",
     "find_model", "models", "read_wav",
-    "set_log_level", "set_threads", "version",
+    "set_log_callback", "set_log_level", "set_threads", "version",
 ]
 
 _T = TypeVar("_T")
@@ -88,8 +89,33 @@ def version() -> str:
 
 
 def set_log_level(level: int) -> None:
-    """What the library reports on stderr: 0 errors (default), 1 info, 2 debug."""
+    """What the library reports: 0 errors only (default), 1 info, 2 debug; to stderr, or
+    set_log_callback's function."""
     lib.quickasr_set_log_level(level)
+
+
+_log_lock = threading.Lock()
+_log_callback = _lib.LOG_FN()  # the one set, kept alive
+
+
+def set_log_callback(fn: Optional[Callable[[str], object]]) -> None:
+    """Get the library's messages, a line at a time, instead of having them on stderr; None:
+    stderr again. For the whole process. Calls come from the library's threads too, never two
+    at once; fn must not call this package, and the library waits for it."""
+    global _log_callback
+
+    def on_line(line: bytes, _: object) -> None:
+        assert fn is not None
+        fn(line.decode("utf-8", "replace"))
+
+    callback = _lib.LOG_FN(on_line) if fn is not None else _lib.LOG_FN()
+    with _log_lock:
+        lib.quickasr_set_log_callback(callback, None)  # returns when no thread is in the old one
+        _log_callback = callback
+
+
+# A thread still decoding must not log into an interpreter that is gone
+atexit.register(set_log_callback, None)
 
 
 def set_threads(n: int) -> None:
