@@ -1,7 +1,7 @@
 {
   "name": "quickasr",
   "version": "0.0.0",
-  "description": "Low-latency speech-to-text runtime for consumer hardware, running Qwen3-ASR (prebuilt CLI and Node library)",
+  "description": "Low-latency speech-to-text runtime for consumer hardware, running Qwen3-ASR and Cohere Transcribe 2 (prebuilt CLI and Node library)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -9,7 +9,7 @@
     "directory": "bindings/node"
   },
   "homepage": "https://github.com/nexustar/quickasr",
-  "keywords": ["asr", "streaming", "speech-to-text", "qwen", "qwen3-asr", "transcription"],
+  "keywords": ["asr", "streaming", "speech-to-text", "qwen", "qwen3-asr", "cohere-transcribe", "transcription"],
   "main": "index.js",
   "types": "index.d.ts",
   "bin": {

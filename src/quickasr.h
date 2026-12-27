@@ -12,8 +12,8 @@
  *
  * Threads
  *   One inference (an offline transcription or a stream, of any model)
- *   runs at a time per process; a call that would start a second one
- *   fails with QUICKASR_ERR_BUSY. The functions of one stream may be
+ *   runs at a time per process; a call that would start a second one,
+ *   or load a model meanwhile, fails with QUICKASR_ERR_BUSY. The functions of one stream may be
  *   called from different threads (push from an audio thread, next from
  *   a reader thread), all but quickasr_stream_free.
  *
@@ -288,7 +288,9 @@ QUICKASR_API int quickasr_stream_push_s16(quickasr_stream *stream, const int16_t
 QUICKASR_API int quickasr_stream_finish(quickasr_stream *stream);
 
 /* Stop after the step in progress; text not committed yet is dropped, and
- * next() then returns QUICKASR_END. Returns at once. */
+ * next() then returns QUICKASR_END. Returns at once: the stream is over,
+ * and another inference can start, once next() returned QUICKASR_END or
+ * the stream is freed. */
 QUICKASR_API int quickasr_stream_cancel(quickasr_stream *stream);
 
 /* Next update. timeout_ms: -1 waits for one, 0 polls. Returns QUICKASR_OK

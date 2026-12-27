@@ -194,7 +194,8 @@ In all of them:
   Rust build the CPU one from source. For the GPU in Go and Rust,
   `make gpu-lib && make install` here, then `-tags quickasr_system` or the crate's
   `system` feature links that library (found with `pkg-config`).
-- **One at a time**: one transcription or stream runs at a time per process.
+- **One at a time**: one transcription or stream runs at a time per process, and no model
+  loads meanwhile.
 
 C: [docs/c-api.md](docs/c-api.md).
 

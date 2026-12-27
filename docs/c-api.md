@@ -169,8 +169,10 @@ needs to be freed first.
 
 - **One inference at a time per process.** The runtime's thread pool and scratch
   buffers are process-wide, so a transcription or stream started while another runs
-  (on any model) fails with `QUICKASR_ERR_BUSY`. A stream holds the process until
-  it ends (finish and the last update, or cancel). Load models while idle too.
+  (on any model) fails with `QUICKASR_ERR_BUSY`, and so does loading a model. A stream
+  holds the process until `quickasr_stream_next` returns `QUICKASR_END` or
+  `QUICKASR_ERR_FAILED`, or until it is freed. `finish` and `cancel` only ask it to end:
+  the next one can start after that, not right after them.
 - **Threads.** All functions on one stream may be called from different threads,
   except `quickasr_stream_free`; `next` has one reader at a time.
   `quickasr_transcribe` blocks; bindings call it off their main thread.

@@ -2,7 +2,7 @@
 
 Prebuilt CLI and Node library of [quickasr](https://github.com/nexustar/quickasr), a
 low-latency speech-to-text runtime for consumer hardware, running the
-Qwen3-ASR (0.6B / 1.7B) models.
+Qwen3-ASR (0.6B / 1.7B) and Cohere Transcribe 2 (Nano / 2B) models.
 
 ## Install
 
@@ -77,14 +77,30 @@ model.close();
 
 Decoding runs on its own threads; `push()` never blocks. It takes samples only: skip the
 header of a WAV. `stream.next(timeoutMs)` rejects with `QUICKASR_TIMEOUT` when no update
-comes in time. One transcription or
-stream runs at a time per process (another rejects with `code`
-`QUICKASR_ERR_BUSY`). A `signal` stops one transcription or download, `stream.cancel()` a
+comes in time. A `signal` stops one transcription or download, `stream.cancel()` a
 stream, `model.cancel()` whatever runs on the model. `findModel(name)` only looks in the
 cache (`QUICKASR_ERR_NOT_FOUND`); `listModels()` gives the names, sizes and what is
 downloaded, and `downloadModel(name, { onProgress: (done, total) => … })` reports how far
 it is. Audio other than WAV is for you to decode: the library takes samples (only the CLI
-reads other formats). Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
+reads other formats).
+
+One transcription or stream runs at a time per process, whatever the model: until it is
+over, another one fails with `code` `QUICKASR_ERR_BUSY`, and so does `Model.load()`, of any
+model. Load the models first, or wait.
+
+`stream.close()` on a stream that is still decoding waits for the step in progress, and
+blocks the event loop meanwhile (up to 0.2 s on an M1 Pro's CPU, more on slower machines);
+so does `model.close()` with a stream running. (Leaving a `for await` early closes the
+stream without blocking.) Where that matters, as in a server, cancel the stream and read it to its end first; `close()` then
+returns at once:
+
+```js
+stream.cancel();                                 // text not committed yet is dropped; finish() keeps it
+while ((await stream.next()) !== null) {}        // or let the for await loop that reads it end
+stream.close();
+```
+
+Errors carry `code` and `status` from the C API ([docs/c-api.md](https://github.com/nexustar/quickasr/blob/main/docs/c-api.md)).
 
 Programs that run the binary themselves (rather than through the `quickasr`
 launcher) can get its path:

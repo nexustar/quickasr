@@ -269,6 +269,7 @@ test('model', needModel, async (t) => {
     await rejectsWith(s.next(0.5), 'QUICKASR_TIMEOUT');
     await rejectsWith(model.transcribe(audio), 'QUICKASR_ERR_BUSY');
     assert.throws(() => model.stream(), (e) => e.code === 'QUICKASR_ERR_BUSY');
+    await rejectsWith(q.Model.load(MODEL), 'QUICKASR_ERR_BUSY');
     s.finish();
     while ((await s.next()) !== null) {}
     s.close();
@@ -306,7 +307,9 @@ test('model', needModel, async (t) => {
     s.cancel();
     while ((await s.next()) !== null) {}
     assert.strictEqual(s.text, null);
-    s.close();
+    const t0 = performance.now();
+    s.close(); // over: nothing to wait for
+    assert.ok(performance.now() - t0 < 20);
 
     const s2 = model.stream();
     const waiting = s2.next();
@@ -323,6 +326,20 @@ test('model', needModel, async (t) => {
       break;
     }
     assert.throws(() => s.push(audio), (e) => e.code === 'QUICKASR_ERR_STATE');
+    // Left while it decodes: over by the end of the loop, so the next one can start
+    const s2 = model.stream();
+    s2.push(audio);
+    for await (const u of s2) {
+      s2.push(audio);
+      await new Promise((r) => setTimeout(r, 50));
+      break;
+    }
+    const s3 = model.stream();
+    s3.push(audio);
+    for await (const u of s3) {
+      s3.close();
+      break;
+    }
   });
 
   await t.test('closed model', async () => {

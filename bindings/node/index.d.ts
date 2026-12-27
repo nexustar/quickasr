@@ -85,11 +85,14 @@ export interface Stats {
 }
 
 /**
- * A loaded model. One transcription or stream runs at a time per process;
- * another rejects with code QUICKASR_ERR_BUSY.
+ * A loaded model. One transcription or stream runs at a time per process; until it is
+ * over, another one and Model.load() fail with code QUICKASR_ERR_BUSY.
  */
 export class Model {
-  /** Load a model directory or .gguf file; downloadModel() gives a named model's. */
+  /**
+   * Load a model directory or .gguf file; downloadModel() gives a named model's. Rejects with
+   * code QUICKASR_ERR_BUSY while a transcription or stream runs, on any model.
+   */
   static load(path: string, options?: ModelOptions): Promise<Model>;
   readonly name: string;
   /** "cpu" or "gpu": where it actually runs. */
@@ -103,7 +106,10 @@ export class Model {
   /** Stop its transcriptions (they reject with QUICKASR_ERR_CANCELLED) and its stream. */
   cancel(): void;
   stats(): Stats;
-  /** Free it, cancelling what runs. Also Symbol.dispose, where there is one. */
+  /**
+   * Free it, cancelling what runs; with a stream running it blocks as Stream.close() does.
+   * Also Symbol.dispose, where there is one.
+   */
   close(): void;
 }
 
@@ -124,6 +130,10 @@ export class Stream implements AsyncIterable<StreamUpdate> {
   next(timeoutMs?: number): Promise<StreamUpdate | null>;
   /** All committed text once the stream is over; null before and after a cancel. */
   readonly text: string | null;
+  /**
+   * Free it. While it is decoding this blocks the event loop until the step in progress is
+   * over; to avoid that, cancel() (or finish()) and call next() until it gives null first.
+   */
   close(): void;
   [Symbol.asyncIterator](): AsyncIterator<StreamUpdate>;
 }

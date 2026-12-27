@@ -221,7 +221,15 @@ class Stream {
         const u = await this.next();
         return u ? { value: u, done: false } : { value: undefined, done: true };
       },
+      // The loop was left early. close() would block until the step in progress is over:
+      // wait for that here instead.
       return: async () => {
+        try {
+          this.cancel();
+          while ((await this.next()) !== null) {}
+        } catch {
+          // closed in the loop, failed, or a next() is waiting: close() does not block then
+        }
         this.close();
         return { value: undefined, done: true };
       },
