@@ -11,7 +11,7 @@ LDFLAGS = -lm -lpthread
 UNAME_S := $(shell uname -s)
 
 # Source files
-SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c quickasr_resample.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c)
+SRCS = $(addprefix src/,qwen_asr.c quickasr_kernels.c quickasr_kernels_generic.c quickasr_kernels_neon.c quickasr_kernels_avx.c quickasr_audio.c quickasr_resample.c qwen_encoder.c qwen_decoder.c qwen_tokenizer.c quickasr_safetensors.c qwen_ggml.c cohere_asr.c cohere_ggml.c quickasr_gguf.c quickasr_log.c quickasr_fs.c quickasr_proc.c quickasr_models.c quickasr_sha256.c)
 HDRS = $(wildcard src/*.h cli/*.h cli/vendor/*.h)
 OBJS = $(SRCS:.c=.o)
 CLI_OBJS = cli/main.o cli/audio.o cli/decode.o

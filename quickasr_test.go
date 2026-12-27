@@ -83,6 +83,8 @@ func TestDownload(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("QUICKASR_CACHE", filepath.Join(t.TempDir(), "测试"))
 	t.Setenv("HF_ENDPOINT", srv.URL)
+	// The size and SHA-256 of what the server sends for every file
+	t.Setenv("QUICKASR_TEST_FILE", "10:84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { <-started; cancel() }()
 	if _, err := DownloadModel(ctx, "qwen-0.6b", nil); !errors.Is(err, context.Canceled) {

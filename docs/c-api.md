@@ -74,6 +74,8 @@ first, with `curl`, which blocks for minutes. Setting `*params.cancel` from anot
 thread stops that, and the next call resumes it. `params.progress` is called with the
 bytes so far and in all, a few times a second, on the calling thread.
 `quickasr_list_models(&json)` lists the names, with sizes, paths and what is downloaded.
+A download is checked against the SHA-256 of the file this version expects
+([usage.md](usage.md#models-and-input)); one that differs is `QUICKASR_ERR_IO`.
 
 Nothing else downloads: `quickasr_model_load` takes a path, of a model directory or a
 `.gguf` file (its mmproj file is the one beside it, or `params.mmproj`).

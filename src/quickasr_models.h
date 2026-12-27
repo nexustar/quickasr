@@ -3,7 +3,9 @@
  *
  * `-m qwen3-asr-1.7b` (short: `qwen`) and the others in quickasr_models.c (Q8_0
  * GGUF from the quickasr Hugging Face org; with -bf16 the original weights) are kept in
- * <cache>/models/ and downloaded with curl on first use. The cache is
+ * <cache>/models/ and downloaded with curl on first use, from a fixed revision
+ * and checked against its sizes and SHA-256 sums; a file there of another size is
+ * downloaded again. The cache is
  * $QUICKASR_CACHE, else $XDG_CACHE_HOME/quickasr or ~/.cache/quickasr
  * (Windows: %LOCALAPPDATA%\quickasr); $HF_ENDPOINT picks a Hugging Face
  * mirror.

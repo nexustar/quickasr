@@ -106,6 +106,11 @@ python llama.cpp/convert_hf_to_gguf.py <src> --mmproj --outtype q8_0 --outfile <
 A model card should name the source model and its revision, state that the weights were
 modified, and keep its license.
 
+`src/quickasr_models.c` names the revision (commit) of each repository that `-m` downloads,
+and the size and SHA-256 of its files. After an upload, update them there: released versions
+keep downloading the revision they name. So never squash or rewrite the history of a
+published repository, which would break their downloads.
+
 ## Regression Tests
 
 The repository includes `tests/asr_regression.py`, a stdlib-only regression harness.
@@ -206,6 +211,9 @@ includes `src/`; code in `bindings/rust`) builds them with `cc`. Both take every
 `src/`; its first line, `//go:build !quickasr_system`, leaves it out of a Go build that links an
 installed library instead (Rust: the `system` feature). Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
 test --release`.
+
+The download tests run a local server (`HF_ENDPOINT`) that sends ten bytes for every file;
+`QUICKASR_TEST_FILE=<size>:<sha256>` makes the library expect that of all files.
 
 The Node, Python, Go and Rust APIs are meant to stay alike: loading takes a path and
 `findModel` / `downloadModel` turn a name into one, options left out are the C defaults, each

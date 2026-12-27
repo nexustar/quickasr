@@ -20,6 +20,11 @@ const needModel = { skip: !MODEL && 'QUICKASR_TEST_MODEL is not set' };
 
 const rejectsWith = (promise, code) => assert.rejects(promise, (e) => e.code === code || assert.fail(`${e.code}: ${e.message}`));
 
+// What the local servers below send for every file of a model, and the size and SHA-256
+// the library is told to expect of it.
+const DIGITS = '10:84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882';
+const saveEnv = () => Object.fromEntries(['QUICKASR_CACHE', 'HF_ENDPOINT', 'QUICKASR_TEST_FILE'].map((k) => [k, process.env[k]]));
+
 const toInt16 = (x) => Int16Array.from(x, (v) => Math.max(-32768, Math.min(32767, Math.round(v * 32768))));
 
 // Feed audio in 100 ms pieces of the given type, then collect every update.
@@ -70,7 +75,7 @@ test('load errors', async () => {
 // resume.
 test('find and download a model', async (t) => {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-测试-'));
-  const saved = { QUICKASR_CACHE: process.env.QUICKASR_CACHE, HF_ENDPOINT: process.env.HF_ENDPOINT };
+  const saved = saveEnv();
   let slow = true;
   let started;
   const firstByte = new Promise((r) => (started = r));
@@ -87,6 +92,7 @@ test('find and download a model', async (t) => {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   process.env.QUICKASR_CACHE = cache;
+  process.env.QUICKASR_TEST_FILE = DIGITS;
   process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
   t.after(() => {
     for (const k in saved) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
@@ -124,7 +130,7 @@ test('find and download a model', async (t) => {
 // rest is an error, not a model.
 test('a download that is cut off', async (t) => {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-'));
-  const saved = { QUICKASR_CACHE: process.env.QUICKASR_CACHE, HF_ENDPOINT: process.env.HF_ENDPOINT };
+  const saved = saveEnv();
   const body = Buffer.from('0123456789');
   let cuts = 1; // responses still to cut short
   const server = http.createServer((req, res) => {
@@ -139,6 +145,7 @@ test('a download that is cut off', async (t) => {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   process.env.QUICKASR_CACHE = cache;
+  process.env.QUICKASR_TEST_FILE = DIGITS;
   process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
   t.after(() => {
     for (const k in saved) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
@@ -154,6 +161,57 @@ test('a download that is cut off', async (t) => {
   cuts = Infinity;
   await rejectsWith(q.downloadModel('cohere-nano'), 'QUICKASR_ERR_IO');
   await rejectsWith(q.findModel('cohere-nano'), 'QUICKASR_ERR_NOT_FOUND');
+});
+
+// Only what has the expected size and hash becomes a model file.
+test('downloaded files are checked', async (t) => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'quickasr-'));
+  const saved = saveEnv();
+  let body = '0123456789';
+  const urls = [];
+  const server = http.createServer((req, res) => {
+    const from = Number((/bytes=(\d+)-/.exec(req.headers.range || '') || [0, 0])[1]);
+    urls.push(req.url);
+    res.writeHead(from ? 206 : 200, { 'content-range': `bytes ${from}-${body.length - 1}/${body.length}` });
+    res.end(body.slice(from));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  process.env.QUICKASR_CACHE = cache;
+  process.env.QUICKASR_TEST_FILE = DIGITS;
+  process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    for (const k in saved) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(cache, { recursive: true });
+  });
+  const downloaded = () => q.listModels().find((m) => m.aliases.includes('qwen-0.6b')).downloaded;
+  const contents = (dir) => fs.readdirSync(dir).map((f) => fs.readFileSync(path.join(dir, f), 'latin1'));
+
+  const dir = await q.downloadModel('qwen-0.6b');
+  assert.ok(urls.every((u) => /\/resolve\/[0-9a-f]{40}\//.test(u)), String(urls));
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  // Cut off, as an earlier version could leave it
+  fs.writeFileSync(file, '0123');
+  assert.ok(!downloaded());
+  await rejectsWith(q.findModel('qwen-0.6b'), 'QUICKASR_ERR_NOT_FOUND');
+  await q.downloadModel('qwen-0.6b');
+  assert.ok(downloaded() && contents(dir).every((c) => c === '0123456789'), String(contents(dir)));
+  // A part of something else is not gone on from, and a whole one not fetched again
+  fs.rmSync(file);
+  fs.writeFileSync(`${file}.part`, 'abcd');
+  await q.downloadModel('qwen-0.6b');
+  fs.renameSync(file, `${file}.part`);
+  urls.length = 0;
+  await q.downloadModel('qwen-0.6b');
+  assert.deepStrictEqual(urls, []);
+  assert.ok(contents(dir).every((c) => c === '0123456789'), String(contents(dir)));
+  // The wrong contents, and the wrong size: no model, and nothing left of them
+  for (body of ['012345678x', '<html>', '0123456789 and more']) {
+    fs.rmSync(file, { force: true });
+    await rejectsWith(q.downloadModel('qwen-0.6b'), 'QUICKASR_ERR_IO');
+    assert.ok(!downloaded() && !fs.existsSync(file) && !fs.existsSync(`${file}.part`), body);
+  }
 });
 
 test('model', needModel, async (t) => {

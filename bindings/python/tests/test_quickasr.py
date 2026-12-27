@@ -3,9 +3,11 @@ Without QUICKASR_TEST_MODEL only the model-free tests run. The package is the in
 else this checkout's, with QUICKASR_LIBRARY=<libquickasr>."""
 
 import _thread
+import hashlib
 import http.server
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -110,12 +112,15 @@ class Library(unittest.TestCase):
             def log_message(self, *a):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Not ThreadingHTTPServer: it looks up the host's name, which can take half a minute
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         with tempfile.TemporaryDirectory(prefix="测试-") as cache, mock.patch.dict(
-            os.environ, QUICKASR_CACHE=cache, HF_ENDPOINT=f"http://127.0.0.1:{server.server_port}"
+            os.environ, QUICKASR_CACHE=cache, HF_ENDPOINT=f"http://127.0.0.1:{server.server_address[1]}",
+            QUICKASR_TEST_FILE="10:" + hashlib.sha256(b"0123456789").hexdigest(),
         ):
             self.assertEqual(quickasr.find_model(str(ROOT)), str(ROOT))
             with self.assertRaises(quickasr.Error) as e:

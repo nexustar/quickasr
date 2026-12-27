@@ -35,6 +35,10 @@ Named models are fetched from Hugging Face with `curl` the first time they are u
 `~/.cache/quickasr/models` (`$XDG_CACHE_HOME/quickasr`; Windows:
 `%LOCALAPPDATA%\quickasr`). `quickasr models` lists them and what is downloaded,
 `quickasr download <model>` fetches one ahead of time and prints its directory.
+Each version of quickasr downloads a fixed revision of every model and checks the size and
+SHA-256 of its files. Later only the sizes are looked at: a file in the cache of another
+size (cut off, or put there by hand from another revision) counts as not downloaded and is
+fetched again; use `-d` for such a model.
 `-m` also takes a directory or a `.gguf` file, like `-d`: any Qwen3-ASR or Cohere
 Transcribe 2 download. A model name always means the model in the cache; for a directory
 called the same, write `./qwen3-asr-1.7b` or use `-d`.
