@@ -320,6 +320,12 @@ int qa_gpu_failed(qwen_ctx_t *ctx);
 /* Either of the two: loops stop. */
 int qa_should_stop(qwen_ctx_t *ctx);
 
+/* First guess of a live stream: samples after which it is decoded once ahead of the
+ * first chunk, for its tail only (0: not for this stream). */
+int qa_first_guess_samples(const qwen_ctx_t *ctx);
+/* 1 if those samples are loud enough to decode. */
+int qa_first_guess_audible(const float *samples, int n, int chunk_samples);
+
 /* Set a callback to receive each decoded token as it's generated.
  * Set cb=NULL to disable. The callback is invoked during transcription. */
 void qwen_set_token_callback(qwen_ctx_t *ctx, qwen_token_cb cb, void *userdata);

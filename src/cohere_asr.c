@@ -2625,6 +2625,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
     int eof = live ? 0 : 1, flushed = 0, paused = 0;
     double idle_since = now_ms();
     int64_t idle_seen = -1;
+    int guess = live ? qa_first_guess_samples(ctx) : 0;   /* 0 once it is done */
 
     for (;;) {
         if (qa_should_stop(ctx)) break;
@@ -2633,7 +2634,7 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
             pthread_mutex_lock(&live->mutex);
             for (;;) {
                 int64_t avail = live->sample_offset + live->n_samples;
-                if (avail >= t + chunk || live->eof) break;
+                if (avail >= t + (guess > 0 ? guess : chunk) || live->eof) break;
                 double now = now_ms();
                 if (avail != idle_seen) {
                     idle_seen = avail; idle_since = now;
@@ -2677,6 +2678,22 @@ char *cohere_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samp
             ctx->perf_audio_ms = 1000.0 * (double)(base + have) / QWEN_SAMPLE_RATE;
         }
         int64_t end = base + have;
+        if (guess > 0) {
+            /* First guess: the start of the stream decoded once before the first chunk is
+             * full, for its tail only. The first chunk then starts as if it had not been. */
+            int early = !flush && !eof && end < chunk;
+            guess = 0;
+            if (early) {
+                if (qa_first_guess_audible(buf, (int)end, chunk)) {
+                    double g0 = now_ms();
+                    st_step(&st, buf, (int)end, 0, 0);
+                    st_forget(&st);
+                    st.n_hyp = 0;
+                    busy_ms += now_ms() - g0;
+                }
+                continue;
+            }
+        }
         if (flush == 1 && end <= t) {
             /* idle flush with nothing new to decode: the tail is final */
             st_commit_tail(&st);

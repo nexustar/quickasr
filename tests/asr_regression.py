@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -383,6 +384,45 @@ def run_stream_stdin_regression(
         f"{C_DIM}{fmt_time(elapsed)}{C_RESET}"
     )
     return 0
+
+
+def run_first_guess_regression(samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
+                               extra_args: Sequence[str]) -> int:
+    """A live stream shows a tail from its first second, before the first chunk is full; what
+    it commits is the same as without that guess."""
+    cmd = [str(binary), "--stdin", "--stream", "--stream-json", "--stream-idle-flush-ms", "0",
+           "-d", str(model_dir), *extra_args]
+    data = (samples_root / "jfk.wav").read_bytes()
+    first = 44 + int(1.2 * 32000)
+
+    def commits(guess: bool) -> Tuple[Optional[dict], List[str]]:
+        env = dict(os.environ, QUICKASR_STREAM_NO_FIRST_GUESS="0" if guess else "1")
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env)
+        timer = threading.Timer(timeout_s if not guess else min(timeout_s, 120), p.kill)
+        timer.start()
+        shown = None
+        try:
+            p.stdin.write(data[:first])
+            p.stdin.flush()
+            if guess:   # comes with the rest of the audio not sent yet
+                shown = json.loads(p.stdout.readline() or b"null")
+            p.stdin.write(data[first:])
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        out = [json.loads(line).get("commit") for line in p.stdout]
+        p.wait()
+        timer.cancel()
+        return shown, [c for c in out if c]
+
+    shown, with_guess = commits(True)
+    _, without = commits(False)
+    ok = bool(shown and shown.get("tail") and not shown.get("commit") and without and with_guess == without)
+    print(f"[DONE: {C_GREEN + 'OK' if ok else C_RED + 'FAIL'}{C_RESET}] first-guess | {shown}")
+    if not ok:
+        print(f"  with:    {with_guess}\n  without: {without}")
+    return 0 if ok else 1
 
 
 def run_stream_errors_regression(samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
@@ -1062,6 +1102,13 @@ def main() -> int:
             max_norm_rate=args.max_norm_rate,
             max_exact_rate=args.max_exact_rate,
             show_output=show_output,
+        )
+        failures += run_first_guess_regression(
+            samples_root=samples_root,
+            binary=binary,
+            model_dir=model_dir,
+            timeout_s=args.timeout_s,
+            extra_args=args.arg,
         )
         failures += run_stream_errors_regression(
             samples_root=samples_root,

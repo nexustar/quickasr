@@ -10,6 +10,7 @@
 #include "qwen_asr.h"
 #include "cohere_asr.h"
 #include "quickasr_lang.h"
+#include "quickasr_fs.h"
 #include "quickasr_kernels.h"
 #include "qwen_ggml.h"
 #include "quickasr_safetensors.h"
@@ -731,6 +732,8 @@ static int find_split_point(const float *samples, int n_samples,
 
 /*
  * Transcribe a single audio segment. Returns malloc'd text or NULL.
+ * speech_gate > 0: with a forced language, no text where the stream's speech
+ * gate would skip the step.
  */
 static int stream_tail_repeat_blocks(const int *tokens, int n_tokens, int max_period,
                                      int *out_period);
@@ -738,7 +741,7 @@ static int stream_tail_repeat_blocks(const int *tokens, int n_tokens, int max_pe
 static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
                                 int n_samples, const qwen_tokenizer_t *tokenizer,
                                 const int *past_tokens, int n_past_tokens,
-                                int *out_text_tokens) {
+                                float speech_gate, int *out_text_tokens) {
     const qwen_config_t *cfg = &ctx->config;
     int dim = cfg->dec_hidden;
     double seg_t0 = get_time_ms();
@@ -851,11 +854,22 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
     t0 = get_time_ms();
     ctx->kv_cache_len = 0; /* Reset KV cache for this segment */
     int prefill_len = total_seq - 1; /* prefill all but last */
+    int lang_pos = suffix_off + SUFFIX_BASE_LEN;   /* the forced "language" token */
+    int gating = speech_gate > 0 && ctx->n_force_prompt_tokens > 0 && ctx->none_lang_token >= 0;
+    ctx->probe_row = gating ? lang_pos : -1;
     qwen_decoder_prefill(ctx, input_embeds, prefill_len);
+    ctx->probe_row = -1;
+    int gated = 0;
+    if (gating) {
+        float p_none = 0;
+        int top = -1;
+        gated = qwen_decoder_prefill_row_probs(ctx, lang_pos, &ctx->none_lang_token, 1, &p_none, &top) == 0 &&
+                p_none >= speech_gate;
+    }
 
     /* First token from last prefill position */
     float *last_embed = input_embeds + (size_t)prefill_len * dim;
-    int token = qwen_decoder_forward(ctx, last_embed);
+    int token = gated ? QWEN_TOKEN_IM_END : qwen_decoder_forward(ctx, last_embed);
     free(input_embeds);
 
     double prefill_ms = get_time_ms() - t0;
@@ -1117,7 +1131,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
 
     /* No splitting if segment_sec is 0 or audio fits in one segment */
     if (ctx->segment_sec <= 0 || audio_n_samples <= target_samples + margin_samples) {
-        char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, NULL);
+        char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, 0, NULL);
         free(compacted_samples);
         return text;
     }
@@ -1207,7 +1221,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
 
         int seg_text_tokens = 0;
         char *seg_text = transcribe_segment(ctx, seg_ptr, seg_samples, tokenizer,
-                                            past_tokens, n_past_tokens,
+                                            past_tokens, n_past_tokens, 0,
                                             &seg_text_tokens);
         if (do_boundary_cleanup &&
             use_past_conditioning && n_past_tokens > 0 &&
@@ -1226,7 +1240,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
             /* Guardrail: if conditioned decode collapses or drifts,
              * retry this segment without past-text conditioning. */
             free(seg_text);
-            seg_text = transcribe_segment(ctx, seg_ptr, seg_samples, tokenizer, NULL, 0,
+            seg_text = transcribe_segment(ctx, seg_ptr, seg_samples, tokenizer, NULL, 0, 0,
                                           &seg_text_tokens);
             if (conditioning_collapses >= 2) {
                 use_past_conditioning = 0;
@@ -1496,6 +1510,30 @@ static int stream_reanchor_text_state(qwen_ctx_t *ctx,
     return 0;
 }
 
+/* A chunk quieter than this is silent until the pause test has its history. */
+#define QWEN_STREAM_SILENCE_BASE_RMS 0.002f
+
+/* A second holds two or three words, enough for a usable guess; with a chunk
+ * under 1.5 s it would come hardly any sooner than the first step. */
+#define FIRST_GUESS_SEC 1.0f
+#define FIRST_GUESS_MIN_CHUNK_SEC 1.5f
+
+int qa_first_guess_samples(const qwen_ctx_t *ctx) {
+    const char *off = qa_getenv("QUICKASR_STREAM_NO_FIRST_GUESS");
+    if (off && off[0] != '\0' && strcmp(off, "0") != 0) return 0;
+    /* only a tail shows it */
+    if (!ctx->stream_update_cb || ctx->stream_chunk_sec < FIRST_GUESS_MIN_CHUNK_SEC) return 0;
+    return (int)(FIRST_GUESS_SEC * QWEN_SAMPLE_RATE);
+}
+
+/* Loud enough that the first chunk cannot fail the silence test, even if the
+ * rest of it is silent: that step then replaces the guess. */
+int qa_first_guess_audible(const float *samples, int n, int chunk_samples) {
+    double energy = 0;
+    for (int i = 0; i < n; i++) energy += (double)samples[i] * samples[i];
+    return sqrt(energy / chunk_samples) >= QWEN_STREAM_SILENCE_BASE_RMS;
+}
+
 /* ========================================================================
  * Streaming Transcription (chunked rollback + encoder window cache)
  *
@@ -1701,7 +1739,6 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     /* Stream-mode silence skip: chunks the pause test below finds no speech
      * in skip the encoder/decoder/emit work; until it has enough history,
      * chunks under an absolute RMS. */
-    #define QWEN_STREAM_SILENCE_BASE_RMS 0.002f
     #define QWEN_STREAM_MAX_SILENCE_SKIPS 60
     /* Pause test for the flush and the pause reset. The chunk test above
      * calls the quieter part of continuous speech silent; this one compares
@@ -1973,12 +2010,14 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     /* The periodic trim counts from the last reset of any kind. */
     int last_trim_chunk = -1;
 
+    int guess_samples = live ? qa_first_guess_samples(ctx) : 0;   /* 0 once it is done */
+
     while (audio_cursor < audio_n_samples || (live && !live_eof)) {
         if (qa_should_stop(ctx)) break;
         int is_flush = 0;
         /* Live mode: wait until we have enough data for the next chunk. */
         if (live) {
-            int64_t want = audio_cursor + chunk_samples;
+            int64_t want = audio_cursor + (guess_samples > 0 ? guess_samples : chunk_samples);
             pthread_mutex_lock(&live->mutex);
             while (live->sample_offset + live->n_samples < want && !live->eof) {
                 /* Idle flush: a live source that stops sending (a speaker
@@ -2126,6 +2165,34 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             audio_samples = local_samples;
             audio_n_samples = local_base_sample + local_n_samples;
             ctx->perf_audio_ms = 1000.0 * (double)audio_n_samples / (double)QWEN_SAMPLE_RATE;
+
+            /* First guess: the start of the stream decoded once before the first
+             * chunk is full, and shown as the tail. The stream itself does not
+             * move: the first chunk starts from the same state as without it. */
+            if (guess_samples > 0) {
+                int early = !is_flush && !live_eof && audio_n_samples < chunk_samples;
+                guess_samples = 0;
+                if (early) {
+                    if (qa_first_guess_audible(local_samples, (int)local_n_samples, chunk_samples)) {
+                        qwen_token_cb token_cb = ctx->token_cb;
+                        int text_tokens = ctx->perf_text_tokens;
+                        ctx->token_cb = NULL;
+                        char *guess = transcribe_segment(ctx, local_samples, (int)local_n_samples, tokenizer,
+                                                         NULL, 0, speech_gate, NULL);
+                        ctx->token_cb = token_cb;
+                        ctx->perf_text_tokens = text_tokens;
+                        if (qwen_verbose >= 2)
+                            qa_log("  First guess at %.1f s: \"%s\"\n",
+                                   (double)local_n_samples / QWEN_SAMPLE_RATE, guess ? guess : "");
+                        if (guess && guess[0]) {
+                            ctx->stream_update_cb("", guess, ctx->stream_update_cb_userdata);
+                            stream_str_append(&upd_last_tail, guess, strlen(guess));
+                        }
+                        free(guess);
+                    }
+                    continue;
+                }
+            }
         }
 
         double chunk_t0 = get_time_ms();
@@ -2678,6 +2745,11 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                 STREAM_PAUSE_RESET();
                 gate_resets++;
                 gated_run = 0;
+            }
+            /* The first chunk has no speech after all: take the first guess back. */
+            if (ctx->stream_update_cb && n_raw_tokens == 0 && upd_last_tail.len > 0) {
+                ctx->stream_update_cb("", "", ctx->stream_update_cb_userdata);
+                upd_last_tail.len = 0;
             }
             ctx->perf_total_ms += get_time_ms() - chunk_t0;
             chunk_idx++;
