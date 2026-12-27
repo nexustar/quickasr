@@ -220,10 +220,10 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: cache/models
-          key: models-qwen3-asr-0.6b-bf16
+          key: models-qwen3-asr-0.6b-bf16-cohere-nano
 
       # The original weights; the archive test below takes the GGUF ones
-      - run: QUICKASR_CACHE=cache node bindings/node/bin/quickasr.js download qwen3-asr-0.6b-bf16
+      - run: QUICKASR_CACHE=cache node bindings/node/bin/quickasr.js download qwen3-asr-0.6b-bf16 cohere-nano
 
       - name: Transcribe sample via the npm launcher
         run: |
@@ -236,6 +236,13 @@ jobs:
           out=$(node bindings/node/bin/quickasr.js -d cache/models/qwen3-asr-0.6b --stdin --silent < samples/jfk.wav)
           echo "$out"
           echo "$out" | grep -qi "ask what you can do for your country"
+
+      # Its encoder has kernels that Qwen3-ASR does not use
+      - name: Transcribe with Cohere Nano on the CPU
+        run: |
+          out=$(QUICKASR_CACHE=cache node bindings/node/bin/quickasr.js -m cohere-nano -i samples/jfk.wav --device cpu --silent)
+          echo "$out"
+          echo "$out" | grep -qi "ask not what your country can do for you"
 
       # Runners have no usable GPU; this checks that the backends load and
       # that --device gpu falls back to the CPU instead of failing

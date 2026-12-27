@@ -176,13 +176,20 @@ void qwen_parallel_for(void (*fn)(int tid, int n_threads, void *arg), void *arg)
     parallel_for(fn, arg);
 }
 
+/* The exponent of SiLU, a / (1 + exp(-a)), capped so that exp stays finite: -ffast-math
+ * promises no infinities, and x86 compilers then divide through a reciprocal estimate, where
+ * a / (1 + inf) is NaN instead of 0. The Cohere subsampling reaches a < -200. */
+static inline float silu_exp_arg(float a) {
+    return fminf(-a, 88.0f);
+}
+
 /* y[i] = SiLU(a[i]) * (b ? b[i] : 1) for i < n, vForce exp on Apple. */
 void qwen_silu_mul_range(float *y, const float *a, const float *b, int n) {
 #if defined(USE_BLAS) && defined(__APPLE__)
     float t[256];
     for (int i = 0; i < n; i += 256) {
         int m = n - i < 256 ? n - i : 256;
-        for (int j = 0; j < m; j++) t[j] = -a[i + j];
+        for (int j = 0; j < m; j++) t[j] = silu_exp_arg(a[i + j]);
         vvexpf(t, t, &m);
         for (int j = 0; j < m; j++) {
             float s = a[i + j] / (1.0f + t[j]);
@@ -191,7 +198,7 @@ void qwen_silu_mul_range(float *y, const float *a, const float *b, int n) {
     }
 #else
     for (int i = 0; i < n; i++) {
-        float s = a[i] / (1.0f + expf(-a[i]));
+        float s = a[i] / (1.0f + expf(silu_exp_arg(a[i])));
         y[i] = b ? s * b[i] : s;
     }
 #endif
@@ -1438,13 +1445,6 @@ void qwen_rms_norm_per_head(float *x, const float *weight,
  * Activation Functions
  * ======================================================================== */
 
-void qwen_silu(float *x, int n) {
-    for (int i = 0; i < n; i++) {
-        float val = x[i];
-        x[i] = val / (1.0f + expf(-val));
-    }
-}
-
 /* tanh-approximation GELU, 256 values at a time so the tanh can go through
  * vForce on Apple. */
 static void gelu_range(float *x, int n) {
@@ -1508,7 +1508,7 @@ static void swiglu_worker(int tid, int n_threads, void *arg) {
         if (!alias_inplace) {
 #if defined(__APPLE__) && defined(USE_BLAS)
             /* Fast path for prefill: vectorized exp(-g) using Accelerate/vForce. */
-            for (int j = 0; j < inter; j++) o[j] = -gu[2 * j];
+            for (int j = 0; j < inter; j++) o[j] = silu_exp_arg(gu[2 * j]);
             int n = inter;
             vvexpf(o, o, &n);
             for (int j = 0; j < inter; j++) {
@@ -1520,7 +1520,7 @@ static void swiglu_worker(int tid, int n_threads, void *arg) {
             for (int j = 0; j < inter; j++) {
                 float g = gu[2 * j];
                 float u = gu[2 * j + 1];
-                g = g / (1.0f + expf(-g)); /* SiLU */
+                g = g / (1.0f + expf(silu_exp_arg(g))); /* SiLU */
                 o[j] = g * u;
             }
 #endif
@@ -1529,7 +1529,7 @@ static void swiglu_worker(int tid, int n_threads, void *arg) {
             for (int j = 0; j < inter; j++) {
                 float g = gu[2 * j];
                 float u = gu[2 * j + 1];
-                g = g / (1.0f + expf(-g)); /* SiLU */
+                g = g / (1.0f + expf(silu_exp_arg(g))); /* SiLU */
                 o[j] = g * u;
             }
         }

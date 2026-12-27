@@ -243,9 +243,13 @@ tests/sdk_test: tests/sdk_test.c src/quickasr.h $(LIB_STATIC)
 tests/resample_test: tests/resample_test.c src/quickasr_resample.c src/quickasr_resample.h
 	$(CC) $(CFLAGS_BASE) -Isrc -o $@ tests/resample_test.c src/quickasr_resample.c -lm
 
+tests/silu_test: tests/silu_test.c src/quickasr_kernels.h $(LIB_STATIC)
+	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
+
 MODEL ?= qwen3-asr-0.6b
-sdk-test: tests/sdk_test tests/resample_test
+sdk-test: tests/sdk_test tests/resample_test tests/silu_test
 	./tests/resample_test
+	./tests/silu_test
 	./tests/sdk_test $(MODEL) samples/jfk.wav
 
 # =============================================================================
@@ -284,7 +288,7 @@ debug:
 clean:
 	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe libggml*.so* ggml*.dll
 	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc quickasr.node
-	rm -f examples/c/transcribe tests/sdk_test tests/resample_test cli/main_lib.o
+	rm -f examples/c/transcribe tests/sdk_test tests/resample_test tests/silu_test cli/main_lib.o
 	rm -rf pkg
 
 info:

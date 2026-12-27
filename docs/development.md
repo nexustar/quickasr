@@ -238,7 +238,8 @@ on Windows, from an MSYS2 UCRT64 shell with `mingw-w64-ucrt-x86_64-{gcc,pkgconf,
 tests/sdk_test`) runs `tests/sdk_test` and checks that its offline and streaming texts
 equal the CLI's (`-i`, `--stdin --stream`). `make tests/resample_test && tests/resample_test`
 checks the resampler (`src/quickasr_resample.c`): response, aliasing, and the same output
-however the input is cut.
+however the input is cut. `make tests/silu_test && tests/silu_test` checks that SiLU
+stays finite far below zero.
 
 ## Stream loop internals
 

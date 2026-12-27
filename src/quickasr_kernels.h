@@ -183,7 +183,6 @@ void qwen_rms_norm_per_head(float *x, const float *weight,
  * Activation Functions
  * ======================================================================== */
 
-void qwen_silu(float *x, int n);
 /* y = SiLU(a) * b (b may be NULL), vectorized exp where available; y may alias a. */
 void qwen_silu_mul_range(float *y, const float *a, const float *b, int n);
 /* Run fn(tid, n_threads, arg) on the kernel thread pool (tid 0 on the caller). */

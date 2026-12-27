@@ -43,6 +43,7 @@ quickasr.pc
 examples/c/transcribe
 tests/sdk_test
 tests/resample_test
+tests/silu_test
 
 # release build outputs (scripts/package-cli.sh, scripts/build-lib.sh)
 dist/
