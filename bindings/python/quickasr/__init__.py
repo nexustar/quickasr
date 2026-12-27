@@ -372,8 +372,8 @@ class Model(_Handle):
     safetensors or GGUF) or a .gguf file with its mmproj file beside it; find_model and
     download_model give a named model's.
 
-    device: "cpu" (default), "gpu" (falls back to the CPU without one) or a name from
-    devices(). enc_window: Qwen encoder attention window, 1..8 s (default 8).
+    device: "cpu", "gpu" (falls back to the CPU without one) or a name from devices();
+    default: the GPU on Apple silicon, else the CPU. enc_window: Qwen encoder attention window, 1..8 s (default 8).
     mmproj: for a GGUF model, the mmproj file when it is not the one beside it.
     """
 

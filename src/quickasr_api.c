@@ -403,11 +403,11 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
         free(m);
         return rc;
     }
-    qwen_device = m->device;   /* read only while loading, as the mmproj */
+    qwen_device = dev ? m->device : QA_DEFAULT_DEVICE;   /* read only while loading, as the mmproj */
     qa_gguf_set_mmproj(p.mmproj);
     qa_log_clear_last();
     m->ctx = qa_load(model_dir);
-    qwen_device = NULL;
+    qwen_device = QA_DEFAULT_DEVICE;
     qa_gguf_set_mmproj(NULL);
     release();
     if (!m->ctx) {

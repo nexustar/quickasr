@@ -192,7 +192,7 @@ ahead of time and exits:
 A GPU driver or system update may call for it again.
 
 `--device` takes `cpu`, `gpu`, or a GPU name from `--list-devices`. The default is `gpu` on
-Apple silicon (in a `make gpu` build) and `cpu` elsewhere:
+Apple silicon (in a `make gpu` build) and `cpu` elsewhere, in the C API and its bindings too:
 ```text
 $ quickasr --list-devices
 cpu: CPU (6 threads)

@@ -27,7 +27,7 @@
 
 /* Global verbose flag */
 int qwen_verbose = 0;
-const char *qwen_device = NULL;
+const char *qwen_device = QA_DEFAULT_DEVICE;
 int qa_no_device;
 int qwen_monitor = 0;
 

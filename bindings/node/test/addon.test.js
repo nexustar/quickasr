@@ -225,6 +225,13 @@ test('model', needModel, async (t) => {
     assert.ok(model.languages.includes('English') || model.languages.includes('en'), String(model.languages));
   });
 
+  await t.test('default device', async () => {
+    const m = await q.Model.load(MODEL);
+    const d = q.listDevices().find((x) => x.default);
+    assert.strictEqual(m.device, d && d.type !== 'cpu' ? 'gpu' : 'cpu');
+    m.close();
+  });
+
   let offline;
   await t.test('transcribe: samples, file, WAV bytes', async () => {
     offline = await model.transcribe(audio);

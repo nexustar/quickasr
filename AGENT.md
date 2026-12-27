@@ -15,7 +15,7 @@ the code wins.
   codes (docs/streaming.md), apps go by them.
 - `--language` is the only language flag; `--past-text` takes exactly `yes|no|auto`
   (auto: yes with `--stream`, no otherwise).
-- `--device` defaults to `gpu` on Apple silicon (CLI only), else `cpu`. `cpu` is this
+- `--device` and the C API default to `gpu` on Apple silicon (GPU build), else `cpu`. `cpu` is this
   program's CPU path, never ggml's CPU backend; `gpu` without a GPU
   falls back to it.
 - Streaming never retracts text it emitted.

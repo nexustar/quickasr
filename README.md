@@ -190,7 +190,7 @@ In all of them:
   loading takes a path (your own model directory too).
 - **Audio**: a WAV file or mono samples, 16 kHz unless `sampleRate` says otherwise. Other
   formats are the CLI's (MP3 and FLAC itself, the rest through ffmpeg).
-- **Device**: the CPU by default. The npm and Python packages have the GPU path; Go and
+- **Device**: as in the CLI, the GPU by default on Apple silicon, else the CPU. The npm and Python packages have the GPU path; Go and
   Rust build the CPU one from source. For the GPU in Go and Rust,
   `make gpu-lib && make install` here, then `-tags quickasr_system` or the crate's
   `system` feature links that library (found with `pkg-config`).

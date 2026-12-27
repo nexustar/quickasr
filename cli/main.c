@@ -25,12 +25,6 @@
 #include <unistd.h>
 #endif
 
-#if defined(USE_GGML) && defined(__APPLE__) && defined(__aarch64__)
-#define DEFAULT_DEVICE "gpu"    /* Apple silicon: faster than the CPU with every model */
-#else
-#define DEFAULT_DEVICE "cpu"
-#endif
-
 /* Token streaming callback: print each piece as it's decoded */
 static void stream_token(const char *piece, void *userdata) {
     (void)userdata;
@@ -145,7 +139,7 @@ static void usage_short(FILE *out, const char *prog) {
         "                     default " QA_DEFAULT_MODEL " (quickasr models)\n"
         "  --language <lang>  zh, en, ja, ... or Chinese, English, ... (default: detected)\n"
         "  --device gpu       run on the GPU (Metal, Vulkan) when there is one, or cpu;\n"
-        "                     default " DEFAULT_DEVICE "\n"
+        "                     default " QA_DEFAULT_DEVICE "\n"
         "  -S <secs>          long recordings (over ~10 min): decode in segments of about this\n"
         "                     many seconds, e.g. -S 30\n"
         "  --stream           streaming mode for live audio (with --stdin)\n"
@@ -183,7 +177,7 @@ static void usage(const char *prog) {
     fprintf(o, "                largest one beside the model that fits it)\n");
     fprintf(o, "\nOptions:\n");
     fprintf(o, "  --device <d>  cpu, gpu (the default GPU, through ggml; needs a `make gpu` build), or\n");
-    fprintf(o, "                a GPU name from --list-devices, e.g. Vulkan1 (default: " DEFAULT_DEVICE ")\n");
+    fprintf(o, "                a GPU name from --list-devices, e.g. Vulkan1 (default: " QA_DEFAULT_DEVICE ")\n");
     fprintf(o, "  --list-devices [json]  List the devices for --device and exit; json: one\n");
     fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
     fprintf(o, "                default, gpu_default}\n");
@@ -477,7 +471,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!qwen_device) qwen_device = DEFAULT_DEVICE;
     if (list_devices) {
         qwen_verbose = verbosity;
         qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());

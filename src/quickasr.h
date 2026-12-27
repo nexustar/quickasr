@@ -164,9 +164,10 @@ QUICKASR_API int quickasr_list_models(char **out_json);
 
 typedef struct {
     uint32_t struct_size;    /* sizeof(quickasr_model_params), set by _init */
-    const char *device;      /* NULL or "cpu" (default), "gpu" (falls back to
-                                the CPU without one), or a device name from
-                                quickasr_list_devices */
+    const char *device;      /* "cpu", "gpu" (falls back to the CPU without one),
+                                or a device name from quickasr_list_devices;
+                                NULL (default): "gpu" on Apple silicon in a GPU
+                                build, else "cpu" */
     float enc_window_sec;    /* Qwen encoder attention window, 1..8 s (default 8) */
     const char *mmproj;      /* GGUF models: the mmproj file; NULL = $QUICKASR_MMPROJ,
                                 else the one beside the model */

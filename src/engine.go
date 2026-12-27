@@ -264,7 +264,8 @@ func DownloadModel(ctx context.Context, name string, progress func(done, total i
 
 // ModelOptions: zero values are the defaults.
 type ModelOptions struct {
-	// "cpu" (default), "gpu" (falls back to the CPU without one) or a name from Devices.
+	// "cpu", "gpu" (falls back to the CPU without one) or a name from Devices. Default: the GPU
+	// on Apple silicon when the library has the GPU path, else the CPU.
 	Device string
 	// Qwen encoder attention window, 1..8 s (default 8 s).
 	EncWindow time.Duration

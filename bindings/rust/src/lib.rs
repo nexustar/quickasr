@@ -294,7 +294,8 @@ pub fn decode_wav(data: &[u8]) -> Result<Vec<f32>> {
 /// How to load a model; `Default` is the C library's defaults.
 #[derive(Debug, Clone)]
 pub struct ModelOptions {
-    /// "cpu", "gpu" (falls back to the CPU without one) or a device name.
+    /// "cpu", "gpu" (falls back to the CPU without one) or a device name. `None`: the GPU on
+    /// Apple silicon when the library has the GPU path, else the CPU.
     pub device: Option<String>,
     /// Qwen encoder attention window, 1..8 s.
     pub enc_window: Duration,

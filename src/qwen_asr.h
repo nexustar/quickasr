@@ -384,7 +384,14 @@ void qwen_decoder_select_batch_row(int i);
 /* Global verbose flag */
 extern int qwen_verbose;
 
-/* --device, set before qa_load(). NULL or "cpu": this program's CPU path.
+/* Without --device, and in the C API without a device */
+#if defined(USE_GGML) && defined(__APPLE__) && defined(__aarch64__)
+#define QA_DEFAULT_DEVICE "gpu"    /* Apple silicon: faster than the CPU with every model */
+#else
+#define QA_DEFAULT_DEVICE "cpu"
+#endif
+
+/* --device, set before qa_load(); QA_DEFAULT_DEVICE at first. "cpu": this program's CPU path.
  * "gpu": the encoder and decoder on the default GPU through ggml (a `make gpu`
  * build), or the CPU when there is none. Otherwise a GPU name from
  * --list-devices (e.g. "Vulkan1"); qa_load() fails if none has it. */

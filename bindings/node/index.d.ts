@@ -17,7 +17,10 @@ export interface QuickasrError extends Error {
 }
 
 export interface ModelOptions {
-  /** "cpu" (default), "gpu" (falls back to the CPU without one), or a name from listDevices(). */
+  /**
+   * "cpu", "gpu" (falls back to the CPU without one), or a name from listDevices().
+   * Default: the GPU on Apple silicon, else the CPU.
+   */
   device?: string;
   /** Qwen encoder attention window, 1..8 s (default 8). */
   encWindowSec?: number;

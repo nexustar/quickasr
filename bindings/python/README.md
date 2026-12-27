@@ -8,7 +8,7 @@ needs no other packages.
 ```python
 import quickasr
 
-model = quickasr.Model(quickasr.download_model("qwen-0.6b"), device="gpu")  # default: "cpu"
+model = quickasr.Model(quickasr.download_model("qwen-0.6b"), device="gpu")  # default: "gpu" on Apple silicon, else "cpu"
 text = model.transcribe("talk.wav", language="en")    # or mono samples (numpy, array; 16 kHz, or sample_rate=)
 ```
 

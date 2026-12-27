@@ -146,6 +146,12 @@ never two at once; `fn` must not call into the library. A failing call's
 `quickasr_last_error()` includes the last line the library logged about it
 (`cannot load a model from x: qa_load: cannot open safetensors in x`).
 
+## Device
+
+`quickasr_model_params.device` is `"cpu"`, `"gpu"` or a name from `quickasr_list_devices`.
+Without one it is the CLI's default: the GPU on Apple silicon in a GPU build, else the CPU.
+`quickasr_model_device` tells which of the two a model runs on.
+
 ## GPU failures
 
 If a GPU computation fails (out of GPU memory, usually), the call fails with
