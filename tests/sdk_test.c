@@ -346,6 +346,27 @@ int main(int argc, char **argv) {
     check(rc == 0 && text && strcmp(text, offline) == 0 && !quickasr_language_code("auto"),
           "transcribe: language \"auto\" detects it");
     quickasr_free(text);
+    {
+        int16_t *pcm = malloc(n * sizeof *pcm);
+        float *same = malloc(n * sizeof *same);   /* pcm as float: the same text */
+        for (size_t i = 0; i < n; i++) {
+            float v = audio[i] * 32768.0f;
+            pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            same[i] = pcm[i] / 32768.0f;
+        }
+        char *a = NULL, *b = NULL;
+        rc = quickasr_transcribe_s16(model, pcm, n, NULL, &a);
+        check(rc == 0 && quickasr_transcribe(model, same, n, NULL, &b) == 0 && a[0] && strcmp(a, b) == 0,
+              "transcribe_s16: the text of the same float samples");
+        quickasr_free(a);
+        quickasr_free(b);
+        a = NULL;
+        check(quickasr_transcribe_s16(model, NULL, n, NULL, &a) == QUICKASR_ERR_INVALID && !a &&
+              quickasr_transcribe_s16(model, pcm, 0, NULL, &a) == 0 && a && !a[0], "transcribe_s16: no samples");
+        quickasr_free(a);
+        free(pcm);
+        free(same);
+    }
     quickasr_stats st;
     memset(&st, 0, sizeof st);
     st.struct_size = sizeof st;

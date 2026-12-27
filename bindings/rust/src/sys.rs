@@ -124,6 +124,7 @@ extern "C" {
 
     pub fn quickasr_transcribe_params_init(p: *mut quickasr_transcribe_params, struct_size: usize);
     pub fn quickasr_transcribe(model: *mut quickasr_model, samples: *const f32, n_samples: usize, params: *const quickasr_transcribe_params, out_text: *mut *mut c_char) -> c_int;
+    pub fn quickasr_transcribe_s16(model: *mut quickasr_model, samples: *const i16, n_samples: usize, params: *const quickasr_transcribe_params, out_text: *mut *mut c_char) -> c_int;
 
     pub fn quickasr_stream_params_init(p: *mut quickasr_stream_params, struct_size: usize);
     pub fn quickasr_stream_start(model: *mut quickasr_model, params: *const quickasr_stream_params, out_stream: *mut *mut quickasr_stream) -> c_int;

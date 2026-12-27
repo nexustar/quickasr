@@ -65,6 +65,8 @@ quickasr_free(audio);
 quickasr_model_free(model);
 ```
 
+`quickasr_transcribe_s16` takes signed 16-bit samples.
+
 ## Finding models
 
 `quickasr_find_model(name, params, &path)` takes what the CLI's `-m` takes and gives the

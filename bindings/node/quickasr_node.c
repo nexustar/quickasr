@@ -390,6 +390,7 @@ struct job {
     char *file;                /* mmproj; audio: a WAV file, its bytes, or samples */
     void *wav;
     float *samples;
+    int16_t *pcm;              /* or these */
     size_t n;
     token_t *shared;           /* of token, or NULL */
     const int *cancel;
@@ -417,6 +418,7 @@ static void job_free(napi_env env, job_t *j) {
     free(j->s1);
     free(j->s2);
     free(j->samples);
+    free(j->pcm);
     free(j->text);
     free(j->commit);
     free(j->tail);
@@ -702,7 +704,8 @@ static void transcribe_execute(job_t *j) {
     if (j->flags & 4) p.past_text = (int)j->d[2];
     if (j->flags & 8) p.skip_silence = (int)j->d[3];
     if ((j->flags & 16) && !j->file && !j->wav) p.sample_rate = (int)j->d[4];   /* a WAV has its own */
-    j->rc = quickasr_transcribe(j->model->m, j->samples, j->n, &p, &j->text);
+    j->rc = j->pcm ? quickasr_transcribe_s16(j->model->m, j->pcm, j->n, &p, &j->text)
+                   : quickasr_transcribe(j->model->m, j->samples, j->n, &p, &j->text);
 }
 
 static napi_value js_transcribe(napi_env env, napi_callback_info info) {
@@ -737,13 +740,12 @@ static napi_value js_transcribe(napi_env env, napi_callback_info info) {
     if (!bad && vt == napi_string) {
         bad = !(j->file = get_string(env, argv[1]));
     } else if (!bad && (len || type == napi_uint8_array)) {
-        size_t size = type == napi_uint8_array ? len : len * sizeof(float);
+        size_t size = len * (type == napi_uint8_array ? 1 : type == napi_int16_array ? sizeof(int16_t) : sizeof(float));
         void *copy = malloc(size ? size : 1);
         if (!copy) bad = 1, throw_status(env, QUICKASR_ERR_NOMEM, "out of memory");
-        else if (type == napi_int16_array)
-            for (size_t i = 0; i < len; i++) ((float *)copy)[i] = (float)((const int16_t *)data)[i] / 32768.0f;
         else if (size) memcpy(copy, data, size);
         if (type == napi_uint8_array) j->wav = copy;
+        else if (type == napi_int16_array) j->pcm = (int16_t *)copy;
         else j->samples = (float *)copy;
     }
     if (bad) {

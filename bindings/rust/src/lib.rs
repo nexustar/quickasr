@@ -6,8 +6,8 @@
 //! use quickasr::{Model, ModelOptions, StreamOptions, TranscribeOptions};
 //!
 //! let model = Model::load(quickasr::download_model("qwen-0.6b", Default::default())?, &ModelOptions::default())?;
-//! let audio = quickasr::read_wav("talk.wav")?;
-//! let text = model.transcribe(&audio, &TranscribeOptions::default())?;
+//! let text = model.transcribe_wav("talk.wav", &TranscribeOptions::default())?;
+//! let audio = quickasr::read_wav("talk.wav")?; // samples: transcribe, transcribe_i16
 //!
 //! let stream = model.stream(&StreamOptions::default())?;
 //! stream.push(&audio)?;          // from an audio thread, as it arrives
@@ -34,7 +34,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Why a call failed: the C library's quickasr_status.
@@ -71,12 +71,36 @@ impl Status {
             other => Status::Other(other),
         }
     }
+
+    fn code(self) -> c_int {
+        match self {
+            Status::Invalid => sys::QUICKASR_ERR_INVALID,
+            Status::Unsupported => sys::QUICKASR_ERR_UNSUPPORTED,
+            Status::Load => sys::QUICKASR_ERR_LOAD,
+            Status::Busy => sys::QUICKASR_ERR_BUSY,
+            Status::State => sys::QUICKASR_ERR_STATE,
+            Status::NoMem => sys::QUICKASR_ERR_NOMEM,
+            Status::Failed => sys::QUICKASR_ERR_FAILED,
+            Status::Io => sys::QUICKASR_ERR_IO,
+            Status::Cancelled => sys::QUICKASR_ERR_CANCELLED,
+            Status::NotFound => sys::QUICKASR_ERR_NOT_FOUND,
+            Status::Other(code) => code,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Error {
     pub status: Status,
     pub message: String,
+}
+
+impl Error {
+    /// The C name of the status ("QUICKASR_ERR_BUSY"), as the other languages' errors have it.
+    pub fn code(&self) -> &'static str {
+        // A string literal of the library
+        unsafe { CStr::from_ptr(sys::quickasr_status_name(self.status.code())) }.to_str().unwrap_or_default()
+    }
 }
 
 impl fmt::Display for Error {
@@ -222,24 +246,68 @@ pub fn devices() -> Result<Vec<Device>> {
 /// Stops the calls it is given to, from any thread, also one that has not started
 /// yet. Clones are the same token; once cancelled it stays so.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicI32>);
+pub struct CancelToken(Arc<Mutex<TokenState>>);
+
+#[derive(Debug, Default)]
+struct TokenState {
+    cancelled: bool,
+    /// Of the calls it was given to
+    flags: Vec<Arc<AtomicI32>>,
+}
 
 impl CancelToken {
     pub fn new() -> CancelToken {
         CancelToken::default()
     }
 
+    fn state(&self) -> MutexGuard<'_, TokenState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn cancel(&self) {
-        self.0.store(1, Ordering::Relaxed);
+        let mut state = self.state();
+        state.cancelled = true;
+        for f in &state.flags {
+            f.store(1, Ordering::Relaxed);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != 0
+        self.state().cancelled
     }
 }
 
-fn flag_of(t: Option<&CancelToken>) -> *const c_int {
-    t.map_or(ptr::null(), |t| t.0.as_ptr().cast_const())
+/// The C API's cancel flag of one call, which any of its tokens sets.
+struct CallFlag {
+    flag: Arc<AtomicI32>,
+    tokens: Vec<CancelToken>,
+}
+
+impl CallFlag {
+    fn new(tokens: impl IntoIterator<Item = CancelToken>) -> CallFlag {
+        let flag = Arc::new(AtomicI32::new(0));
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        for t in &tokens {
+            let mut state = t.state();
+            state.flags.push(flag.clone());
+            if state.cancelled {
+                flag.store(1, Ordering::Relaxed);
+            }
+        }
+        CallFlag { flag, tokens }
+    }
+
+    fn as_ptr(&self) -> *const c_int {
+        self.flag.as_ptr().cast_const()
+    }
+}
+
+impl Drop for CallFlag {
+    fn drop(&mut self) {
+        for t in &self.tokens {
+            t.state().flags.retain(|f| !Arc::ptr_eq(f, &self.flag));
+        }
+    }
 }
 
 /// A model that [`find_model`] and [`download_model`] know by name.
@@ -293,7 +361,8 @@ fn find(name: &str, download: bool, mut options: DownloadOptions) -> Result<Path
     let mut p: sys::quickasr_find_params = unsafe { std::mem::zeroed() };
     unsafe { sys::quickasr_find_params_init(&mut p, std::mem::size_of_val(&p)) };
     p.download = download as c_int;
-    p.cancel = flag_of(options.cancel.as_ref());
+    let flag = CallFlag::new(options.cancel.take());
+    p.cancel = flag.as_ptr();
     if let Some(f) = options.progress.as_mut() {
         p.progress = Some(on_progress);
         p.userdata = ptr::from_mut(f).cast();
@@ -369,7 +438,11 @@ pub struct Stats {
 }
 
 /// The C model, freed with its last user.
-struct RawModel(NonNull<sys::quickasr_model>);
+struct RawModel {
+    ptr: NonNull<sys::quickasr_model>,
+    /// Of the transcriptions running or about to
+    calls: Mutex<CancelToken>,
+}
 
 // The C library serializes inference (Busy) and its per-model calls are
 // thread-safe; freeing has the only reference left (Drop).
@@ -378,7 +451,7 @@ unsafe impl Sync for RawModel {}
 
 impl Drop for RawModel {
     fn drop(&mut self) {
-        unsafe { sys::quickasr_model_free(self.0.as_ptr()) };
+        unsafe { sys::quickasr_model_free(self.ptr.as_ptr()) };
     }
 }
 
@@ -410,12 +483,12 @@ impl Model {
         p.mmproj = ptr_of(&mmproj);
         let mut m = ptr::null_mut();
         check(unsafe { sys::quickasr_model_load(path.as_ptr(), &p, &mut m) })?;
-        let raw = NonNull::new(m).expect("quickasr_model_load returned no model");
-        Ok(Model { raw: Arc::new(RawModel(raw)) })
+        let ptr = NonNull::new(m).expect("quickasr_model_load returned no model");
+        Ok(Model { raw: Arc::new(RawModel { ptr, calls: Mutex::default() }) })
     }
 
     fn ptr(&self) -> *mut sys::quickasr_model {
-        self.raw.0.as_ptr()
+        self.raw.ptr.as_ptr()
     }
 
     /// "qwen3-asr-0.6b", "qwen3-asr-1.7b" or "cohere-transcribe-2".
@@ -434,9 +507,13 @@ impl Model {
         csv.split(',').map(str::to_string).collect()
     }
 
-    /// Stop the transcription or stream running on the model (from another thread).
-    /// Nothing happens if none has started: for that, [`TranscribeOptions::cancel`].
+    fn calls(&self) -> MutexGuard<'_, CancelToken> {
+        self.raw.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop its transcriptions ([`Status::Cancelled`]) and its stream, from another thread.
     pub fn cancel(&self) {
+        std::mem::take(&mut *self.calls()).cancel(); // later calls get a new token
         unsafe { sys::quickasr_model_cancel(self.ptr()) };
     }
 
@@ -456,6 +533,34 @@ impl Model {
     /// Transcribe mono samples; blocks until done ([`TranscribeOptions::cancel`]
     /// and [`Model::cancel`] stop it: [`Status::Cancelled`]).
     pub fn transcribe(&self, samples: &[f32], options: &TranscribeOptions) -> Result<String> {
+        self.run(options, options.sample_rate, |p, out| unsafe {
+            sys::quickasr_transcribe(self.ptr(), samples.as_ptr(), samples.len(), p, out)
+        })
+    }
+
+    /// [`Model::transcribe`] for 16-bit samples.
+    pub fn transcribe_i16(&self, samples: &[i16], options: &TranscribeOptions) -> Result<String> {
+        self.run(options, options.sample_rate, |p, out| unsafe {
+            sys::quickasr_transcribe_s16(self.ptr(), samples.as_ptr(), samples.len(), p, out)
+        })
+    }
+
+    /// [`Model::transcribe`] for a WAV file, which has its own sample rate.
+    pub fn transcribe_wav(&self, path: impl AsRef<Path>, options: &TranscribeOptions) -> Result<String> {
+        let samples = read_wav(path)?;
+        self.run(options, 16000, |p, out| unsafe {
+            sys::quickasr_transcribe(self.ptr(), samples.as_ptr(), samples.len(), p, out)
+        })
+    }
+
+    fn run(
+        &self,
+        options: &TranscribeOptions,
+        sample_rate: u32,
+        call: impl FnOnce(*const sys::quickasr_transcribe_params, *mut *mut c_char) -> c_int,
+    ) -> Result<String> {
+        let calls = self.calls().clone();
+        let flag = CallFlag::new(options.cancel.iter().cloned().chain([calls]));
         let language = c_opt(&options.language)?;
         let prompt = c_opt(&options.prompt)?;
         let mut p: sys::quickasr_transcribe_params = unsafe { std::mem::zeroed() };
@@ -464,12 +569,12 @@ impl Model {
         p.prompt = ptr_of(&prompt);
         p.segment_sec = options.segment.map_or(0.0, |d| d.as_secs_f32());
         p.search_sec = options.search.as_secs_f32();
-        p.cancel = flag_of(options.cancel.as_ref());
+        p.cancel = flag.as_ptr();
         p.past_text = options.past_text as c_int;
         p.skip_silence = options.skip_silence as c_int;
-        p.sample_rate = options.sample_rate as c_int;
+        p.sample_rate = sample_rate as c_int;
         let mut out: *mut c_char = ptr::null_mut();
-        check(unsafe { sys::quickasr_transcribe(self.ptr(), samples.as_ptr(), samples.len(), &p, &mut out) })?;
+        check(call(&p, &mut out))?;
         let text = cstr(out);
         unsafe { sys::quickasr_free(out.cast()) };
         Ok(text)

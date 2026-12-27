@@ -22,7 +22,6 @@ import ctypes
 import json
 import math
 import os
-import struct
 import sys
 import threading
 import time
@@ -475,11 +474,7 @@ class Model(_Handle):
         elif isinstance(audio, (bytes, bytearray)):
             audio, sample_rate = decode_wav(audio), None
         samples, n, int16 = _pcm(audio)
-        if int16:  # converted by the library, as a WAV file
-            size = 2 * n
-            header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVE", b"fmt ", 16, 1, 1,
-                                 16000, 32000, 2, 16, b"data", size)
-            samples, n, _ = _pcm(decode_wav(header + bytes(samples)))
+        transcribe = lib.quickasr_transcribe_s16 if int16 else lib.quickasr_transcribe
         with self._use() as p, _cancellable(cancel, self._calls) as flag:
 
             def call() -> str:
@@ -488,7 +483,7 @@ class Model(_Handle):
                     _lib.TranscribeParams, language=language, prompt=prompt, segment_sec=segment, search_sec=search,
                     past_text=past_text, skip_silence=skip_silence, sample_rate=sample_rate, cancel=flag.pointer,
                 )
-                check(lib.quickasr_transcribe(p, samples, n, byref(o), byref(out)))
+                check(transcribe(p, samples, n, byref(o), byref(out)))
                 return take_string(out)
 
             return _run(flag, call)

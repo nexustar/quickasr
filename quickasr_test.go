@@ -156,8 +156,16 @@ func loadTestModel(t *testing.T) (*Model, []float32) {
 	return m, x
 }
 
+func int16s(x []float32) []int16 {
+	v := make([]int16, len(x))
+	for i, a := range x {
+		v[i] = int16(max(-32768, min(32767, a*32768)))
+	}
+	return v
+}
+
 // stream feeds x in 100 ms pieces, then collects every update.
-func stream(t *testing.T, m *Model, x []float32, int16s bool, rate int) (commits, tail, text string) {
+func stream(t *testing.T, m *Model, x []float32, asInt16 bool, rate int) (commits, tail, text string) {
 	s, err := m.StartStream(&StreamOptions{MaxNewTokens: 32, SampleRate: rate}) // the rest default
 	if err != nil {
 		t.Fatal(err)
@@ -165,12 +173,8 @@ func stream(t *testing.T, m *Model, x []float32, int16s bool, rate int) (commits
 	defer s.Close()
 	for i := 0; i < len(x); i += 1600 {
 		f := x[i:min(i+1600, len(x))]
-		if int16s {
-			v := make([]int16, len(f))
-			for k, a := range f {
-				v[k] = int16(max(-32768, min(32767, a*32768)))
-			}
-			err = s.PushInt16(v)
+		if asInt16 {
+			err = s.PushInt16(int16s(f))
 		} else {
 			err = s.Push(f)
 		}
@@ -200,6 +204,18 @@ func TestModel(t *testing.T) {
 	if err != nil || !jfkText.MatchString(text) {
 		t.Fatalf("Transcribe: %q %v", text, err)
 	}
+	if wav, err := m.TranscribeWAV(ctx, jfk, &TranscribeOptions{SampleRate: 48000}); err != nil || wav != text {
+		t.Errorf("TranscribeWAV: %q %v, want %q", wav, err, text)
+	}
+	if _, err := m.TranscribeWAV(ctx, "no/such.wav", nil); !errors.Is(err, ErrIO) {
+		t.Errorf("TranscribeWAV of a missing file: %v", err)
+	}
+	if text, err := m.TranscribeInt16(ctx, int16s(x), nil); err != nil || !jfkText.MatchString(text) {
+		t.Errorf("TranscribeInt16: %q %v", text, err)
+	}
+	if text, err := m.TranscribeInt16(ctx, nil, nil); err != nil || text != "" {
+		t.Errorf("TranscribeInt16 of nothing: %q %v", text, err)
+	}
 	if st := m.Stats(); st.Audio < 10*time.Second || st.TextTokens == 0 {
 		t.Errorf("Stats: %+v", st)
 	}
@@ -214,10 +230,10 @@ func TestModel(t *testing.T) {
 		t.Errorf("Languages: %q", l)
 	}
 
-	for _, int16s := range []bool{false, true} {
-		commits, tail, stext := stream(t, m, x, int16s, 0)
+	for _, asInt16 := range []bool{false, true} {
+		commits, tail, stext := stream(t, m, x, asInt16, 0)
 		if !jfkText.MatchString(stext) || strings.TrimSpace(commits) != stext || tail != "" {
-			t.Errorf("stream (int16 %v): commits %q, tail %q, text %q", int16s, commits, tail, stext)
+			t.Errorf("stream (int16 %v): commits %q, tail %q, text %q", asInt16, commits, tail, stext)
 		}
 	}
 }

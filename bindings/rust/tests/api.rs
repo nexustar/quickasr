@@ -28,7 +28,8 @@ fn library() {
     std::fs::copy(jfk(), &copy).unwrap();
     assert_eq!(quickasr::read_wav(&copy).unwrap().len(), x.len());
     std::fs::remove_file(&copy).unwrap();
-    assert_eq!(quickasr::read_wav("no/such.wav").unwrap_err().status, Status::Io);
+    let err = quickasr::read_wav("no/such.wav").unwrap_err();
+    assert_eq!((err.status, err.code()), (Status::Io, "QUICKASR_ERR_IO"));
     assert_eq!(Model::load("no/such/dir", &ModelOptions::default()).err().unwrap().status, Status::Invalid);
 }
 
@@ -123,6 +124,12 @@ fn with_model() {
     let text = m.transcribe(&x, &TranscribeOptions::default()).unwrap();
     assert!(says_jfk(&text), "{text}");
     assert!(m.stats().audio > Duration::from_secs(10));
+    let other_rate = TranscribeOptions { sample_rate: 48000, ..Default::default() }; // the file has its own
+    assert_eq!(m.transcribe_wav(jfk(), &other_rate).unwrap(), text);
+    let pcm: Vec<i16> = x.iter().map(|a| (a * 32768.0).clamp(-32768.0, 32767.0) as i16).collect();
+    let text = m.transcribe_i16(&pcm, &TranscribeOptions::default()).unwrap();
+    assert!(says_jfk(&text), "{text}");
+    assert_eq!(m.transcribe_i16(&[], &TranscribeOptions::default()).unwrap(), "");
     let bad = TranscribeOptions { language: Some("Klingon".into()), ..Default::default() };
     assert_eq!(m.transcribe(&x, &bad).unwrap_err().status, Status::Unsupported);
     let segments = TranscribeOptions { segment: Some(Duration::from_secs(5)), ..Default::default() };
@@ -206,6 +213,22 @@ fn with_model() {
         assert_eq!(m.transcribe(&long, &options).unwrap_err().status, Status::Cancelled);
         t.join().unwrap();
     }
+
+    // One token for several calls; Model::cancel leaves it alone, and later calls run
+    let options = TranscribeOptions { cancel: Some(CancelToken::new()), ..Default::default() };
+    for i in 0..10 {
+        let t = std::thread::spawn({
+            let m = m.clone();
+            move || {
+                std::thread::sleep(Duration::from_micros(30_000 + 200 * i));
+                m.cancel();
+            }
+        });
+        assert_eq!(m.transcribe(&long, &options).unwrap_err().status, Status::Cancelled);
+        t.join().unwrap();
+    }
+    assert!(!options.cancel.as_ref().unwrap().is_cancelled());
+    assert!(!m.transcribe(&x[..32000], &options).unwrap().is_empty());
 
     // A struct may hold both, and the stream outlives the model's other handles
     struct Session {

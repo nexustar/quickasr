@@ -161,6 +161,7 @@ _DECLARATIONS = {
     "quickasr_model_stats": (c_int, [c_void_p, POINTER(Stats)]),
     "quickasr_transcribe_params_init": (None, [POINTER(TranscribeParams), c_size_t]),
     "quickasr_transcribe": (c_int, [c_void_p, POINTER(c_float), c_size_t, POINTER(TranscribeParams), _out]),
+    "quickasr_transcribe_s16": (c_int, [c_void_p, POINTER(c_int16), c_size_t, POINTER(TranscribeParams), _out]),
     "quickasr_stream_params_init": (None, [POINTER(StreamParams), c_size_t]),
     "quickasr_stream_start": (c_int, [c_void_p, POINTER(StreamParams), _out]),
     "quickasr_stream_push": (c_int, [c_void_p, POINTER(c_float), c_size_t]),

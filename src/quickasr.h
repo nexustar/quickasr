@@ -248,6 +248,10 @@ QUICKASR_API void quickasr_transcribe_params_init(quickasr_transcribe_params *p,
 QUICKASR_API int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_samples,
                                      const quickasr_transcribe_params *params, char **out_text);
 
+/* The same for signed 16-bit samples. */
+QUICKASR_API int quickasr_transcribe_s16(quickasr_model *model, const int16_t *samples, size_t n_samples,
+                                         const quickasr_transcribe_params *params, char **out_text);
+
 /* ========================================================================
  * Streaming
  *

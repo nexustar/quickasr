@@ -14,7 +14,7 @@
 //
 //	path, err := quickasr.DownloadModel(ctx, "qwen-0.6b", nil)
 //	m, err := quickasr.LoadModel(path, nil)
-//	text, err := m.Transcribe(ctx, samples, nil)
+//	text, err := m.TranscribeWAV(ctx, "talk.wav", nil) // or Transcribe, TranscribeInt16: samples
 //
 //	s, err := m.StartStream(&quickasr.StreamOptions{Language: "en"})
 //	go func() { // from the audio source, as it arrives

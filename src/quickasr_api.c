@@ -641,6 +641,20 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     return QUICKASR_OK;
 }
 
+int quickasr_transcribe_s16(quickasr_model *model, const int16_t *samples, size_t n_samples,
+                            const quickasr_transcribe_params *params, char **out_text) {
+    if (!model || !out_text || (!samples && n_samples))
+        return fail(QUICKASR_ERR_INVALID, "NULL argument");
+    *out_text = NULL;
+    if (n_samples > INT_MAX) return fail(QUICKASR_ERR_INVALID, "audio too long");
+    float *x = (float *)malloc((n_samples ? n_samples : 1) * sizeof(float));
+    if (!x) return fail(QUICKASR_ERR_NOMEM, "out of memory");
+    for (size_t i = 0; i < n_samples; i++) x[i] = samples[i] / 32768.0f;
+    int rc = quickasr_transcribe(model, x, n_samples, params, out_text);
+    free(x);
+    return rc;
+}
+
 /* ========================================================================
  * Streaming
  * ======================================================================== */

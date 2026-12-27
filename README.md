@@ -170,8 +170,7 @@ with model.stream(language="en") as stream:        # stream.push(samples), strea
 // Go (go get github.com/nexustar/quickasr): cgo, Accelerate or OpenBLAS
 path, _ := quickasr.DownloadModel(ctx, "qwen-0.6b", nil)
 m, _ := quickasr.LoadModel(path, nil)
-audio, _ := quickasr.ReadWAV("talk.wav")
-text, _ := m.Transcribe(ctx, audio, nil)
+text, _ := m.TranscribeWAV(ctx, "talk.wav", nil)                 // Transcribe, TranscribeInt16: samples
 s, _ := m.StartStream(&quickasr.StreamOptions{Language: "en"})   // s.Push(samples), s.Finish()
 for u, err := range s.Updates(ctx) { /* u.Commit: final; u.Tail: provisional */ }
 ```
@@ -179,7 +178,7 @@ for u, err := range s.Updates(ctx) { /* u.Commit: final; u.Tail: provisional */ 
 ```rust
 // Rust (quickasr = { git = "https://github.com/nexustar/quickasr" }): cc, Accelerate or OpenBLAS
 let model = quickasr::Model::load(quickasr::download_model("qwen-0.6b", Default::default())?, &Default::default())?;
-let text = model.transcribe(&quickasr::read_wav("talk.wav")?, &Default::default())?;
+let text = model.transcribe_wav("talk.wav", &Default::default())?;   // transcribe, transcribe_i16: samples
 let stream = model.stream(&Default::default())?;   // stream.push(&samples)?, stream.finish()?
 for update in stream.updates() { /* update?.commit: final; .tail: provisional */ }
 ```

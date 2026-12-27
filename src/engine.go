@@ -461,6 +461,34 @@ func cbool(b bool) C.int {
 // Transcribe mono samples. When ctx ends first it stops and returns
 // ctx.Err(); Cancel and Close stop it with ErrCancelled. opts may be nil.
 func (m *Model) Transcribe(ctx context.Context, samples []float32, opts *TranscribeOptions) (string, error) {
+	return m.transcribe(ctx, opts, func(cm *C.quickasr_model, p *C.quickasr_transcribe_params, out **C.char) C.int {
+		return C.quickasr_transcribe(cm, (*C.float)(unsafe.Pointer(unsafe.SliceData(samples))), C.size_t(len(samples)), p, out)
+	})
+}
+
+// TranscribeInt16 is Transcribe for 16-bit samples.
+func (m *Model) TranscribeInt16(ctx context.Context, samples []int16, opts *TranscribeOptions) (string, error) {
+	return m.transcribe(ctx, opts, func(cm *C.quickasr_model, p *C.quickasr_transcribe_params, out **C.char) C.int {
+		return C.quickasr_transcribe_s16(cm, (*C.int16_t)(unsafe.Pointer(unsafe.SliceData(samples))), C.size_t(len(samples)), p, out)
+	})
+}
+
+// TranscribeWAV is Transcribe for a WAV file, which has its own sample rate.
+func (m *Model) TranscribeWAV(ctx context.Context, path string, opts *TranscribeOptions) (string, error) {
+	samples, err := ReadWAV(path)
+	if err != nil {
+		return "", err
+	}
+	var o TranscribeOptions
+	if opts != nil {
+		o = *opts
+	}
+	o.SampleRate = 0 // ReadWAV's
+	return m.Transcribe(ctx, samples, &o)
+}
+
+func (m *Model) transcribe(ctx context.Context, opts *TranscribeOptions,
+	run func(*C.quickasr_model, *C.quickasr_transcribe_params, **C.char) C.int) (string, error) {
 	var o TranscribeOptions
 	if opts != nil {
 		o = *opts
@@ -499,13 +527,8 @@ func (m *Model) Transcribe(ctx context.Context, samples []float32, opts *Transcr
 	var text string
 	err := m.with(func(cm *C.quickasr_model) error {
 		return flag.under(ctx, func() error {
-			var ptr *C.float
-			if len(samples) > 0 {
-				ptr = (*C.float)(unsafe.Pointer(&samples[0]))
-			}
 			var out *C.char
-			err := call(func() C.int { return C.quickasr_transcribe(cm, ptr, C.size_t(len(samples)), &p, &out) })
-			if err != nil {
+			if err := call(func() C.int { return run(cm, &p, &out) }); err != nil {
 				return err
 			}
 			text = C.GoString(out)
