@@ -157,7 +157,9 @@ else ifeq ($(OS),Windows_NT)
 NODE_ADDON_FLAGS = -shared
 NODE_ADDON_SRCS = bindings/node/quickasr_node.c bindings/node/quickasr_node_win.c
 else
-NODE_ADDON_FLAGS = -shared -Wl,--exclude-libs,ALL
+# nodelete: Node unloads the addon with the last worker that used it, and ggml
+# aborts when it is loaded a second time
+NODE_ADDON_FLAGS = -shared -Wl,--exclude-libs,ALL -Wl,-z,nodelete
 NODE_ADDON_SRCS = bindings/node/quickasr_node.c
 endif
 
