@@ -163,11 +163,9 @@ static double js_num(const char *obj, const char *end, const char *key, double d
  * ======================================================================== */
 
 
-static const struct { const char *code, *name; } CO_LANGS[] = {
-    {"ar", "Arabic"}, {"de", "German"}, {"el", "Greek"}, {"en", "English"},
-    {"es", "Spanish"}, {"fr", "French"}, {"it", "Italian"}, {"ja", "Japanese"},
-    {"ko", "Korean"}, {"nl", "Dutch"}, {"pl", "Polish"}, {"pt", "Portuguese"},
-    {"vi", "Vietnamese"}, {"zh", "Chinese"},
+/* Codes of quickasr_lang.h; their <|code|> token is the last of the prompt */
+static const char *const CO_LANGS[] = {
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 };
 #define CO_N_LANGS ((int)(sizeof(CO_LANGS) / sizeof(CO_LANGS[0])))
 
@@ -1493,22 +1491,20 @@ int cohere_gpu_failed(void *co) {
     return co && ((co_model_t *)co)->gpu_failed;
 }
 
-const char *cohere_supported_languages_csv(void) {
-    return "Arabic,German,Greek,English,Spanish,French,Italian,Japanese,Korean,Dutch,Polish,Portuguese,"
-           "Vietnamese,Chinese (or codes ar,de,el,en,es,fr,it,ja,ko,nl,pl,pt,vi,zh)";
+int cohere_has_language(const char *code) {
+    for (int i = 0; i < CO_N_LANGS; i++)
+        if (!strcmp(code, CO_LANGS[i])) return 1;
+    return 0;
 }
 
-int cohere_set_language(void *cv, const char *language) {
+int cohere_set_language(void *cv, const char *code) {
     co_model_t *m = (co_model_t *)cv;
-    if (!language || !*language) {
+    if (!code || !*code) {
         m->lang_tok = m->tok_unklang;
         m->lang_code[0] = '\0';
         return 0;
     }
-    const char *code = NULL;
-    for (int i = 0; i < CO_N_LANGS; i++)
-        if (!strcasecmp(language, CO_LANGS[i].code) || !strcasecmp(language, CO_LANGS[i].name)) code = CO_LANGS[i].code;
-    if (!code) return -1;
+    if (!cohere_has_language(code)) return -1;
     int id = lang_token(m, code);
     if (id < 0) return -1;
     m->lang_tok = id;

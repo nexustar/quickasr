@@ -118,6 +118,8 @@ extern "C" {
     pub fn quickasr_model_name(model: *const quickasr_model) -> *const c_char;
     pub fn quickasr_model_device(model: *const quickasr_model) -> *const c_char;
     pub fn quickasr_model_languages(model: *const quickasr_model) -> *const c_char;
+    pub fn quickasr_language_name(language: *const c_char) -> *const c_char;
+    pub fn quickasr_language_code(language: *const c_char) -> *const c_char;
     pub fn quickasr_model_stats(model: *const quickasr_model, out_stats: *mut quickasr_stats) -> c_int;
 
     pub fn quickasr_transcribe_params_init(p: *mut quickasr_transcribe_params, struct_size: usize);

@@ -21,10 +21,11 @@ void cohere_free(void *co);
  * it loaded; the driver caches them for later runs. -1 on error. */
 int cohere_warmup(const char *model_dir, void *safetensors);
 
-/* Language as a code ("ja") or an English name ("Japanese"); NULL or "" = auto.
+/* Language as a code of quickasr_lang.h ("ja"); NULL or "" = auto.
  * Returns -1 if the model does not support it. */
-int cohere_set_language(void *co, const char *language);
-const char *cohere_supported_languages_csv(void);
+int cohere_set_language(void *co, const char *code);
+/* 1 if the Cohere models take this code. */
+int cohere_has_language(const char *code);
 
 /* 1 if the model runs on a GPU (--device). */
 int cohere_on_gpu(void *co);

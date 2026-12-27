@@ -92,6 +92,20 @@ func cstring(s string) *C.char {
 	return C.CString(s)
 }
 
+// LanguageName: English name ("Chinese") of a language given by code or name, in any case; "" if it is none.
+func LanguageName(language string) string {
+	c := C.CString(language)
+	defer C.free(unsafe.Pointer(c))
+	return C.GoString(C.quickasr_language_name(c))
+}
+
+// LanguageCode: code ("zh") of a language given by code or name, in any case; "" if it is none.
+func LanguageCode(language string) string {
+	c := C.CString(language)
+	defer C.free(unsafe.Pointer(c))
+	return C.GoString(C.quickasr_language_code(c))
+}
+
 // Version of the C library ("dev" for a source build).
 func Version() string { return C.GoString(C.quickasr_version()) }
 
@@ -347,9 +361,7 @@ func LoadModel(path string, opts *ModelOptions) (*Model, error) {
 		device: C.GoString(C.quickasr_model_device(m)),
 		calls:  map[*cancelFlag]struct{}{},
 	}
-	for _, l := range strings.Split(C.GoString(C.quickasr_model_languages(m)), ",") {
-		model.languages = append(model.languages, strings.TrimSpace(l))
-	}
+	model.languages = strings.Split(C.GoString(C.quickasr_model_languages(m)), ",")
 	runtime.SetFinalizer(model, (*Model).Close)
 	return model, nil
 }
@@ -397,7 +409,7 @@ func (m *Model) Name() string { return m.name }
 // Device: "cpu" or "gpu", where it actually runs.
 func (m *Model) Device() string { return m.device }
 
-// Languages: what the Language options accept.
+// Languages: codes of the languages the Language options accept ("zh", "en", ...); LanguageName names one.
 func (m *Model) Languages() []string { return append([]string(nil), m.languages...) }
 
 // Cancel stops the transcriptions and the stream running on the model.

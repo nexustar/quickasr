@@ -260,7 +260,11 @@ test('model', needModel, async (t) => {
   await t.test('info', () => {
     assert.match(model.name, /qwen|cohere/);
     assert.match(model.device, /cpu|gpu/);
-    assert.ok(model.languages.includes('English') || model.languages.includes('en'), String(model.languages));
+    assert.ok(model.languages.includes('en'), String(model.languages));
+    assert.ok(model.languages.every((l) => q.languageName(l)), String(model.languages));
+    assert.equal(q.languageName('en'), 'English');
+    assert.equal(q.languageCode(' english '), 'en');
+    assert.equal(q.languageCode('xx'), null);
   });
 
   await t.test('default device', async () => {

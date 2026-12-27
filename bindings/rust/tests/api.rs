@@ -139,7 +139,12 @@ fn with_model() {
     drop(s);
     let bad = TranscribeOptions { sample_rate: 100, ..Default::default() };
     assert_eq!(m.transcribe(&x, &bad).unwrap_err().status, Status::Invalid);
-    assert!(m.languages().iter().any(|l| l == "English" || l == "en"), "{:?}", m.languages());
+    let languages = m.languages();
+    assert!(languages.iter().any(|l| l == "en"), "{:?}", languages);
+    assert!(languages.iter().all(|l| quickasr::language_name(l).is_some()), "{:?}", languages);
+    assert_eq!(quickasr::language_name("en").as_deref(), Some("English"));
+    assert_eq!(quickasr::language_code(" english ").as_deref(), Some("en"));
+    assert_eq!(quickasr::language_code("xx"), None);
 
     // stream, pushed from another thread while this one reads
     let s = m.stream(&StreamOptions::default()).unwrap();

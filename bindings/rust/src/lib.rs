@@ -127,6 +127,22 @@ fn ptr_of(s: &Option<CString>) -> *const c_char {
     s.as_ref().map_or(ptr::null(), |c| c.as_ptr())
 }
 
+fn language_lookup(language: &str, f: unsafe extern "C" fn(*const c_char) -> *const c_char) -> Option<String> {
+    let c = CString::new(language).ok()?;
+    let p = unsafe { f(c.as_ptr()) };
+    (!p.is_null()).then(|| cstr(p))
+}
+
+/// English name ("Chinese") of a language given by code or name, in any case; `None` if it is none.
+pub fn language_name(language: &str) -> Option<String> {
+    language_lookup(language, sys::quickasr_language_name)
+}
+
+/// Code ("zh") of a language given by code or name, in any case; `None` if it is none.
+pub fn language_code(language: &str) -> Option<String> {
+    language_lookup(language, sys::quickasr_language_code)
+}
+
 /// The C library's version ("0.6.0").
 pub fn version() -> String {
     cstr(unsafe { sys::quickasr_version() })
@@ -412,10 +428,10 @@ impl Model {
         cstr(unsafe { sys::quickasr_model_device(self.ptr()) })
     }
 
-    /// What the `language` options accept.
+    /// Codes of the languages the `language` options accept ("zh", "en", ...); [`language_name`] names one.
     pub fn languages(&self) -> Vec<String> {
         let csv = cstr(unsafe { sys::quickasr_model_languages(self.ptr()) });
-        csv.split(',').map(|l| l.trim().to_string()).collect()
+        csv.split(',').map(str::to_string).collect()
     }
 
     /// Stop the transcription or stream running on the model (from another thread).

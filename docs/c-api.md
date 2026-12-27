@@ -153,6 +153,19 @@ never two at once; `fn` must not call into the library. A failing call's
 Without one it is the CLI's default: the GPU on Apple silicon in a GPU build, else the CPU.
 `quickasr_model_device` tells which of the two a model runs on.
 
+## Languages
+
+The `language` options take a code (`zh`), a locale that starts with one (`zh-CN`,
+`en_US`, `zh-Hant-TW`: the region and script are ignored) or an English name (`Chinese`), in any case;
+`NULL` lets the model detect it (so do `""` and `"auto"`). `quickasr_model_languages` gives the codes a model takes,
+comma-separated and nothing else (`zh,en,yue,...`): Qwen3-ASR has 30, Cohere 14. For a
+language menu, split it and show `quickasr_language_name(code)`; store the code.
+`quickasr_language_code` gives the code of either form (`" chinese "` → `zh`), both return
+`NULL` for what is no language of any model. A language the model lacks fails with
+`QUICKASR_ERR_UNSUPPORTED`. In the bindings: `model.languages` with `languageName` /
+`languageCode` (Node), `language_name` / `language_code` (Python, Rust), `LanguageName` /
+`LanguageCode` (Go). The table is `src/quickasr_lang.c`.
+
 ## GPU failures
 
 If a GPU computation fails (out of GPU memory, usually), the call fails with

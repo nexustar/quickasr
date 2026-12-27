@@ -156,6 +156,8 @@ _DECLARATIONS = {
     "quickasr_model_name": (c_char_p, [c_void_p]),
     "quickasr_model_device": (c_char_p, [c_void_p]),
     "quickasr_model_languages": (c_char_p, [c_void_p]),
+    "quickasr_language_name": (c_char_p, [c_char_p]),
+    "quickasr_language_code": (c_char_p, [c_char_p]),
     "quickasr_model_stats": (c_int, [c_void_p, POINTER(Stats)]),
     "quickasr_transcribe_params_init": (None, [POINTER(TranscribeParams), c_size_t]),
     "quickasr_transcribe": (c_int, [c_void_p, POINTER(c_float), c_size_t, POINTER(TranscribeParams), _out]),

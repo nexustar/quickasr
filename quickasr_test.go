@@ -209,7 +209,8 @@ func TestModel(t *testing.T) {
 	if text, err := m.Transcribe(ctx, x, &TranscribeOptions{Segment: 5 * time.Second}); err != nil || text == "" {
 		t.Errorf("Transcribe in segments: %q %v", text, err)
 	}
-	if l := m.Languages(); !slices.Contains(l, "English") && !slices.Contains(l, "en") {
+	if l := m.Languages(); !slices.Contains(l, "en") || LanguageName(l[len(l)-1]) == "" ||
+		LanguageName("en") != "English" || LanguageCode(" english ") != "en" || LanguageCode("xx") != "" {
 		t.Errorf("Languages: %q", l)
 	}
 

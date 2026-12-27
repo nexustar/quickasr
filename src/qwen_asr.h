@@ -332,12 +332,15 @@ void qwen_set_stream_update_callback(qwen_ctx_t *ctx, qwen_stream_update_cb cb, 
  * Returns 0 on success, -1 on allocation/encoding errors. */
 int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt);
 
-/* Set optional forced language. Pass NULL or "" to clear.
- * Returns 0 on success, -1 if language is unsupported. */
+/* Set optional forced language: a code ("zh") or English name ("Chinese") of
+ * quickasr_lang.h; NULL or "" clears it. Returns 0 on success, -1 if the
+ * loaded model does not have the language. */
 int qwen_set_force_language(qwen_ctx_t *ctx, const char *language);
 
-/* Comma-separated supported language names for --language. */
-const char *qwen_supported_languages_csv(void);
+/* The languages the loaded model takes, in out: their codes "zh,en,..." for
+ * programs, or with_names "Chinese (zh), English (en), ..." for messages
+ * (640 bytes hold either). */
+void qa_supported_languages(const qwen_ctx_t *ctx, int with_names, char *out, size_t cap);
 
 /* Transcribe a WAV file, returns allocated string (caller must free) */
 char *qwen_transcribe(qwen_ctx_t *ctx, const char *wav_path);

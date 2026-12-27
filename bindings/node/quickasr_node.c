@@ -197,6 +197,27 @@ static napi_value js_version(napi_env env, napi_callback_info info) {
     return str_or_null(env, quickasr_version());
 }
 
+/* languageName(language), languageCode(language): a string, or null if it is no language. */
+static napi_value language_lookup(napi_env env, napi_callback_info info,
+                                  const char *(*lookup)(const char *)) {
+    size_t argc = 1;
+    napi_value argv[1];
+    NAPI_OK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    char *s = argc > 0 ? get_string(env, argv[0]) : NULL;
+    if (!s) return NULL;
+    napi_value out = str_or_null(env, lookup(s));
+    free(s);
+    return out;
+}
+
+static napi_value js_language_name(napi_env env, napi_callback_info info) {
+    return language_lookup(env, info, quickasr_language_name);
+}
+
+static napi_value js_language_code(napi_env env, napi_callback_info info) {
+    return language_lookup(env, info, quickasr_language_code);
+}
+
 static napi_value js_set_log_level(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -994,6 +1015,8 @@ NAPI_MODULE_INIT() {
         napi_callback fn;
     } fns[] = {
         {"version", js_version},
+        {"languageName", js_language_name},
+        {"languageCode", js_language_code},
         {"setLogLevel", js_set_log_level},
         {"setLogCallback", js_set_log_callback},
         {"setThreads", js_set_threads},

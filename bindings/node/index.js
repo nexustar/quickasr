@@ -248,6 +248,8 @@ exports.Stream = Stream;
 exports.findModel = findModel;
 exports.downloadModel = downloadModel;
 exports.version = () => addon().version();
+exports.languageName = (language) => addon().languageName(language);
+exports.languageCode = (language) => addon().languageCode(language);
 exports.setLogLevel = (level) => addon().setLogLevel(level);
 exports.setLogCallback = (fn) => addon().setLogCallback(fn);
 exports.setThreads = (n) => addon().setThreads(n);

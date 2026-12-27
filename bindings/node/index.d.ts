@@ -29,7 +29,7 @@ export interface ModelOptions {
 }
 
 export interface TranscribeOptions {
-  /** Force the language: a name ("Chinese") or code ("zh"); detected if omitted. */
+  /** Force the language: a code ("zh") or name ("Chinese") of Model.languages; detected if omitted. */
   language?: string;
   /** Context that biases spelling (Qwen only). */
   prompt?: string;
@@ -97,7 +97,7 @@ export class Model {
   readonly name: string;
   /** "cpu" or "gpu": where it actually runs. */
   readonly device: string;
-  /** What the language options accept. */
+  /** Codes of the languages the language options accept ("zh", "en", ...); languageName() names one. */
   readonly languages: string[];
   /** audio: mono samples (16 kHz, or options.sampleRate), a WAV file path, or WAV bytes. */
   transcribe(audio: Float32Array | Int16Array | string | Uint8Array, options?: TranscribeOptions): Promise<string>;
@@ -172,6 +172,10 @@ export interface ModelInfo {
 }
 export function listModels(): ModelInfo[];
 export function version(): string;
+/** English name ("Chinese") of a language given by code or name, in any case; null if it is none. */
+export function languageName(language: string): string | null;
+/** Code ("zh") of a language given by code or name, in any case; null if it is none. */
+export function languageCode(language: string): string | null;
 /** What the library reports: 0 errors only (default), 1 info, 2 debug; to stderr, or setLogCallback's function. */
 export function setLogLevel(level: number): void;
 /**

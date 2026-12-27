@@ -37,7 +37,7 @@ from ._lib import BusyError, CancelledError, Error, NotFoundError, check, lib, p
 __all__ = [
     "BusyError", "CancelToken", "CancelledError", "Device", "Error", "Model", "ModelInfo",
     "NotFoundError", "Stats", "Stream", "Update", "decode_wav", "devices", "download_model",
-    "find_model", "models", "read_wav",
+    "find_model", "language_code", "language_name", "models", "read_wav",
     "set_log_callback", "set_log_level", "set_threads", "version",
 ]
 
@@ -86,6 +86,18 @@ class Update(NamedTuple):
 def version() -> str:
     """Version of the C library."""
     return lib.quickasr_version().decode()
+
+
+def language_name(language: str) -> Optional[str]:
+    """English name ("Chinese") of a language given by code or name, in any case; None if it is none."""
+    name = lib.quickasr_language_name(language.encode())
+    return name.decode() if name else None
+
+
+def language_code(language: str) -> Optional[str]:
+    """Code ("zh") of a language given by code or name, in any case; None if it is none."""
+    code = lib.quickasr_language_code(language.encode())
+    return code.decode() if code else None
 
 
 def set_log_level(level: int) -> None:
@@ -427,8 +439,8 @@ class Model(_Handle):
         self.name: str = lib.quickasr_model_name(p).decode()
         #: "cpu" or "gpu": where it actually runs
         self.device: str = lib.quickasr_model_device(p).decode()
-        #: What the language options accept
-        self.languages: list[str] = [l.strip() for l in lib.quickasr_model_languages(p).decode().split(",")]
+        #: Codes of the languages the language options accept ("zh", "en", ...); language_name() names one
+        self.languages: list[str] = lib.quickasr_model_languages(p).decode().split(",")
 
     def __repr__(self) -> str:
         return f"<quickasr.Model {self.name} on {self.device}{'' if self._pointer else ', closed'}>"

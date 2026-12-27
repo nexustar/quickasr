@@ -198,8 +198,16 @@ QUICKASR_API const char *quickasr_model_name(const quickasr_model *model);
 /* "cpu" or "gpu": where the model actually runs. */
 QUICKASR_API const char *quickasr_model_device(const quickasr_model *model);
 
-/* Comma-separated languages the `language` options accept. */
+/* The languages the model's `language` options accept: their codes, comma-separated
+ * and nothing else ("zh,en,yue,..."). Valid until the model is freed. */
 QUICKASR_API const char *quickasr_model_languages(const quickasr_model *model);
+
+/* English name ("Chinese") and code ("zh") of a language, given as either or as a
+ * locale ("zh-CN", "en_US": its first part counts), in any case: the name to show for
+ * a code of quickasr_model_languages(), and the code of what a user typed or the
+ * system is set to. NULL if it is no language of any model. */
+QUICKASR_API const char *quickasr_language_name(const char *language);
+QUICKASR_API const char *quickasr_language_code(const char *language);
 
 typedef struct {
     uint32_t struct_size;    /* set by the caller to sizeof(quickasr_stats) */
@@ -219,8 +227,8 @@ QUICKASR_API int quickasr_model_stats(const quickasr_model *model, quickasr_stat
 
 typedef struct {
     uint32_t struct_size;    /* sizeof(quickasr_transcribe_params), set by _init */
-    const char *language;    /* NULL = detect (Qwen: an English name like
-                                "Chinese"; Cohere: a code or name) */
+    const char *language;    /* NULL = detect; else a code ("zh"), locale ("zh-CN") or
+                                English name ("Chinese") of quickasr_model_languages() */
     const char *prompt;      /* context text, Qwen only; NULL = none */
     float segment_sec;       /* 0 = decode the whole audio at once (default);
                                 > 0 = split into segments of about this long */

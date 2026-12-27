@@ -9,6 +9,7 @@
 
 #include "qwen_asr.h"
 #include "cohere_asr.h"
+#include "quickasr_lang.h"
 #include "quickasr_kernels.h"
 #include "qwen_ggml.h"
 #include "quickasr_safetensors.h"
@@ -87,35 +88,20 @@ void qwen_set_stream_update_callback(qwen_ctx_t *ctx, qwen_stream_update_cb cb, 
     ctx->stream_update_cb_userdata = userdata;
 }
 
-static const char *QWEN_SUPPORTED_LANGUAGES[] = {
-    "Chinese", "English", "Cantonese", "Arabic", "German", "French",
-    "Spanish", "Portuguese", "Indonesian", "Italian", "Korean", "Russian",
-    "Thai", "Vietnamese", "Japanese", "Turkish", "Hindi", "Malay", "Dutch",
-    "Swedish", "Danish", "Finnish", "Polish", "Czech", "Filipino",
-    "Persian", "Greek", "Romanian", "Hungarian", "Macedonian"
-};
-
-/* --language also takes the ISO 639 code of each */
-static const char *const QA_LANGUAGE_CODES[][2] = {
-    {"zh", "Chinese"}, {"en", "English"}, {"yue", "Cantonese"}, {"ar", "Arabic"},
-    {"de", "German"}, {"fr", "French"}, {"es", "Spanish"}, {"pt", "Portuguese"},
-    {"id", "Indonesian"}, {"it", "Italian"}, {"ko", "Korean"}, {"ru", "Russian"},
-    {"th", "Thai"}, {"vi", "Vietnamese"}, {"ja", "Japanese"}, {"tr", "Turkish"},
-    {"hi", "Hindi"}, {"ms", "Malay"}, {"nl", "Dutch"}, {"sv", "Swedish"},
-    {"da", "Danish"}, {"fi", "Finnish"}, {"pl", "Polish"}, {"cs", "Czech"},
-    {"fil", "Filipino"}, {"tl", "Filipino"}, {"fa", "Persian"}, {"el", "Greek"},
-    {"ro", "Romanian"}, {"hu", "Hungarian"}, {"mk", "Macedonian"},
-};
-
-static const char *QWEN_SUPPORTED_LANGUAGES_CSV =
-    "Chinese,English,Cantonese,Arabic,German,French,Spanish,Portuguese,"
-    "Indonesian,Italian,Korean,Russian,Thai,Vietnamese,Japanese,Turkish,"
-    "Hindi,Malay,Dutch,Swedish,Danish,Finnish,Polish,Czech,Filipino,"
-    "Persian,Greek,Romanian,Hungarian,Macedonian (or codes zh,en,yue,ar,de,fr,es,pt,id,it,"
-    "ko,ru,th,vi,ja,tr,hi,ms,nl,sv,da,fi,pl,cs,fil,fa,el,ro,hu,mk)";
-
-const char *qwen_supported_languages_csv(void) {
-    return QWEN_SUPPORTED_LANGUAGES_CSV;
+void qa_supported_languages(const qwen_ctx_t *ctx, int with_names, char *out, size_t cap) {
+    size_t n = 0;
+    if (cap) out[0] = '\0';
+    for (int i = 0; i < QA_N_LANGS; i++) {
+        const qa_lang_t *l = &QA_LANGS[i];
+        if (ctx && ctx->cohere && !cohere_has_language(l->code)) continue;
+        int w = with_names ? snprintf(out + n, cap - n, "%s%s (%s)", n ? ", " : "", l->name, l->code)
+                           : snprintf(out + n, cap - n, "%s%s", n ? "," : "", l->code);
+        if (w < 0 || (size_t)w >= cap - n) {   /* never a cut entry */
+            out[n] = '\0';
+            return;
+        }
+        n += (size_t)w;
+    }
 }
 
 static void reset_prompt_cache(qwen_ctx_t *ctx) {
@@ -149,53 +135,20 @@ int qwen_set_prompt(qwen_ctx_t *ctx, const char *prompt) {
     return 0;
 }
 
-static int normalize_language_name(const char *language, char *out, size_t out_cap) {
-    if (!language || !out || out_cap < 2) return -1;
-
-    while (*language && isspace((unsigned char)*language)) language++;
-    size_t len = strlen(language);
-    while (len > 0 && isspace((unsigned char)language[len - 1])) len--;
-    if (len == 0 || len + 1 > out_cap) return -1;
-
-    out[0] = (char)toupper((unsigned char)language[0]);
-    for (size_t i = 1; i < len; i++) {
-        out[i] = (char)tolower((unsigned char)language[i]);
-    }
-    out[len] = '\0';
-    return 0;
-}
-
-static int is_supported_language(const char *language) {
-    int n = (int)(sizeof(QWEN_SUPPORTED_LANGUAGES) / sizeof(QWEN_SUPPORTED_LANGUAGES[0]));
-    for (int i = 0; i < n; i++) {
-        if (strcmp(language, QWEN_SUPPORTED_LANGUAGES[i]) == 0) return 1;
-    }
-    return 0;
-}
-
 int qwen_set_force_language(qwen_ctx_t *ctx, const char *language) {
     if (!ctx) return -1;
-    if (ctx->cohere) return cohere_set_language(ctx->cohere, language);
-
-    if (!language || language[0] == '\0') {
-        free(ctx->force_language);
-        ctx->force_language = NULL;
-        reset_prompt_cache(ctx);
-        return 0;
+    const qa_lang_t *lang = NULL;
+    if (!qa_lang_is_auto(language)) {
+        lang = qa_lang_find(language);
+        if (!lang) return -1;
     }
+    if (ctx->cohere) return cohere_set_language(ctx->cohere, lang ? lang->code : NULL);
 
-    char normalized[64];
-    if (normalize_language_name(language, normalized, sizeof(normalized)) != 0) return -1;
-    for (size_t i = 0; i < sizeof(QA_LANGUAGE_CODES) / sizeof(QA_LANGUAGE_CODES[0]); i++)
-        if (strcasecmp(normalized, QA_LANGUAGE_CODES[i][0]) == 0) {
-            snprintf(normalized, sizeof(normalized), "%s", QA_LANGUAGE_CODES[i][1]);
-            break;
-        }
-    if (!is_supported_language(normalized)) return -1;
-
-    char *dup = strdup(normalized);
-    if (!dup) return -1;
-
+    char *dup = NULL;
+    if (lang) {
+        dup = strdup(lang->name);
+        if (!dup) return -1;
+    }
     free(ctx->force_language);
     ctx->force_language = dup;
     reset_prompt_cache(ctx);
@@ -1802,10 +1755,9 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
 
     const qwen_tokenizer_t *tokenizer = ctx->tokenizer;
     if (lang_upd) {
-        int n_names = (int)(sizeof(QWEN_SUPPORTED_LANGUAGES) / sizeof(QWEN_SUPPORTED_LANGUAGES[0]));
-        for (int i = 0; i < n_names && n_lang_tab < 32; i++) {
+        for (int i = 0; i < QA_N_LANGS && n_lang_tab < 32; i++) {
             char t[64];
-            snprintf(t, sizeof(t), "language %s", QWEN_SUPPORTED_LANGUAGES[i]);
+            snprintf(t, sizeof(t), "language %s", QA_LANGS[i].name);
             int n = 0;
             int *tk = qwen_tokenizer_encode(tokenizer, t, &n);
             if (tk && n >= 2 && n - 1 <= 6) {
@@ -2668,7 +2620,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                     if (now < 0) for (int k = 0; k < n_lang_tab && now < 0; k++) if (lang_tab[k][0] == probe_lang_token) now = k;
                     if (li >= 0 && li != now) {
                         cur_lang = li;
-                        STREAM_EVENT("language -> %s", QWEN_SUPPORTED_LANGUAGES[lang_tab_name[li]]);
+                        STREAM_EVENT("language -> %s", QA_LANGS[lang_tab_name[li]].name);
                     }
                 }
                 if (probe_log) {

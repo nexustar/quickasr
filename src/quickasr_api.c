@@ -18,6 +18,7 @@
 #include "quickasr_kernels.h"
 #include "quickasr_fs.h"
 #include "quickasr_gguf.h"
+#include "quickasr_lang.h"
 #include "quickasr_models.h"
 #include "quickasr_resample.h"
 #include "cohere_asr.h"
@@ -363,6 +364,7 @@ int quickasr_list_models(char **out_json) {
 struct quickasr_model {
     qwen_ctx_t *ctx;
     char *device;
+    char languages[160];       /* codes its `language` options take, comma-separated */
     quickasr_stream *active;   /* stream running on it (guarded by g_mu) */
     int offline_running;       /* quickasr_transcribe running on it (guarded by g_mu) */
     quickasr_stats stats;      /* of the last call (guarded by g_mu) */
@@ -418,6 +420,7 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
     }
     int frames = (int)(p.enc_window_sec * 100.0f + 0.5f);
     m->ctx->config.enc_n_window_infer = frames < 100 ? 100 : frames > 800 ? 800 : frames;
+    qa_supported_languages(m->ctx, 0, m->languages, sizeof(m->languages));
     *out_model = m;
     return QUICKASR_OK;
 }
@@ -466,7 +469,17 @@ const char *quickasr_model_device(const quickasr_model *model) {
 
 const char *quickasr_model_languages(const quickasr_model *model) {
     if (!model) return NULL;
-    return model->ctx->cohere ? cohere_supported_languages_csv() : qwen_supported_languages_csv();
+    return model->languages;
+}
+
+const char *quickasr_language_name(const char *language) {
+    const qa_lang_t *l = qa_lang_find(language);
+    return l ? l->name : NULL;
+}
+
+const char *quickasr_language_code(const char *language) {
+    const qa_lang_t *l = qa_lang_find(language);
+    return l ? l->code : NULL;
 }
 
 int quickasr_model_stats(const quickasr_model *model, quickasr_stats *out_stats) {
@@ -500,10 +513,12 @@ static int apply_text_opts(qwen_ctx_t *ctx, const char *language, const char *pr
     prompt = nonempty(prompt);
     if (ctx->cohere && prompt)
         return fail(QUICKASR_ERR_UNSUPPORTED, "Cohere models take no prompt");
-    if (qwen_set_force_language(ctx, language) != 0)
+    if (qwen_set_force_language(ctx, language) != 0) {
+        char supported[640];
+        qa_supported_languages(ctx, 1, supported, sizeof(supported));
         return fail(QUICKASR_ERR_UNSUPPORTED, "language \"%s\" is not supported; supported: %s",
-                    language, ctx->cohere ? cohere_supported_languages_csv()
-                                          : qwen_supported_languages_csv());
+                    language, supported);
+    }
     if (qwen_set_prompt(ctx, prompt) != 0)
         return fail(QUICKASR_ERR_NOMEM, "cannot set the prompt");
     qwen_set_token_callback(ctx, NULL, NULL);

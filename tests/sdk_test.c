@@ -296,7 +296,30 @@ int main(int argc, char **argv) {
     if (rc) return 1;
     printf("     %s on %s, %.0f ms\n", quickasr_model_name(model), quickasr_model_device(model),
            now_ms() - t0);
-    check(strlen(quickasr_model_languages(model)) > 10, "languages");
+    {   /* codes only, each with a name */
+        const char *list = quickasr_model_languages(model);
+        int n = 0, named = 0;
+        while (*list) {
+            char code[16];
+            size_t len = strcspn(list, ",");
+            snprintf(code, sizeof(code), "%.*s", (int)len, list);
+            const char *same = quickasr_language_code(code);
+            named += quickasr_language_name(code) && same && strcmp(same, code) == 0;
+            n++;
+            list += len + (list[len] == ',');
+        }
+        check(n >= 14 && named == n, "languages: codes with names");
+        check(strcmp(quickasr_language_name("ZH"), "Chinese") == 0 &&
+              strcmp(quickasr_language_code(" chinese "), "zh") == 0 &&
+              strcmp(quickasr_language_code("tl"), "fil") == 0 &&
+              strcmp(quickasr_language_code("zh-CN"), "zh") == 0 &&
+              strcmp(quickasr_language_code("en_US"), "en") == 0 &&
+              strcmp(quickasr_language_code("zh-Hant-TW"), "zh") == 0 &&
+              strcmp(quickasr_language_code("yue-HK"), "yue") == 0 &&
+              !quickasr_language_code("Chinese-CN") &&
+              !quickasr_language_code("eng-US") && !quickasr_language_code("zh CN") &&
+              !quickasr_language_code("xx") && !quickasr_language_name(NULL), "language names and codes");
+    }
 
     /* Offline */
     quickasr_transcribe_params tp;
@@ -315,6 +338,13 @@ int main(int argc, char **argv) {
     rc = quickasr_transcribe(model, audio, n, NULL, &text);
     check(rc == 0 && text && strlen(text) > 10, "transcribe");
     char *offline = text ? strdup(text) : strdup("");
+    quickasr_free(text);
+    quickasr_transcribe_params_init(&tp, sizeof tp);
+    tp.language = " Auto ";
+    text = NULL;
+    rc = quickasr_transcribe(model, audio, n, &tp, &text);
+    check(rc == 0 && text && strcmp(text, offline) == 0 && !quickasr_language_code("auto"),
+          "transcribe: language \"auto\" detects it");
     quickasr_free(text);
     quickasr_stats st;
     memset(&st, 0, sizeof st);

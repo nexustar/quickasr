@@ -189,7 +189,11 @@ class WithModel(unittest.TestCase):
 
     def test_info(self):
         self.assertRegex(self.model.name, "qwen|cohere")
-        self.assertTrue({"English", "en"} & set(self.model.languages))
+        self.assertIn("en", self.model.languages)
+        self.assertTrue(all(quickasr.language_name(l) for l in self.model.languages), self.model.languages)
+        self.assertEqual(quickasr.language_name("en"), "English")
+        self.assertEqual(quickasr.language_code(" english "), "en")
+        self.assertIsNone(quickasr.language_code("xx"))
 
     def test_transcribe(self):
         m = self.model

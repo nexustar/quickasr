@@ -212,7 +212,8 @@ static void usage(const char *prog) {
     fprintf(o, "                             on by default with --stdin --stream, off otherwise\n");
     fprintf(o, "  --no-skip-silence          Turn it off for --stdin --stream\n");
     fprintf(o, "  --prompt <text>            System prompt for biasing (example: \"Preserve spelling: CPU, CUDA, PostgreSQL, Redis\")\n");
-    fprintf(o, "  --language <lang>          Force the language: a name (Chinese) or code (zh);\n");
+    fprintf(o, "  --language <lang>          Force the language: a name (Chinese), code (zh)\n");
+    fprintf(o, "                             or locale (zh-CN);\n");
     fprintf(o, "                             detected if omitted\n");
     fprintf(o, "  --monitor     Show inline Unicode symbols on stderr (streaming diagnostics)\n");
     fprintf(o, "  --debug       Debug output (per-layer details)\n");
@@ -578,7 +579,8 @@ int main(int argc, char **argv) {
         return error("failed", "cannot set the --prompt text");
     }
     if (force_language && qwen_set_force_language(ctx, force_language) != 0) {
-        const char *supported = ctx->cohere ? cohere_supported_languages_csv() : qwen_supported_languages_csv();
+        char supported[640];
+        qa_supported_languages(ctx, 1, supported, sizeof(supported));
         int rc = error("unsupported_language", "unsupported language for --language: %s; supported: %s",
                        force_language, supported);
         qwen_free(ctx);

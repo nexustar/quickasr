@@ -122,5 +122,11 @@ func SetLogLevel(level int) { engine.SetLogLevel(level) }
 // threads too, never two at once; fn must not call this package, and the library waits for it.
 func SetLogCallback(fn func(line string)) { engine.SetLogCallback(fn) }
 
+// LanguageName: English name ("Chinese") of a language given by code or name, in any case; "" if it is none.
+func LanguageName(language string) string { return engine.LanguageName(language) }
+
+// LanguageCode: code ("zh") of a language given by code or name, in any case; "" if it is none.
+func LanguageCode(language string) string { return engine.LanguageCode(language) }
+
 // Version of the C library ("dev" for a source build).
 func Version() string { return engine.Version() }
