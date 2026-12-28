@@ -89,7 +89,11 @@ fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) 
             println!("cargo:rustc-link-search=native={}", build.join(dir).display());
             println!("cargo:rustc-link-lib=static:+verbatim={name}.a");
         }
-        println!("cargo:rustc-link-lib=stdc++");
+        // Static, else the program needs MinGW's libstdc++-6.dll
+        let stdcxx = b.get_compiler().to_command().arg("-print-file-name=libstdc++.a").output().unwrap().stdout;
+        let stdcxx = String::from_utf8(stdcxx).unwrap();
+        std::fs::copy(stdcxx.trim(), out.join("libstdc++.a")).expect("no libstdc++.a");
+        println!("cargo:rustc-link-lib=static=stdc++");
         println!("cargo:rustc-link-lib=advapi32");
         return;
     }

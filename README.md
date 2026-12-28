@@ -17,8 +17,7 @@ quickasr audio.mp3            # the text goes to stdout
 
 Or without Node: download `quickasr-<version>-<platform>.tar.gz` (Windows: `.zip`) from
 [GitHub Releases](https://github.com/nexustar/quickasr/releases), extract it, and put the
-folder on `PATH` (keep its files together: on Linux and Windows the GPU libraries sit
-next to the binary). A macOS browser download is quarantined; clear it with
+folder on `PATH`. A macOS browser download is quarantined; clear it with
 `xattr -d com.apple.quarantine quickasr`.
 
 Or build from source:

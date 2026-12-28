@@ -1,7 +1,7 @@
 #!/bin/bash
-# Package the CLI the build script just put in dist/cli-<key>/ (the binary, on
-# Linux and Windows the ggml libraries next to it, the licenses) as
-# dist/quickasr-<version>-<key>.tar.gz (.zip on Windows), a GitHub release asset.
+# Package the CLI the build script just put in dist/cli-<key>/ (the binary and
+# the licenses) as dist/quickasr-<version>-<key>.tar.gz (.zip on Windows), a GitHub
+# release asset.
 #
 # usage: scripts/package-cli.sh <key>
 # env:   VERSION (else from the tag or git)

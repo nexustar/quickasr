@@ -21,13 +21,16 @@
 //! A [`Model`] is a handle to share: clones and [`Stream`]s keep the model loaded.
 //!
 //! The crate builds the CPU library. The `gpu` feature adds the GPU (Metal on macOS, Vulkan on
-//! Linux and Windows), linked into the program: no files to ship, and it still runs, on the CPU,
-//! where there is no Vulkan driver. Building it needs CMake, on Linux and Windows also `patch`
+//! Linux and Windows), linked into the program: no GPU libraries to ship, and it still runs, on the
+//! CPU, where there is no Vulkan driver. Building it needs CMake, on Linux and Windows also `patch`
 //! and Python, and downloads a pinned ggml (unless `GGML_SRC` names a patched checkout). On
 //! macOS, without Xcode's Metal Toolchain, compiling the shaders is left to the first GPU run.
 //! On Windows the crate builds with the gnu toolchain, from an MSYS2 UCRT64 shell. The `system`
 //! feature links an installed C library instead (`make gpu-lib install` in the repository),
 //! found with pkg-config.
+//!
+//! On Linux and Windows both builds use the system's OpenBLAS, normally a shared library the
+//! program then needs (on Windows `libopenblas.dll` and the MinGW DLLs that one needs).
 //!
 //! One transcription or stream runs at a time per process; another fails
 //! with [`Status::Busy`].

@@ -17,9 +17,8 @@ Supported platforms:
   Neoverse servers, Apple Silicon under Asahi Linux), glibc >= 2.28.
   Raspberry Pi 3/4 are not supported.
 - On Linux, OpenBLAS is statically linked; the only other runtime dependency
-  is libstdc++ (for the bundled ggml libraries). `--device gpu` runs on the
-  GPU through Vulkan when the system has a Vulkan driver (`libvulkan.so.1`), and
-  on the CPU otherwise.
+  is libstdc++. `--device gpu` runs on the GPU through Vulkan when the system has
+  a Vulkan driver (`libvulkan.so.1`), and on the CPU otherwise.
 - macOS 13.3+ on Apple Silicon or Intel (every Intel Mac that runs macOS 13
   has the AVX2/FMA the binary needs), using the system Accelerate framework.
   On Apple Silicon it runs on the GPU (Metal) by default; `--device cpu` uses
