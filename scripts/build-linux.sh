@@ -66,9 +66,7 @@ rm -rf "$cli"
 mkdir -p "$cli"
 cp quickasr "$cli/"
 for dir in "bindings/node/platforms/$key" "$cli"; do
-    cp LICENSE "$dir/LICENSE"
-    cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
-    cp .ggml/src/LICENSE "$dir/LICENSE-ggml"
+    scripts/copy-licenses.sh "$key" "$dir"
 done
 scripts/package-cli.sh "$key"
 

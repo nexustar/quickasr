@@ -40,9 +40,7 @@ case "$key" in
         sed -i '/^Libs.private/d' "$out/lib/pkgconfig/quickasr.pc"
         ;;
 esac
-cp LICENSE "$out/LICENSE"
-if [ -n "${OPENBLAS_PREFIX:-}" ]; then cp "$OPENBLAS_PREFIX/LICENSE" "$out/LICENSE-OpenBLAS"; fi
-if [ -f .ggml/src/LICENSE ]; then cp .ggml/src/LICENSE "$out/LICENSE-ggml"; fi
+scripts/copy-licenses.sh "$key" "$out"
 
 case "$key" in
     win32-*)

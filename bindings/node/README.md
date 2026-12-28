@@ -125,6 +125,5 @@ were not installed (`--omit=optional`). Add the package to
 
 ## License
 
-MIT. The Linux and Windows binaries statically link OpenBLAS (BSD-3-Clause,
-see `LICENSE-OpenBLAS` in their packages); the Apple Silicon binary statically
-links ggml (MIT, see `LICENSE-ggml`).
+MIT. What the binaries link in (ggml; on Linux and Windows also OpenBLAS, Shaderc
+and more) is listed with its licenses in `THIRD-PARTY-LICENSES` in their packages.

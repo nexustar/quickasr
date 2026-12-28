@@ -79,7 +79,9 @@ CLI goes, as one static program, to the tag's GitHub release as `quickasr-<versi
 (`.zip` on Windows, `scripts/package-cli.sh`); the test job runs that archive's
 binary, which downloads its default model like a first use. The C library goes there too, as
 `libquickasr-<version>-<platform>` (`scripts/package-lib.sh`), and the test job links the Rust crate
-with it.
+with it. The archives, npm platform packages and wheels carry `LICENSE` and `THIRD-PARTY-LICENSES`, which
+`scripts/copy-licenses.sh` puts together from the sources of what is linked in: a new static
+dependency goes there too.
 
 
 ## Converting A Model To GGUF

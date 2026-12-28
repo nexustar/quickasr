@@ -41,8 +41,7 @@ rm -rf "$cli"
 mkdir -p "$cli"
 cp quickasr "$cli/"
 for dir in "bindings/node/platforms/$key" "$cli"; do
-    cp LICENSE "$dir/LICENSE"
-    if [ "$target" = gpu ]; then cp .ggml/src/LICENSE "$dir/LICENSE-ggml"; fi
+    scripts/copy-licenses.sh "$key" "$dir"
 done
 scripts/package-cli.sh "$key"
 
