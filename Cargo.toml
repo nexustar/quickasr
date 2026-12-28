@@ -9,7 +9,8 @@ keywords = ["asr", "speech-to-text", "transcription", "streaming", "qwen"]
 links = "quickasr"
 build = "bindings/rust/build.rs"
 include = ["/src/*.c", "/src/*.h", "/bindings/rust/build.rs", "/bindings/rust/src",
-           "/scripts/build-ggml.sh", "/scripts/ggml-*.patch", "/README.md", "/LICENSE"]
+           "/scripts/build-ggml.sh", "/scripts/ggml-*.patch", "/scripts/hide-symbols.sh",
+           "/README.md", "/LICENSE"]
 # Not on crates.io yet: a git dependency
 publish = false
 

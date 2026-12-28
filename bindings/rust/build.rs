@@ -36,6 +36,7 @@ fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, os: &str, arch: &str) 
     let scripts = root.join("scripts");
     let script = scripts.join("build-ggml.sh");
     println!("cargo:rerun-if-changed={}", script.display());
+    println!("cargo:rerun-if-changed={}", scripts.join("hide-symbols.sh").display());
     for e in std::fs::read_dir(&scripts).unwrap() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == "patch") && p.file_name().unwrap().to_string_lossy().starts_with("ggml-") {
@@ -74,7 +75,7 @@ fn unix_path(p: &Path) -> String {
 
 /// Makes libquickasr.a of `lib` and ggml, except on Windows as one object that defines only the
 /// quickasr_* functions, so that a program can have another ggml too (whisper-rs, llama-cpp-2).
-fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) {
+fn link_with_ggml(b: &cc::Build, root: &Path, lib: &Path, ggml: &Path, out: &Path, os: &str) {
     let build = ggml.join("build");
     println!("cargo:rustc-link-search=native={}", out.display());
     if os == "windows" {
@@ -112,7 +113,7 @@ fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) 
     }
     run("linking ggml", ld.arg(lib).args(ggml.map(|l| build.join("src").join(l))));
     if os != "macos" {
-        run("objcopy", Command::new("objcopy").args(["-w", "--keep-global-symbol=quickasr_*"]).arg(&obj));
+        run("hiding ggml's symbols (scripts/hide-symbols.sh)", Command::new("bash").arg(root.join("scripts/hide-symbols.sh")).arg(&obj));
     }
     let a = out.join("libquickasr.a");
     let _ = std::fs::remove_file(&a);
@@ -246,7 +247,7 @@ fn main() {
         let ggml = out.join("ggml");
         build_ggml(&mut b, &root, &ggml, &os, &arch);
         b.cargo_metadata(false).compile("quickasr_c");
-        link_with_ggml(&b, &out.join("libquickasr_c.a"), &ggml, &out, &os);
+        link_with_ggml(&b, &root, &out.join("libquickasr_c.a"), &ggml, &out, &os);
     } else {
         b.compile("quickasr");
     }

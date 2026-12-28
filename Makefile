@@ -131,7 +131,9 @@ else
 LIB_SHARED = libquickasr.so
 # --exclude-libs: nor those of the static OpenBLAS
 LIB_SHARED_FLAGS = -shared -Wl,-soname,$(LIB_SHARED) -Wl,--exclude-libs,ALL
-LIB_PIC = -fPIC
+# glibc before 2.31 with -ffast-math turns expf into __expf_finite, which later ones do not
+# link: undone, for the static library
+LIB_PIC = -fPIC -U__FINITE_MATH_ONLY__
 endif
 # -fno-common: a tentative definition (int x;) would stay visible in $(LIB_STATIC)
 LIB_CFLAGS = $(LIB_PIC) -fvisibility=hidden -fno-common
@@ -220,7 +222,7 @@ else ifeq ($(OS),Windows_NT)
 	ar rcs $@ $^
 else
 	$(CC) $(CFLAGS) -r -nostdlib -Wl,--force-group-allocation -o libquickasr.o $^ -Wl,--start-group $(LIB_DEPS) $(LIBSTDCXX_NONSHARED) -Wl,--end-group
-	objcopy -w '--keep-global-symbol=quickasr_*' libquickasr.o
+	scripts/hide-symbols.sh libquickasr.o
 	ar rcs $@ libquickasr.o
 	rm libquickasr.o
 endif
