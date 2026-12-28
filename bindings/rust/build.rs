@@ -1,7 +1,9 @@
 // Compiles the C library in src/ (at the repository root, like Cargo.toml) with the
 // flags of the release builds: Accelerate on macOS, OpenBLAS (pkg-config)
 // elsewhere; x86-64-v3 on x86_64. CFLAGS=-march=native tunes it to this machine.
-// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in. With the `system` feature, links an installed libquickasr instead.
+// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in. With the
+// `system` feature, links an installed libquickasr instead; with QUICKASR_DIR, the one of a
+// GitHub release (libquickasr-<version>-<platform>), the only way for the MSVC toolchain.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,9 +52,8 @@ fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, os: &str, arch: &str) 
     }
     // Tentative definitions (int x;) would stay visible in link_with_ggml()
     b.flag("-fno-common");
-    let cflags = format!("{} -fno-common", std::env::var("CFLAGS").unwrap_or_default());
     let mut cmd = Command::new("bash");
-    cmd.arg(unix_path(&script)).arg(unix_path(out)).env("CFLAGS", cflags);
+    cmd.arg(unix_path(&script)).arg(unix_path(out));
     if os == "macos" {
         cmd.env("QUICKASR_METAL_SOURCE", if metal { "0" } else { "1" })
             .env("CMAKE_OSX_ARCHITECTURES", if arch == "aarch64" { "arm64" } else { arch });
@@ -117,6 +118,11 @@ fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) 
     let _ = std::fs::remove_file(&a);
     run("ar", b.get_archiver().arg("rcs").arg(&a).arg(&obj));
     println!("cargo:rustc-link-lib=static=quickasr");
+    link_gpu_deps(os);
+}
+
+/// What the GPU path needs of the system, on macOS and Linux.
+fn link_gpu_deps(os: &str) {
     if os == "macos" {
         for f in ["Metal", "MetalKit", "Foundation"] {
             println!("cargo:rustc-link-lib=framework={f}");
@@ -128,7 +134,36 @@ fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) 
     }
 }
 
+/// Links the library of a release archive, unpacked in `dir`: the static one, or on Windows
+/// quickasr.dll, which the program must ship (its directory: DEP_QUICKASR_RUNTIME_DIR).
+fn link_prebuilt(dir: &Path, out: &Path, os: &str) {
+    let lib = dir.join("lib");
+    let name = if os == "windows" { "quickasr.dll" } else { "libquickasr.a" };
+    let file = lib.join(name);
+    assert!(file.is_file(), "QUICKASR_DIR: no {}", file.display());
+    println!("cargo:rerun-if-changed={}", file.display());
+    // From a directory without the shared library, which macOS' linker would prefer. cargo run
+    // and cargo test find the DLL in the search paths inside the target directory.
+    std::fs::copy(&file, out.join(name)).unwrap();
+    println!("cargo:rustc-link-search=native={}", out.display());
+    if os == "windows" {
+        println!("cargo:rustc-cfg=quickasr_dll"); // sys.rs names the DLL: no import library
+        println!("cargo:runtime_dir={}", lib.display());
+        return;
+    }
+    println!("cargo:rustc-link-lib=static=quickasr");
+    link_gpu_deps(os);
+    if os == "macos" {
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+    } else {
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=pthread");
+    }
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(quickasr_dll)");
+    println!("cargo:rerun-if-env-changed=QUICKASR_DIR");
     if std::env::var_os("CARGO_FEATURE_SYSTEM").is_some() {
         pkg_config::probe_library("quickasr").expect("the `system` feature needs an installed libquickasr (make gpu-lib install)");
         return;
@@ -138,6 +173,16 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    if let Some(dir) = std::env::var_os("QUICKASR_DIR").filter(|d| !d.is_empty()) {
+        link_prebuilt(Path::new(&dir), &out, &os);
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        panic!(
+            "quickasr's C code does not build with MSVC: unpack libquickasr-<version>-win32-x64.zip from \
+             https://github.com/nexustar/quickasr/releases and set QUICKASR_DIR to its directory"
+        );
+    }
     let gpu = std::env::var_os("CARGO_FEATURE_GPU").is_some();
     if gpu && !matches!(os.as_str(), "macos" | "linux" | "windows") {
         panic!("the `gpu` feature builds for macOS, Linux and Windows (gnu toolchain) only");

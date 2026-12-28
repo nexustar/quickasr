@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+int qwen_verbose;   /* qwen_asr.c's */
+
 #define N 67    /* vector blocks and a scalar tail */
 
 static int check(const char *what, const float *got, const float *a, const float *b) {

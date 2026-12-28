@@ -21,7 +21,7 @@ case "$(uname -m)" in
         ;;
 esac
 
-OPENBLAS_PREFIX=${OPENBLAS_PREFIX:-$PWD/.openblas/$OPENBLAS_VERSION-$key}
+export OPENBLAS_PREFIX=${OPENBLAS_PREFIX:-$PWD/.openblas/$OPENBLAS_VERSION-$key}
 JOBS=$(nproc)
 
 if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then

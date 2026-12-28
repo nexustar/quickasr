@@ -77,7 +77,9 @@ Linux and Windows (macOS runners are too often unavailable; check the Mac builds
 locally with `scripts/build-darwin.sh`), and publishes the platform packages and then `quickasr` to npm. The same
 CLI goes, as one static program, to the tag's GitHub release as `quickasr-<version>-<platform>.tar.gz`
 (`.zip` on Windows, `scripts/package-cli.sh`); the test job runs that archive's
-binary, which downloads its default model like a first use.
+binary, which downloads its default model like a first use. The C library goes there too, as
+`libquickasr-<version>-<platform>` (`scripts/package-lib.sh`), and the test job links the Rust crate
+with it.
 
 
 ## Converting A Model To GGUF
@@ -209,7 +211,10 @@ includes `src/`; code in `bindings/rust`) builds them with `cc`. Both take every
 installed library instead (Rust: the `system` feature). The crate's `gpu` feature
 runs `scripts/build-ggml.sh` in cargo's output directory and, except on Windows, links ggml and the
 library into one object that exports only `quickasr_*`, so that a program can contain another ggml
-as well; its tests run on the GPU with `QUICKASR_TEST_DEVICE=gpu cargo test --release --features gpu`. Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
+as well; its tests run on the GPU with `QUICKASR_TEST_DEVICE=gpu cargo test --release --features gpu`.
+With `QUICKASR_DIR` it links the library of a release archive (`scripts/package-lib.sh`) instead:
+the static one, or on Windows `quickasr.dll`, through `raw-dylib` in `sys.rs`, so that MSVC needs no
+import library. Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
 test --release`.
 
 The download tests run a local server (`HF_ENDPOINT`) that sends ten bytes for every file;

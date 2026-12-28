@@ -93,6 +93,7 @@ pub type quickasr_log_fn = Option<unsafe extern "C" fn(line: *const c_char, user
 /// How far a download is, in bytes.
 pub type quickasr_progress_fn = Option<unsafe extern "C" fn(done: u64, total: u64, userdata: *mut c_void)>;
 
+#[cfg_attr(quickasr_dll, link(name = "quickasr", kind = "raw-dylib"))]
 extern "C" {
     pub fn quickasr_version() -> *const c_char;
     pub fn quickasr_api_version() -> c_int;

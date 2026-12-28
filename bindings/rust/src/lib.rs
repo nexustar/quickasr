@@ -25,12 +25,21 @@
 //! CPU, where there is no Vulkan driver. Building it needs CMake, on Linux and Windows also `patch`
 //! and Python, and downloads a pinned ggml (unless `GGML_SRC` names a patched checkout). On
 //! macOS, without Xcode's Metal Toolchain, compiling the shaders is left to the first GPU run.
-//! On Windows the crate builds with the gnu toolchain, from an MSYS2 UCRT64 shell. The `system`
-//! feature links an installed C library instead (`make gpu-lib install` in the repository),
-//! found with pkg-config.
+//! On Windows this takes the gnu toolchain and an MSYS2 UCRT64 shell.
 //!
 //! On Linux and Windows both builds use the system's OpenBLAS, normally a shared library the
-//! program then needs (on Windows `libopenblas.dll` and the MinGW DLLs that one needs).
+//! program then needs (on Windows `libopenblas.dll` and the MinGW DLLs that one needs). The
+//! prebuilt library, next, has it linked in.
+//!
+//! With the environment variable `QUICKASR_DIR` the crate compiles no C code: it links the library
+//! in that directory, an unpacked `libquickasr-<version>-<platform>` of the
+//! [GitHub releases](https://github.com/nexustar/quickasr/releases), GPU included (but for Intel
+//! Macs). The MSVC toolchain needs it. On Windows ship `lib\quickasr.dll` next to the program; a
+//! build script of a crate that depends on this one finds its directory in
+//! `DEP_QUICKASR_RUNTIME_DIR`. Elsewhere the library is linked in.
+//!
+//! The `system` feature links an installed C library instead (`make gpu-lib install` in the
+//! repository), found with pkg-config.
 //!
 //! One transcription or stream runs at a time per process; another fails
 //! with [`Status::Busy`].

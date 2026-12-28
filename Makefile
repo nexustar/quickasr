@@ -110,8 +110,8 @@ blas:
 
 # =============================================================================
 # C library: libquickasr (public API in quickasr.h)
-# The shared library exports only the quickasr_* functions. A static link
-# needs the backend's libraries too: Libs.private in quickasr.pc.
+# Both libraries define only the quickasr_* functions (not the static one on Windows).
+# A static link needs system libraries too: Libs.private in quickasr.pc.
 # =============================================================================
 # In a release build the tag from CI: MSYS2 there has no git
 VERSION ?= $(patsubst v%,%,$(if $(filter tag,$(GITHUB_REF_TYPE)),$(GITHUB_REF_NAME),$(shell git describe --tags --always --dirty 2>/dev/null || echo dev)))
@@ -133,7 +133,8 @@ LIB_SHARED = libquickasr.so
 LIB_SHARED_FLAGS = -shared -Wl,-soname,$(LIB_SHARED) -Wl,--exclude-libs,ALL
 LIB_PIC = -fPIC
 endif
-LIB_CFLAGS = $(LIB_PIC) -fvisibility=hidden
+# -fno-common: a tentative definition (int x;) would stay visible in $(LIB_STATIC)
+LIB_CFLAGS = $(LIB_PIC) -fvisibility=hidden -fno-common
 LIB_OBJS = $(OBJS) src/quickasr_api.o
 
 # Node-API addon of the npm package (bindings/node/quickasr_node.c), built with the
@@ -202,9 +203,27 @@ pkg/$(TARGET): cli/launcher.c pkg/$(LIB_SHARED)
 pkg/quickasr.node: $(NODE_ADDON_SRCS) src/quickasr.h pkg/$(LIB_SHARED)
 	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(PKG_LINK) -lm
 
+# One object with what it needs of the static libraries (ggml, a static OpenBLAS), that
+# defines only the API: a program can link another ggml too. Not on Windows: inline C++
+# functions made local in a COFF object clash with libstdc++'s.
+LIB_DEPS = $(filter %.a,$(LDFLAGS))
+# What a newer GCC on an older system (Red Hat's gcc-toolset, manylinux) needs beyond the
+# system's libstdc++: linked in, as programs link the library elsewhere
+LIBSTDCXX_NONSHARED = $(wildcard $(shell $(CC) -print-file-name=libstdc++_nonshared.a))
 $(LIB_STATIC): $(LIB_OBJS)
 	rm -f $@
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(CFLAGS) -r -nostdlib '-Wl,-exported_symbol,_quickasr_*' -o libquickasr.o $^ $(LIB_DEPS)
+	ar rcs $@ libquickasr.o
+	rm libquickasr.o
+else ifeq ($(OS),Windows_NT)
 	ar rcs $@ $^
+else
+	$(CC) $(CFLAGS) -r -nostdlib -Wl,--force-group-allocation -o libquickasr.o $^ -Wl,--start-group $(LIB_DEPS) $(LIBSTDCXX_NONSHARED) -Wl,--end-group
+	objcopy -w '--keep-global-symbol=quickasr_*' libquickasr.o
+	ar rcs $@ libquickasr.o
+	rm libquickasr.o
+endif
 
 $(LIB_SHARED): $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LIB_SHARED_FLAGS) -o $@ $^ $(LDFLAGS)
@@ -217,7 +236,7 @@ quickasr.pc:
 	@printf '%s\n' 'prefix=$(PREFIX)' 'libdir=$${prefix}/lib' 'includedir=$${prefix}/include' '' \
 		'Name: quickasr' 'Description: Low-latency speech-to-text runtime (Qwen3-ASR, Cohere Transcribe)' \
 		'Version: $(VERSION)' 'Cflags: -I$${includedir}' 'Libs: -L$${libdir} -lquickasr' \
-		'Libs.private: $(strip $(LDFLAGS))' > $@
+		'Libs.private: $(strip $(if $(filter Windows_NT,$(OS)),$(LDFLAGS),$(filter-out %.a,$(LDFLAGS))))' > $@
 
 install: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 	install -d $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
@@ -241,8 +260,10 @@ tests/sdk_test: tests/sdk_test.c src/quickasr.h $(LIB_STATIC)
 tests/resample_test: tests/resample_test.c src/quickasr_resample.c src/quickasr_resample.h
 	$(CC) $(CFLAGS_BASE) -Isrc -o $@ tests/resample_test.c src/quickasr_resample.c -lm
 
+# An internal function, which the library hides: from the objects make lib left
+KERNEL_OBJS = $(filter src/quickasr_kernels%,$(OBJS)) src/quickasr_log.o
 tests/silu_test: tests/silu_test.c src/quickasr_kernels.h $(LIB_STATIC)
-	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(LIB_STATIC) $(SDK_LDFLAGS)
+	$(CC) -O2 -Wall -Wextra -Isrc -o $@ $< $(KERNEL_OBJS) $(SDK_LDFLAGS)
 
 MODEL ?= qwen3-asr-0.6b
 sdk-test: tests/sdk_test tests/resample_test tests/silu_test

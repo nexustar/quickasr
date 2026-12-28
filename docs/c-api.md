@@ -18,8 +18,15 @@ make install PREFIX=/usr/local   # quickasr.h, the libraries built last, lib/pkg
 The GPU backend is part of the library; on Linux and Windows it opens the system's Vulkan loader
 at run time, and without one the library runs on the CPU.
 
-The shared library exports only the `quickasr_*` functions. A static link also needs
-the backend libraries, listed in `quickasr.pc` (`Libs.private`):
+Or take `libquickasr-<version>-<platform>` from the
+[GitHub releases](https://github.com/nexustar/quickasr/releases): the header, the shared library and a
+`quickasr.pc` that works wherever it is unpacked (`PKG_CONFIG_PATH=<dir>/lib/pkgconfig`). The macOS
+and Linux archives also have the static library; the Windows one does not.
+
+The libraries define only the `quickasr_*` functions, with one exception: the static library that
+`make` builds on Windows also exposes the internal functions of quickasr and ggml, so a program
+cannot link another ggml next to it. A static link also needs the system libraries listed in
+`quickasr.pc` (`Libs.private`):
 
 ```bash
 cc app.c $(pkg-config --cflags quickasr) -lquickasr                  # shared

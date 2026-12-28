@@ -15,7 +15,7 @@ fn says_jfk(s: &str) -> bool {
 
 #[test]
 fn library() {
-    if !cfg!(feature = "system") {
+    if !cfg!(feature = "system") && option_env!("QUICKASR_DIR").is_none() {
         assert_eq!(quickasr::version(), env!("CARGO_PKG_VERSION"));
     }
     let devices = quickasr::devices().unwrap();
@@ -109,7 +109,7 @@ fn model() -> Option<(Model, Vec<f32>)> {
     let dir = std::env::var("QUICKASR_TEST_MODEL").ok()?;
     let opts = ModelOptions { device: std::env::var("QUICKASR_TEST_DEVICE").ok(), ..Default::default() };
     let model = Model::load(dir, &opts).unwrap();
-    if cfg!(feature = "gpu") && opts.device.as_deref() == Some("gpu") {
+    if (cfg!(feature = "gpu") || option_env!("QUICKASR_DIR").is_some()) && opts.device.as_deref() == Some("gpu") {
         assert_eq!(model.device(), "gpu"); // did not fall back to the CPU
     }
     Some((model, quickasr::read_wav(jfk()).unwrap()))

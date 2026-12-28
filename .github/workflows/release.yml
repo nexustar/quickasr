@@ -50,8 +50,8 @@ jobs:
           path: bindings/node/platforms/
           if-no-files-found: error
 
-      # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
-      # C library's test program (scripts/build-lib.sh)
+      # The CLI and library archives for the GitHub release (scripts/package-*.sh), and
+      # the C library's test program (scripts/build-lib.sh)
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.key }}
@@ -95,8 +95,8 @@ jobs:
           path: bindings/node/platforms/
           if-no-files-found: error
 
-      # The CLI archive for the GitHub release (scripts/package-cli.sh), and the
-      # C library's test program (scripts/build-lib.sh)
+      # The CLI and library archives for the GitHub release (scripts/package-*.sh), and
+      # the C library's test program (scripts/build-lib.sh)
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.key }}
@@ -319,7 +319,34 @@ jobs:
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
-  # The CLI archives as assets of the tag's GitHub release
+      # The library from the release archive: Rust links it (on Windows with the MSVC
+      # toolchain, which cannot build the C code)
+      - name: Rust with the prebuilt library
+        run: |
+          cd release
+          case "${{ matrix.key }}" in
+            win32-*) powershell -NoProfile -Command "Expand-Archive -Path $(ls libquickasr-*.zip) -DestinationPath ." ;;
+            *) tar -xzf libquickasr-*.tar.gz ;;
+          esac
+          dir=$PWD/$(ls -d libquickasr-*/ | head -1)
+          cd ..
+          model=$PWD/cache/models/qwen3-asr-0.6b
+          if command -v cygpath >/dev/null; then dir=$(cygpath -m "$dir"); model=$(cygpath -m "$model"); fi
+          QUICKASR_DIR=$dir QUICKASR_TEST_MODEL=$model cargo test --release --target-dir target/prebuilt
+
+      # With an older libstdc++ than the one the library was built with
+      - name: Static library on an older Linux
+        if: startsWith(matrix.key, 'linux-')
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w ubuntu:22.04 bash -ec '
+            apt-get update -q && apt-get install -y -q g++ pkg-config >/dev/null
+            export PKG_CONFIG_PATH=$(ls -d release/libquickasr-*/lib/pkgconfig)
+            flags=$(pkg-config --static --cflags --libs quickasr | sed "s/-lquickasr/-l:libquickasr.a/")
+            gcc -o /tmp/transcribe examples/c/transcribe.c $flags
+            /tmp/transcribe cache/models/qwen3-asr-0.6b samples/jfk.wav | tee /tmp/out
+            grep -qi "ask not what your country can do for you" /tmp/out'
+
+  # The CLI and library archives as assets of the tag's GitHub release
   release-assets:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')

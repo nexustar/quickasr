@@ -3,7 +3,8 @@
 # bindings/node/platforms/<key>/: the library, the CLI and the Node addon that share it;
 # scripts/build-wheel.sh takes the Python wheel's from there), and
 # tests/sdk_test linked with the shared library (into dist/sdktest-<key>/ with
-# that library, for CI's C API checks).
+# that library, for CI's C API checks), and the release archive of the library
+# (scripts/package-lib.sh).
 # Called by scripts/build-<os>.sh before they build the CLI (the make there
 # cleans these outputs).
 #
@@ -42,6 +43,8 @@ esac
 "$cc" -O2 -Isrc -o "$dir/$exe" tests/sdk_test.c -L. -lquickasr "${link[@]}"
 cp "$shared" "$dir/"
 ls -l "$dir"
+
+scripts/package-lib.sh "$key"
 
 npm="bindings/node/platforms/$key"
 find "$npm" -type f ! -name package.json -delete

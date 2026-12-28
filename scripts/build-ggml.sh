@@ -52,10 +52,12 @@ if [ -z "${GGML_SRC:-}" ] && [ "$(cat "$src/.version" 2>/dev/null)" != "$stamp" 
     echo "$stamp" > "$src/.version"
 fi
 
-# No OpenMP: libgomp would be one more runtime dependency to ship
+# No OpenMP: libgomp would be one more runtime dependency to ship.
+# -fno-common: tentative definitions (int x;) would stay visible where the library hides
+# ggml's symbols. Not through the environment, which CMake reads for a new build only.
 opts=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF
       -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DBUILD_SHARED_LIBS=OFF
-      -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON "-DCMAKE_C_FLAGS=${CFLAGS:-} -fno-common")
 case "$(uname -s)" in
     Darwin)
         metal_source=OFF

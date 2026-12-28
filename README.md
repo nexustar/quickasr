@@ -188,11 +188,10 @@ In all of them:
   loading takes a path (your own model directory too).
 - **Audio**: a WAV file or mono samples, 16 kHz unless `sampleRate` says otherwise. Other
   formats are the CLI's (MP3 and FLAC itself, the rest through ffmpeg).
-- **Device**: as in the CLI, the GPU by default on Apple silicon, else the CPU. The npm and Python packages have the GPU path; Go and
-  Rust build the CPU one from source. In Rust the crate's `gpu` feature adds the GPU path
-  (needs CMake; on Linux and Windows `patch` and Python too). In Go, `make gpu-lib && make install`
-  here, then `-tags quickasr_system` links that library, found with `pkg-config` (Rust: the
-  `system` feature).
+- **Device**: as in the CLI, the GPU by default on Apple silicon, else the CPU. The npm and Python
+  packages have the GPU path; Go and Rust build the CPU one from source. For the GPU, Rust has the
+  `gpu` feature, or links the library of a [release](https://github.com/nexustar/quickasr/releases)
+  (`QUICKASR_DIR`); Go links an installed library (`-tags quickasr_system`).
 - **One at a time**: one transcription or stream runs at a time per process, and no model
   loads meanwhile.
 
