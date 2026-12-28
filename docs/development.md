@@ -28,22 +28,19 @@ make blas       # produces quickasr.exe
 
 `make gpu` needs CMake. It runs `scripts/build-ggml.sh`, which downloads a pinned ggml
 release (checksum-verified) into `.ggml/` and builds it; `GGML_SRC=/path/to/ggml` builds a
-local checkout instead. On macOS ggml is linked statically, and its Metal shaders are
-compiled at build time and linked into the binary (`scripts/ggml-metal-embedded-metallib.patch`
-lets ggml load them from there; a `GGML_SRC` checkout needs it applied too): compiled
+local checkout instead (apply `scripts/ggml-*.patch` for the platform to it). ggml is linked
+statically. On macOS its Metal shaders are compiled at build time and linked into the binary
+(`scripts/ggml-metal-embedded-metallib.patch` lets ggml load them from there): compiled
 from source at run time, as ggml does by default, the first GPU run took 6-8 s whenever
 macOS had no cached copy. This needs the Metal Toolchain
 (`xcodebuild -downloadComponent MetalToolchain`); the tensor API kernels of M5 and later
-need SDK 26 or later. On Linux and Windows it also needs `glslc` and the Vulkan and
-SPIR-V headers and loader: the Vulkan SDK (found through `VULKAN_SDK`), distribution
-packages (e.g. `glslc libvulkan-dev spirv-headers` on Debian/Ubuntu;
-`patch mingw-w64-ucrt-x86_64-{cmake,python,vulkan-devel,shaderc,spirv-headers}` in MSYS2), or
-`scripts/build-vulkan-tools.sh`, which builds `glslc` and installs the headers into
-`.vulkan/` (then `VULKAN_SDK=$PWD/.vulkan make gpu`; the loader still comes from the
-system). libggml and the Vulkan and CPU backend modules are copied next to the binary and
-loaded at run time, so a machine without a Vulkan driver still runs on the CPU.
+need SDK 26 or later. On Linux and Windows it also needs `patch` and Python (in MSYS2:
+`patch mingw-w64-ucrt-x86_64-{cmake,python}`), but no Vulkan SDK: the script downloads the
+Vulkan headers, ggml the shader compiler it links in. `scripts/ggml-vulkan-loader.patch` makes ggml
+open the system's Vulkan loader at run time instead of linking it, so a machine without a Vulkan
+driver still runs, on the CPU.
 `scripts/ggml-vulkan-spirv-cache.patch` keeps the SPIR-V that ggml compiles at run time in
-`shaders` in the cache directory, or in `GGML_VK_SPIRV_CACHE` (again, apply it to a `GGML_SRC` checkout yourself).
+`shaders` in the cache directory, or in `GGML_VK_SPIRV_CACHE`.
 
 ## Prebuilt binary (npm)
 
@@ -209,10 +206,10 @@ the repository root) forwards to `src/engine.go`: cgo compiles only the C files 
 package's directory. The Rust crate (`Cargo.toml` at the root, so that a packaged crate
 includes `src/`; code in `bindings/rust`) builds them with `cc`. Both take every `.c` file in
 `src/`; its first line, `//go:build !quickasr_system`, leaves it out of a Go build that links an
-installed library instead (Rust: the `system` feature). The crate's `gpu` feature (macOS only so
-far) runs `scripts/build-ggml.sh` in cargo's output directory and links ggml and the library into
-one object that exports only `quickasr_*`, so that a program can contain another ggml as well;
-its tests run on the GPU with `QUICKASR_TEST_DEVICE=gpu cargo test --release --features gpu`. Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
+installed library instead (Rust: the `system` feature). The crate's `gpu` feature
+runs `scripts/build-ggml.sh` in cargo's output directory and, except on Windows, links ggml and the
+library into one object that exports only `quickasr_*`, so that a program can contain another ggml
+as well; its tests run on the GPU with `QUICKASR_TEST_DEVICE=gpu cargo test --release --features gpu`. Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
 test --release`.
 
 The download tests run a local server (`HF_ENDPOINT`) that sends ten bytes for every file;

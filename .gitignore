@@ -21,11 +21,8 @@ bindings/node/platforms/*/*
 !bindings/node/platforms/*/package.json
 bindings/node/LICENSE
 
-# ggml fetched and built by make gpu, and its runtime libraries
+# ggml fetched and built by make gpu
 .ggml/
-.vulkan/
-libggml*.so*
-ggml*.dll
 
 # bench/ data and results
 bench/.venv/

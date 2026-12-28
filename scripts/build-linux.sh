@@ -1,12 +1,10 @@
 #!/bin/bash
 # Build the Linux release binary for the host arch (x86_64: x86-64-v3 with
 # HASWELL kernels, aarch64: NEOVERSEN1 kernels, ARMv8.2+) with GPU support
-# through ggml's Vulkan backend. OpenBLAS is linked statically; libggml and
-# the Vulkan and CPU backend modules go next to the binary. Run in
-# manylinux_2_28 for glibc >= 2.28, with the Vulkan loader for linking:
+# through ggml's Vulkan backend. OpenBLAS and ggml are linked statically. Run in
+# manylinux_2_28 for glibc >= 2.28 (needs cmake, patch and python3):
 #
-#   podman run --rm -v "$PWD":/src -w /src quay.io/pypa/manylinux_2_28_x86_64 \
-#       sh -c 'dnf install -y vulkan-loader-devel && scripts/build-linux.sh'
+#   podman run --rm -v "$PWD":/src -w /src quay.io/pypa/manylinux_2_28_x86_64 scripts/build-linux.sh
 
 set -euo pipefail
 
@@ -50,9 +48,6 @@ if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then
     rm -rf "$work"
 fi
 
-scripts/build-vulkan-tools.sh .vulkan
-export VULKAN_SDK=$PWD/.vulkan
-
 # The npm and Python packages' files and the test program first; the CLI build below, for
 # the release archive, cleans make's outputs
 scripts/fetch-node-api-headers.sh .node-api
@@ -63,13 +58,13 @@ scripts/build-lib.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" NODE_API_INC="$PWD/
 make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a"
-strip quickasr libggml*.so
+strip quickasr
 
 cp LICENSE bindings/node/LICENSE
 cli="dist/cli-$key"
 rm -rf "$cli"
 mkdir -p "$cli"
-cp quickasr libggml*.so "$cli/"
+cp quickasr "$cli/"
 for dir in "bindings/node/platforms/$key" "$cli"; do
     cp LICENSE "$dir/LICENSE"
     cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
@@ -77,6 +72,6 @@ for dir in "bindings/node/platforms/$key" "$cli"; do
 done
 scripts/package-cli.sh "$key"
 
-echo "glibc requirement: $(objdump -T quickasr libggml*.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
-for f in quickasr libggml*.so; do echo "$f needs: $(objdump -p "$f" | awk '/NEEDED/{print $2}' | tr '\n' ' ')"; done
+echo "glibc requirement: $(objdump -T quickasr | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+echo "quickasr needs: $(objdump -p quickasr | awk '/NEEDED/{print $2}' | tr '\n' ' ')"
 ls -l "bindings/node/platforms/$key" "$cli"

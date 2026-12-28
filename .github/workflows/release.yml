@@ -31,17 +31,13 @@ jobs:
           path: .openblas
           key: openblas-${{ matrix.key }}-${{ hashFiles('scripts/build-linux.sh') }}
 
-      # glslc, Vulkan headers and ggml for --device gpu
+      # ggml for --device gpu
       - uses: actions/cache@v6
         with:
-          path: |
-            .vulkan
-            .ggml
-          key: vulkan-ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-vulkan-tools.sh', 'scripts/build-ggml.sh', 'scripts/ggml-*.patch') }}
+          path: .ggml
+          key: ggml-${{ matrix.key }}-${{ hashFiles('scripts/build-ggml.sh', 'scripts/ggml-*.patch') }}
 
-      # Vulkan loader to link against; the driver's loader is used at run time
       - run: |
-          dnf install -y vulkan-loader-devel
           command -v cmake || dnf install -y cmake
           command -v patch || dnf install -y patch
 
@@ -126,8 +122,7 @@ jobs:
           msystem: UCRT64
           install: >-
             make perl curl patch mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-vulkan-devel mingw-w64-ucrt-x86_64-shaderc
-            mingw-w64-ucrt-x86_64-spirv-headers
+            mingw-w64-ucrt-x86_64-python
 
       - uses: actions/cache@v6
         with:
@@ -244,7 +239,7 @@ jobs:
           echo "$out"
           echo "$out" | grep -qi "ask not what your country can do for you"
 
-      # Runners have no usable GPU; this checks that the backends load and
+      # Runners have no usable GPU; this checks that the program starts and
       # that --device gpu falls back to the CPU instead of failing
       - name: Transcribe with --device gpu
         run: |
@@ -258,7 +253,7 @@ jobs:
           path: sdktest/
 
       # The C library: API checks (errors, BUSY, cancel, log callback, ...)
-      # and the texts; with gpu its backend modules load from its directory
+      # and the texts; with gpu, that it falls back to the CPU
       - name: C API checks
         run: |
           chmod +x sdktest/sdk_test* || true
@@ -299,7 +294,11 @@ jobs:
       # The Rust crate (Cargo.toml, bindings/rust; the C library built by cc)
       - name: Rust API tests
         if: runner.os == 'Linux'
-        run: QUICKASR_TEST_MODEL=$PWD/cache/models/qwen3-asr-0.6b cargo test --release
+        run: |
+          export QUICKASR_TEST_MODEL=$PWD/cache/models/qwen3-asr-0.6b
+          cargo test --release
+          # The gpu feature builds, and loads on a machine without a GPU
+          cargo test --release --features gpu
 
       - uses: actions/download-artifact@v8
         with:

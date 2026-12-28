@@ -11,7 +11,6 @@
 
 #ifdef USE_GGML
 
-#define _GNU_SOURCE   /* dladdr */
 #include "qwen_ggml.h"
 #include "quickasr_kernels.h"
 #include "quickasr_safetensors.h"
@@ -26,13 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#ifdef GGML_BACKEND_DL
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-#endif
 
 #define GRAPH_MAX 8192
 
@@ -310,50 +302,15 @@ static void qwen_ggml_log(enum ggml_log_level level, const char *text, void *use
         qa_log_text(text);
 }
 
-#ifdef GGML_BACKEND_DL
-/* Directory (UTF-8) of the file this code was linked into: the CLI, the
- * shared library, or a program or addon that linked the static one. The
- * ggml backend modules are installed next to it. */
-static int module_dir(char *out, size_t cap) {
-#ifdef _WIN32
-    HMODULE h = NULL;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCWSTR)(void *)&module_dir, &h))
-        return -1;
-    wchar_t w[4096];
-    DWORD n = GetModuleFileNameW(h, w, (DWORD)(sizeof(w) / sizeof(w[0])));
-    if (n == 0 || n >= sizeof(w) / sizeof(w[0])) return -1;
-    while (n > 0 && w[n - 1] != L'\\' && w[n - 1] != L'/') n--;
-    if (n == 0) return -1;
-    w[n - 1] = L'\0';
-    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL) > 0 ? 0 : -1;
-#else
-    Dl_info info;
-    if (!dladdr((void *)&module_dir, &info) || !info.dli_fname) return -1;
-    const char *slash = strrchr(info.dli_fname, '/');
-    if (!slash) return -1;
-    size_t n = slash == info.dli_fname ? 1 : (size_t)(slash - info.dli_fname);
-    if (n + 1 > cap) return -1;
-    memcpy(out, info.dli_fname, n);
-    out[n] = '\0';
-    return 0;
-#endif
-}
-#endif
-
 void qa_ggml_setup(void) {
     static int done = 0;
     if (done) return;
     done = 1;
     ggml_log_set(qwen_ggml_log, NULL);
-#ifdef GGML_BACKEND_DL
-    /* Backend modules next to this binary or library, else next to the
-     * executable or in the current directory (ggml's own search). Without a
-     * driver only the CPU backend loads. */
-    char dir[4096];
+#ifndef __APPLE__
     /* Vulkan: keep the SPIR-V ggml makes of its shaders (every process compiles it
      * otherwise; scripts/ggml-vulkan-spirv-cache.patch) */
+    char dir[4096];
     if (!getenv("GGML_VK_SPIRV_CACHE") && qa_cache_dir("shaders", dir, sizeof(dir)) == 0) {
 #ifdef _WIN32
         wchar_t *w = qa_wide(dir);   /* getenv() there gives it in the code page fopen() takes */
@@ -363,12 +320,6 @@ void qa_ggml_setup(void) {
         setenv("GGML_VK_SPIRV_CACHE", dir, 0);
 #endif
     }
-    size_t before = ggml_backend_reg_count();
-    if (module_dir(dir, sizeof(dir)) == 0) {
-        if (qwen_verbose >= 2) qa_log("ggml: backends from %s\n", dir);
-        ggml_backend_load_all_from_path(dir);
-    }
-    if (ggml_backend_reg_count() == before) ggml_backend_load_all();
 #endif
 }
 

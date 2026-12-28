@@ -8,8 +8,7 @@
 #include "qwen_asr.h"
 
 #ifdef USE_GGML
-/* Once per process: route ggml's log to qa_log, and with GGML_BACKEND_DL
- * load the backend modules (from this binary's or library's directory). */
+/* Once per process: route ggml's log to qa_log, set the Vulkan shader cache. */
 void qa_ggml_setup(void);
 
 /* Print the ggml GPUs to out (--list-devices), marking the one

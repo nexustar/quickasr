@@ -1,8 +1,7 @@
 // Compiles the C library in src/ (at the repository root, like Cargo.toml) with the
 // flags of the release builds: Accelerate on macOS, OpenBLAS (pkg-config)
 // elsewhere; x86-64-v3 on x86_64. CFLAGS=-march=native tunes it to this machine.
-// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in: macOS
-// only so far. With the `system` feature, links an installed libquickasr instead.
+// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in. With the `system` feature, links an installed libquickasr instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,8 +26,9 @@ fn run(what: &str, cmd: &mut Command) {
     }
 }
 
-/// Builds ggml with its Metal backend in `out` and sets up `b` for the GPU path.
-fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, arch: &str) {
+/// Builds ggml with its GPU backend (Metal on macOS, else Vulkan) in `out` and sets up `b`
+/// for the GPU path.
+fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, os: &str, arch: &str) {
     println!("cargo:rerun-if-env-changed=GGML_SRC");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let scripts = root.join("scripts");
@@ -40,9 +40,9 @@ fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, arch: &str) {
             println!("cargo:rerun-if-changed={}", p.display());
         }
     }
-    let metal = Command::new("xcrun").args(["-sdk", "macosx", "metal", "--version"]).output();
-    let metal = metal.is_ok_and(|o| o.status.success());
-    if !metal {
+    let metal = os == "macos"
+        && Command::new("xcrun").args(["-sdk", "macosx", "metal", "--version"]).output().is_ok_and(|o| o.status.success());
+    if os == "macos" && !metal {
         println!(
             "cargo:warning=no Metal Toolchain (xcodebuild -downloadComponent MetalToolchain): \
              the first GPU run will compile the shaders, which takes some seconds"
@@ -51,15 +51,13 @@ fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, arch: &str) {
     // Tentative definitions (int x;) would stay visible in link_with_ggml()
     b.flag("-fno-common");
     let cflags = format!("{} -fno-common", std::env::var("CFLAGS").unwrap_or_default());
-    run(
-        "building ggml (scripts/build-ggml.sh; needs CMake)",
-        Command::new("bash")
-            .arg(&script)
-            .arg(out)
-            .env("CFLAGS", cflags)
-            .env("QUICKASR_METAL_SOURCE", if metal { "0" } else { "1" })
-            .env("CMAKE_OSX_ARCHITECTURES", if arch == "aarch64" { "arm64" } else { arch }),
-    );
+    let mut cmd = Command::new("bash");
+    cmd.arg(unix_path(&script)).arg(unix_path(out)).env("CFLAGS", cflags);
+    if os == "macos" {
+        cmd.env("QUICKASR_METAL_SOURCE", if metal { "0" } else { "1" })
+            .env("CMAKE_OSX_ARCHITECTURES", if arch == "aarch64" { "arm64" } else { arch });
+    }
+    run("building ggml (scripts/build-ggml.sh; needs CMake, on Linux and Windows patch and Python too)", &mut cmd);
     let src = std::env::var_os("GGML_SRC").filter(|s| !s.is_empty()).map_or(out.join("src"), PathBuf::from);
     b.include(src.join("include")).define("USE_GGML", None);
     if metal {
@@ -67,29 +65,63 @@ fn build_ggml(b: &mut cc::Build, root: &Path, out: &Path, arch: &str) {
     }
 }
 
-/// Links `lib` and ggml into one object that defines only the quickasr_* functions, so that
-/// a program can have another ggml too (whisper-rs, llama-cpp-2), and makes libquickasr.a of it.
-fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path) {
+/// With forward slashes, for bash on Windows (MSYS2).
+fn unix_path(p: &Path) -> String {
+    let s = p.to_str().expect("the path is not UTF-8");
+    if cfg!(windows) { s.trim_start_matches(r"\\?\").replace('\\', "/") } else { s.to_string() }
+}
+
+/// Makes libquickasr.a of `lib` and ggml, except on Windows as one object that defines only the
+/// quickasr_* functions, so that a program can have another ggml too (whisper-rs, llama-cpp-2).
+fn link_with_ggml(b: &cc::Build, lib: &Path, ggml: &Path, out: &Path, os: &str) {
+    let build = ggml.join("build");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    if os == "windows" {
+        // Not hidden: a COFF object's inline C++ functions made local clash with libstdc++'s
+        println!("cargo:rustc-link-lib=static=quickasr_c");
+        for (dir, name) in [
+            ("src", "ggml"),
+            ("src/ggml-vulkan", "ggml-vulkan"),
+            ("src", "ggml-cpu"),
+            ("src", "ggml-base"),
+            ("vk-shaderc/lib/Release", "shaderc_combined"),
+        ] {
+            println!("cargo:rustc-link-search=native={}", build.join(dir).display());
+            println!("cargo:rustc-link-lib=static:+verbatim={name}.a");
+        }
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rustc-link-lib=advapi32");
+        return;
+    }
+    let gpu = if os == "macos" { "metal" } else { "vulkan" };
+    let ggml = [format!("ggml-{gpu}/libggml-{gpu}.a"), "libggml.a".into(), "libggml-cpu.a".into(), "libggml-base.a".into()];
     let obj = out.join("quickasr_gpu.o");
-    let build = ggml.join("build/src");
-    run(
-        "linking ggml",
-        b.get_compiler()
-            .to_command()
-            .args(["-r", "-nostdlib", "-Wl,-all_load", "-Wl,-exported_symbol,_quickasr_*", "-o"])
-            .arg(&obj)
-            .arg(lib)
-            .args(["libggml.a", "ggml-metal/libggml-metal.a", "libggml-cpu.a", "libggml-base.a"].map(|l| build.join(l))),
-    );
+    let mut ld = b.get_compiler().to_command();
+    ld.args(["-r", "-nostdlib", "-o"]).arg(&obj);
+    if os == "macos" {
+        ld.args(["-Wl,-all_load", "-Wl,-exported_symbol,_quickasr_*"]);
+    } else {
+        // Inline C++ functions leave their COMDAT groups, else the linker drops them for other copies
+        ld.args(["-Wl,--force-group-allocation", "-Wl,--whole-archive"]);
+        ld.arg(build.join("vk-shaderc/lib/Release/libshaderc_combined.a"));
+    }
+    run("linking ggml", ld.arg(lib).args(ggml.map(|l| build.join("src").join(l))));
+    if os != "macos" {
+        run("objcopy", Command::new("objcopy").args(["-w", "--keep-global-symbol=quickasr_*"]).arg(&obj));
+    }
     let a = out.join("libquickasr.a");
     let _ = std::fs::remove_file(&a);
     run("ar", b.get_archiver().arg("rcs").arg(&a).arg(&obj));
-    println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=quickasr");
-    for f in ["Metal", "MetalKit", "Foundation"] {
-        println!("cargo:rustc-link-lib=framework={f}");
+    if os == "macos" {
+        for f in ["Metal", "MetalKit", "Foundation"] {
+            println!("cargo:rustc-link-lib=framework={f}");
+        }
+        println!("cargo:rustc-link-lib=c++");
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rustc-link-lib=dl");
     }
-    println!("cargo:rustc-link-lib=c++");
 }
 
 fn main() {
@@ -103,11 +135,8 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let gpu = std::env::var_os("CARGO_FEATURE_GPU").is_some();
-    if gpu && os != "macos" {
-        panic!(
-            "the `gpu` feature builds for macOS only so far; elsewhere build and install the C library \
-             with the GPU path (make gpu-lib install) and use the `system` feature"
-        );
+    if gpu && !matches!(os.as_str(), "macos" | "linux" | "windows") {
+        panic!("the `gpu` feature builds for macOS, Linux and Windows (gnu toolchain) only");
     }
 
     let mut b = cc::Build::new();
@@ -166,9 +195,9 @@ fn main() {
     }
     if gpu {
         let ggml = out.join("ggml");
-        build_ggml(&mut b, &root, &ggml, &arch);
+        build_ggml(&mut b, &root, &ggml, &os, &arch);
         b.cargo_metadata(false).compile("quickasr_c");
-        link_with_ggml(&b, &out.join("libquickasr_c.a"), &ggml, &out);
+        link_with_ggml(&b, &out.join("libquickasr_c.a"), &ggml, &out, &os);
     } else {
         b.compile("quickasr");
     }

@@ -15,8 +15,8 @@ make gpu-lib      # the same with --device gpu (Metal on macOS, Vulkan elsewhere
 make install PREFIX=/usr/local   # quickasr.h, the libraries built last, lib/pkgconfig/quickasr.pc
 ```
 
-On Linux and Windows a `gpu-lib` build loads its GPU backend from the libggml files
-`make` copies next to it, looking in the library's own directory: ship them together.
+The GPU backend is part of the library; on Linux and Windows it opens the system's Vulkan loader
+at run time, and without one the library runs on the CPU.
 
 The shared library exports only the `quickasr_*` functions. A static link also needs
 the backend libraries, listed in `quickasr.pc` (`Libs.private`):

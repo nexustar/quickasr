@@ -1,9 +1,8 @@
 #!/bin/bash
 # Build the Windows release binary (x86-64-v3 with HASWELL kernels) with GPU support
 # through ggml's Vulkan backend. Run in an MSYS2 UCRT64 shell with make, curl,
-# perl, patch and mingw-w64-ucrt-x86_64-{gcc,cmake,vulkan-devel,shaderc,spirv-headers}.
-# OpenBLAS and the MinGW runtime are linked statically; the ggml DLLs go next
-# to the binary.
+# perl, patch and mingw-w64-ucrt-x86_64-{gcc,cmake,python}.
+# OpenBLAS, ggml and the MinGW runtime are linked statically.
 
 set -euo pipefail
 
@@ -51,13 +50,13 @@ scripts/build-lib.sh "$key" gpu-lib ARCH_FLAGS="$arch_flags" NODE_API_INC="$PWD/
 make gpu ARCH_FLAGS="$arch_flags" \
     OPENBLAS_CFLAGS="-I$OPENBLAS_PREFIX/include" \
     OPENBLAS_LIBS="$OPENBLAS_PREFIX/lib/libopenblas.a -static"
-strip quickasr.exe ggml*.dll
+strip quickasr.exe
 
 cp LICENSE bindings/node/LICENSE
 cli="dist/cli-$key"
 rm -rf "$cli"
 mkdir -p "$cli"
-cp quickasr.exe ggml*.dll "$cli/"
+cp quickasr.exe "$cli/"
 for dir in "bindings/node/platforms/$key" "$cli"; do
     cp LICENSE "$dir/LICENSE"
     cp "$OPENBLAS_PREFIX/LICENSE" "$dir/LICENSE-OpenBLAS"
@@ -65,5 +64,5 @@ for dir in "bindings/node/platforms/$key" "$cli"; do
 done
 scripts/package-cli.sh "$key"
 
-for f in quickasr.exe ggml*.dll; do echo "$f imports: $(objdump -p "$f" | awk '/DLL Name/{print $3}' | tr '\n' ' ')"; done
+echo "quickasr.exe imports: $(objdump -p quickasr.exe | awk '/DLL Name/{print $3}' | tr '\n' ' ')"
 ls -l "bindings/node/platforms/$key" "$cli"

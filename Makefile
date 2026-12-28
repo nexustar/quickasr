@@ -24,7 +24,7 @@ endif
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug info help blas gpu gpu-runtime test test-stream-cache lib gpu-lib libs install sdk-test examples
+.PHONY: all clean debug info help blas gpu test test-stream-cache lib gpu-lib libs install sdk-test examples
 
 # Default: show available targets
 all: help
@@ -83,32 +83,24 @@ gpu gpu-lib: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_GG
 gpu gpu-lib: LDFLAGS += $(GGML_B)/src/libggml.a $(GGML_B)/src/ggml-metal/libggml-metal.a \
                 $(GGML_B)/src/libggml-cpu.a $(GGML_B)/src/libggml-base.a \
                 -framework Accelerate -framework Metal -framework MetalKit -framework Foundation -lc++
-GGML_RUNTIME =
 else
-# Backends are modules loaded at run time, so a missing Vulkan driver leaves the
-# CPU path working; they and libggml are copied next to the binary.
-ifeq ($(OS),Windows_NT)
-# Import libraries by path, so a -static in OPENBLAS_LIBS doesn't hide them
-GGML_LIBS = $(GGML_B)/src/libggml.dll.a $(GGML_B)/src/libggml-base.dll.a
-else
-# -ldl: dladdr (finds the backend modules next to the binary or library), glibc < 2.34
-GGML_LIBS = -L$(GGML_B)/src -L$(GGML_B)/bin -lggml -lggml-base -ldl
-endif
-gpu gpu-lib: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS $(OPENBLAS_CFLAGS) -DUSE_GGML -DGGML_BACKEND_DL -I$(GGML_INC)
+# Static too, and the Vulkan loader is opened at run time (scripts/ggml-vulkan-loader.patch):
+# nothing to ship next to the binary, and without a Vulkan driver it runs on the CPU.
+# By path: MinGW's have no lib prefix
+GGML_A = $(if $(filter Windows_NT,$(OS)),,lib)
+GGML_LIBS = $(GGML_B)/src/$(GGML_A)ggml.a $(GGML_B)/src/ggml-vulkan/$(GGML_A)ggml-vulkan.a \
+            $(GGML_B)/src/$(GGML_A)ggml-cpu.a $(GGML_B)/src/$(GGML_A)ggml-base.a \
+            $(GGML_B)/vk-shaderc/lib/Release/$(GGML_A)shaderc_combined.a -lstdc++ \
+            $(if $(filter Windows_NT,$(OS)),,-ldl)
+gpu gpu-lib: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS $(OPENBLAS_CFLAGS) -DUSE_GGML -I$(GGML_INC)
 gpu gpu-lib: LDFLAGS := $(OPENBLAS_LIBS) $(GGML_LIBS) $(LDFLAGS)
-GGML_RUNTIME = $(wildcard $(GGML_B)/src/libggml*.so $(GGML_B)/bin/libggml*.so $(GGML_B)/bin/ggml*.dll)
 endif
 gpu:
 	@GGML_SRC="$(GGML_SRC)" scripts/build-ggml.sh $(GGML_OUT)
 	@$(MAKE) clean
 	@$(MAKE) $(TARGET) CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)"
-	@$(MAKE) --no-print-directory gpu-runtime
 	@echo ""
 	@echo "Built with BLAS + GPU (ggml) backend"
-
-# Evaluated after the ggml build, so the wildcard sees its outputs.
-gpu-runtime:
-	@$(if $(strip $(GGML_RUNTIME)),cp $(GGML_RUNTIME) .,true)
 
 blas:
 	@$(MAKE) clean
@@ -173,7 +165,7 @@ PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,@loader_path
 else ifeq ($(OS),Windows_NT)
 PKG_LINK = pkg/libquickasr.dll.a -static-libgcc
 else
-PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,'$$ORIGIN' -Wl,-rpath-link,$(GGML_B)/src:$(GGML_B)/bin
+PKG_LINK = pkg/$(LIB_SHARED) -Wl,-rpath,'$$ORIGIN'
 endif
 
 lib:
@@ -186,14 +178,13 @@ gpu-lib:
 	@GGML_SRC="$(GGML_SRC)" scripts/build-ggml.sh $(GGML_OUT)
 	@$(MAKE) clean
 	@$(MAKE) $(TARGET) libs $(NODE_ADDON) $(if $(PACKAGE),$(PKG)) CFLAGS="$(CFLAGS) $(LIB_CFLAGS)" LDFLAGS="$(LDFLAGS)"
-	@$(MAKE) --no-print-directory gpu-runtime
 	@echo ""
 	@echo "Built $(LIB_STATIC) and $(LIB_SHARED) $(NODE_ADDON) (BLAS + GPU backend)"
 
 libs: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 
 quickasr.node: $(LIB_OBJS) $(NODE_ADDON_SRCS) src/quickasr.h
-	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(LIB_OBJS) $(LDFLAGS) $(GGML_RPATH)
+	$(CC) $(CFLAGS) -Isrc -I$(NODE_API_INC) $(NODE_ADDON_FLAGS) -o $@ $(NODE_ADDON_SRCS) $(LIB_OBJS) $(LDFLAGS)
 
 cli/main.o: cli/main.c $(HDRS)
 	$(CC) $(CFLAGS) $(VERSION_DEF) -Isrc -c -o $@ $<
@@ -203,7 +194,7 @@ cli/main_lib.o: cli/main.c $(HDRS)
 
 pkg/$(LIB_SHARED): $(PKG_OBJS)
 	@mkdir -p pkg
-	$(CC) $(CFLAGS) $(subst libquickasr.dll.a,pkg/libquickasr.dll.a,$(LIB_SHARED_FLAGS)) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
+	$(CC) $(CFLAGS) $(subst libquickasr.dll.a,pkg/libquickasr.dll.a,$(LIB_SHARED_FLAGS)) -o $@ $^ $(LDFLAGS)
 
 pkg/$(TARGET): cli/launcher.c pkg/$(LIB_SHARED)
 	$(CC) -O2 -Wall -o $@ $< $(PKG_LINK)
@@ -216,7 +207,7 @@ $(LIB_STATIC): $(LIB_OBJS)
 	ar rcs $@ $^
 
 $(LIB_SHARED): $(LIB_OBJS)
-	$(CC) $(CFLAGS) $(LIB_SHARED_FLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
+	$(CC) $(CFLAGS) $(LIB_SHARED_FLAGS) -o $@ $^ $(LDFLAGS)
 
 src/quickasr_api.o: src/quickasr_api.c $(HDRS)
 	$(CC) $(CFLAGS) -DQUICKASR_BUILD $(VERSION_DEF) -c -o $@ $<
@@ -232,7 +223,7 @@ install: $(LIB_STATIC) $(LIB_SHARED) quickasr.pc
 	install -d $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	install -m 644 src/quickasr.h $(DESTDIR)$(PREFIX)/include/
 	install -m 644 $(LIB_STATIC) $(DESTDIR)$(PREFIX)/lib/
-	install -m 755 $(LIB_SHARED) $(wildcard libggml*.so) $(DESTDIR)$(PREFIX)/lib/
+	install -m 755 $(LIB_SHARED) $(DESTDIR)$(PREFIX)/lib/
 ifeq ($(UNAME_S),Darwin)
 	install_name_tool -id $(PREFIX)/lib/$(LIB_SHARED) $(DESTDIR)$(PREFIX)/lib/$(LIB_SHARED)
 endif
@@ -262,17 +253,8 @@ sdk-test: tests/sdk_test tests/resample_test tests/silu_test
 # =============================================================================
 # Build rules
 # =============================================================================
-# The ggml libraries sit next to the binary. Added here, not in LDFLAGS: the
-# recursive make passes LDFLAGS through the shell, which would expand $ORIGIN.
-ifneq ($(UNAME_S),Darwin)
-ifneq ($(OS),Windows_NT)
-GGML_RPATH = $(if $(findstring -DUSE_GGML,$(CFLAGS)),-Wl$(comma)-rpath$(comma)'$$ORIGIN')
-endif
-endif
-comma := ,
-
 $(TARGET): $(OBJS) $(CLI_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GGML_RPATH)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
@@ -293,7 +275,7 @@ debug:
 # Utilities
 # =============================================================================
 clean:
-	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe libggml*.so* ggml*.dll
+	rm -f $(OBJS) $(CLI_OBJS) quickasr quickasr.exe
 	rm -f src/quickasr_api.o libquickasr.a libquickasr.dylib libquickasr.so quickasr.dll libquickasr.dll.a quickasr.pc quickasr.node
 	rm -f examples/c/transcribe tests/sdk_test tests/resample_test tests/silu_test cli/main_lib.o
 	rm -rf pkg
