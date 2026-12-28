@@ -209,7 +209,10 @@ the repository root) forwards to `src/engine.go`: cgo compiles only the C files 
 package's directory. The Rust crate (`Cargo.toml` at the root, so that a packaged crate
 includes `src/`; code in `bindings/rust`) builds them with `cc`. Both take every `.c` file in
 `src/`; its first line, `//go:build !quickasr_system`, leaves it out of a Go build that links an
-installed library instead (Rust: the `system` feature). Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
+installed library instead (Rust: the `system` feature). The crate's `gpu` feature (macOS only so
+far) runs `scripts/build-ggml.sh` in cargo's output directory and links ggml and the library into
+one object that exports only `quickasr_*`, so that a program can contain another ggml as well;
+its tests run on the GPU with `QUICKASR_TEST_DEVICE=gpu cargo test --release --features gpu`. Tests: `QUICKASR_TEST_MODEL=<dir> go test .` and `QUICKASR_TEST_MODEL=<dir> cargo
 test --release`.
 
 The download tests run a local server (`HF_ENDPOINT`) that sends ten bytes for every file;

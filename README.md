@@ -190,7 +190,8 @@ In all of them:
 - **Audio**: a WAV file or mono samples, 16 kHz unless `sampleRate` says otherwise. Other
   formats are the CLI's (MP3 and FLAC itself, the rest through ffmpeg).
 - **Device**: as in the CLI, the GPU by default on Apple silicon, else the CPU. The npm and Python packages have the GPU path; Go and
-  Rust build the CPU one from source. For the GPU in Go and Rust,
+  Rust build the CPU one from source. Rust on macOS: the crate's `gpu` feature builds the
+  GPU path too (needs CMake). Otherwise, for the GPU in Go and Rust,
   `make gpu-lib && make install` here, then `-tags quickasr_system` or the crate's
   `system` feature links that library (found with `pkg-config`).
 - **One at a time**: one transcription or stream runs at a time per process, and no model

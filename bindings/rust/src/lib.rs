@@ -20,9 +20,12 @@
 //!
 //! A [`Model`] is a handle to share: clones and [`Stream`]s keep the model loaded.
 //!
-//! The crate builds the CPU library. For the GPU, build and install the C library with
-//! it (`make gpu-lib install` in the repository) and enable the `system` feature, which
-//! links that one, found with pkg-config.
+//! The crate builds the CPU library. On macOS the `gpu` feature adds the GPU (Metal), linked
+//! into the program: it needs CMake, downloads a pinned ggml while building (unless
+//! `GGML_SRC` names a patched checkout), and without Xcode's Metal Toolchain leaves
+//! compiling the shaders to the first GPU run. Elsewhere, build and install the C library with
+//! the GPU path (`make gpu-lib install` in the repository) and enable the `system` feature,
+//! which links that one, found with pkg-config.
 //!
 //! One transcription or stream runs at a time per process; another fails
 //! with [`Status::Busy`].

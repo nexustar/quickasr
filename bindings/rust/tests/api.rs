@@ -108,7 +108,11 @@ fn option_layouts() {
 fn model() -> Option<(Model, Vec<f32>)> {
     let dir = std::env::var("QUICKASR_TEST_MODEL").ok()?;
     let opts = ModelOptions { device: std::env::var("QUICKASR_TEST_DEVICE").ok(), ..Default::default() };
-    Some((Model::load(dir, &opts).unwrap(), quickasr::read_wav(jfk()).unwrap()))
+    let model = Model::load(dir, &opts).unwrap();
+    if cfg!(feature = "gpu") && opts.device.as_deref() == Some("gpu") {
+        assert_eq!(model.device(), "gpu"); // did not fall back to the CPU
+    }
+    Some((model, quickasr::read_wav(jfk()).unwrap()))
 }
 
 // One test with a model: the library runs one inference at a time.
