@@ -130,6 +130,13 @@ latency and doubles the work. The original weights (BF16) are as accurate, take 
 twice the memory, and are somewhat slower on the CPU. How these were measured, and all the
 numbers: [docs/performance.md](docs/performance.md).
 
+## Not Planned
+
+- **More models**, unless one is significantly better. Qwen3-ASR 0.6B and Cohere Nano are
+  optimized to run smoothly even on low-end devices, and none of the many other models we
+  tested did as well overall.
+- **CUDA or ROCm**. They are heavy dependencies, and Vulkan is fast enough.
+
 ## From AI Agents
 
 Models without audio input (Claude, ...) can transcribe with quickasr. For Claude Code,
