@@ -175,7 +175,7 @@ for u, err := range s.Updates(ctx) { /* u.Commit: final; u.Tail: provisional */ 
 ```
 
 ```rust
-// Rust (quickasr = { git = "https://github.com/nexustar/quickasr" }): cc, Accelerate or OpenBLAS
+// Rust (cargo add quickasr): built from source, Accelerate or OpenBLAS
 let model = quickasr::Model::load(quickasr::download_model("qwen-0.6b", Default::default())?, &Default::default())?;
 let text = model.transcribe_wav("talk.wav", &Default::default())?;   // transcribe, transcribe_i16: samples
 let stream = model.stream(&Default::default())?;   // stream.push(&samples)?, stream.finish()?
@@ -195,7 +195,7 @@ In all of them:
 - **One at a time**: one transcription or stream runs at a time per process, and no model
   loads meanwhile.
 
-C: [docs/c-api.md](docs/c-api.md).
+C: [docs/c-api.md](docs/c-api.md). Rust, what building needs: [bindings/rust](bindings/rust/README.md).
 
 ## Documentation
 

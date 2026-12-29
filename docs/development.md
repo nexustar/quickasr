@@ -247,6 +247,10 @@ bindings/python/tests/test_quickasr.py` (after `make lib`; without `QUICKASR_LIB
 test the installed package). A tag uploads the wheels to PyPI, which must have
 `release.yml` as the project's trusted publisher.
 
+A tag also publishes the Rust crate to crates.io, with `release.yml` as the crate's trusted publisher
+too. Its version is the one in `Cargo.toml` and must match the tag; a version already on crates.io is
+skipped.
+
 CI runs the Node and Python tests on Linux and Windows, Go and Rust on Linux. Go and Rust also build
 on Windows, from an MSYS2 UCRT64 shell with `mingw-w64-ucrt-x86_64-{gcc,pkgconf,openblas}` (Rust: the
 `x86_64-pc-windows-gnu` toolchain).

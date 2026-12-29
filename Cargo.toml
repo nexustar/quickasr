@@ -5,14 +5,13 @@ edition = "2021"
 license = "MIT"
 description = "Speech to text on this machine (Qwen3-ASR, Cohere Transcribe 2), offline and streaming"
 repository = "https://github.com/nexustar/quickasr"
+readme = "bindings/rust/README.md"
 keywords = ["asr", "speech-to-text", "transcription", "streaming", "qwen"]
 links = "quickasr"
 build = "bindings/rust/build.rs"
 include = ["/src/*.c", "/src/*.h", "/bindings/rust/build.rs", "/bindings/rust/src",
            "/scripts/build-ggml.sh", "/scripts/ggml-*.patch", "/scripts/hide-symbols.sh",
-           "/README.md", "/LICENSE"]
-# Not on crates.io yet: a git dependency
-publish = false
+           "/bindings/rust/README.md", "/LICENSE"]
 
 [lib]
 path = "bindings/rust/src/lib.rs"
