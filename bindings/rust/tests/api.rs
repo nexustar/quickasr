@@ -15,7 +15,7 @@ fn says_jfk(s: &str) -> bool {
 
 #[test]
 fn library() {
-    if !cfg!(feature = "system") && option_env!("QUICKASR_DIR").is_none() {
+    if option_env!("QUICKASR_DIR").is_none() {
         assert_eq!(quickasr::version(), env!("CARGO_PKG_VERSION"));
     }
     let devices = quickasr::devices().unwrap();

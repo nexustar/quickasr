@@ -1,9 +1,9 @@
 // Compiles the C library in src/ (at the repository root, like Cargo.toml) with the
 // flags of the release builds: Accelerate on macOS, OpenBLAS (pkg-config)
 // elsewhere; x86-64-v3 on x86_64. CFLAGS=-march=native tunes it to this machine.
-// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in. With the
-// `system` feature, links an installed libquickasr instead; with QUICKASR_DIR, the one of a
-// GitHub release (libquickasr-<version>-<platform>), the only way for the MSVC toolchain.
+// With the `gpu` feature, also builds ggml (scripts/build-ggml.sh) and links it in. With
+// QUICKASR_DIR, links the library of a GitHub release (libquickasr-<version>-<platform>)
+// instead, the only way for the MSVC toolchain.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -165,10 +165,6 @@ fn link_prebuilt(dir: &Path, out: &Path, os: &str) {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(quickasr_dll)");
     println!("cargo:rerun-if-env-changed=QUICKASR_DIR");
-    if std::env::var_os("CARGO_FEATURE_SYSTEM").is_some() {
-        pkg_config::probe_library("quickasr").expect("the `system` feature needs an installed libquickasr (make gpu-lib install)");
-        return;
-    }
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src = root.join("src");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

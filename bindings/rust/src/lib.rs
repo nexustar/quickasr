@@ -34,12 +34,16 @@
 //! With the environment variable `QUICKASR_DIR` the crate compiles no C code: it links the library
 //! in that directory, an unpacked `libquickasr-<version>-<platform>` of the
 //! [GitHub releases](https://github.com/nexustar/quickasr/releases), GPU included (but for Intel
-//! Macs). The MSVC toolchain needs it. On Windows ship `lib\quickasr.dll` next to the program; a
-//! build script of a crate that depends on this one finds its directory in
-//! `DEP_QUICKASR_RUNTIME_DIR`. Elsewhere the library is linked in.
+//! Macs). Take the version of the crate. The program's `.cargo/config.toml` can set it:
 //!
-//! The `system` feature links an installed C library instead (`make gpu-lib install` in the
-//! repository), found with pkg-config.
+//! ```toml
+//! [env]
+//! QUICKASR_DIR = { value = "third_party/libquickasr-<version>-win32-x64", relative = true }
+//! ```
+//!
+//! This is the recommended way on Windows, and the only one with the MSVC toolchain. There, ship
+//! `lib\quickasr.dll` next to the program; a build script of a crate that depends on this one finds
+//! its directory in `DEP_QUICKASR_RUNTIME_DIR`. Elsewhere the library is linked in.
 //!
 //! One transcription or stream runs at a time per process; another fails
 //! with [`Status::Busy`].
