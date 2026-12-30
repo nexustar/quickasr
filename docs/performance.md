@@ -77,10 +77,10 @@ Speed depends on the audio: on the other two clips of that directory (45 s and 8
 Qwen3-ASR 0.6B on the GPU runs at 40x and 16x with `-S 0`.
 
 Cohere scores better streaming than offline on long conversations: on 66 Japanese clips
-(93 min) Nano has a character error rate of 8.9% offline and 8.1% with `--stream`. The
-streaming windows are shorter, and speech the decoder leaves out of a window is decoded
-again ([streaming.md](streaming.md#how-cohere-transcribe-2-streams)), which offline mode
-does not do.
+(93 min) Nano has a character error rate of 7.7% offline and 7.1% with `--stream`. The
+streaming windows are shorter, and shorter stretches the decoder leaves out are decoded
+again ([streaming.md](streaming.md#how-cohere-transcribe-2-streams)); offline that takes
+about 6 s of speech.
 
 ## Memory
 

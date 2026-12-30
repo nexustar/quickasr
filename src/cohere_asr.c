@@ -1177,12 +1177,20 @@ static int co_labels(const co_model_t *m, const char *text, const long *off, int
 
 #define CO_NO_SCORE (-1e30f)
 
+/* The output of the CTC head, [S][ctc_V], in scratch memory. */
+static float *co_ctc_logits(co_model_t *m, const float *hid, int S) {
+    float *lg = co_scratch(m, 2, (size_t)S * m->ctc_V);
+    if (lg) qwen_w_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
+    return lg;
+}
+
 /* End time (s from the window start) of each code point of text, by Viterbi forced
  * alignment of its labels on the CTC head; returns the code point count. off[0..n_tok]:
  * tok_offsets of text. A character without a label gets the time of the one before.
+ * lg: co_ctc_logits of hid, NULL if not computed yet.
  * *score: the log-probability of the best path (CO_NO_SCORE: not aligned), comparable
  * between texts aligned to the same states. */
-static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text, const long *off, int n_tok,
+static int co_ctc_times(co_model_t *m, const float *hid, const float *lg, int S, const char *text, const long *off, int n_tok,
                         float *times, float *score) {
     int nh = 0;
     co_label_t *lab = (co_label_t *)malloc((5 * strlen(text) + 1) * sizeof(*lab));
@@ -1196,9 +1204,8 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
 
     /* log-softmax over the vocabulary, kept only for the labels used and the blank */
     int V = m->ctc_V;
-    float *lg = co_scratch(m, 2, (size_t)S * V);
+    if (!lg) lg = co_ctc_logits(m, hid, S);
     if (!lg) { free(lab); return nh; }
-    qwen_w_linear(lg, hid, &m->ctc_w, m->ctc_b, S);
     int T = S * split, NS = 2 * L + 1;
     float *lp = (float *)malloc((size_t)S * (L + 1) * sizeof(float));  /* [S][L labels + blank] */
     float *lse = (float *)malloc((size_t)S * sizeof(float));
@@ -1263,6 +1270,54 @@ static int co_ctc_times(co_model_t *m, const float *hid, int S, const char *text
     while (f < nh && times[f] < 0) f++;
     if (f < nh) for (int i = 0; i < f; i++) times[i] = times[f];
     return nh;
+}
+
+typedef struct { const float *lg; const int *frame; int *lab; int V, blank, skip; } co_best_t;
+
+/* The best label of each frame but skip. */
+static void best_label_rows(void *arg, int s0, int e0) {
+    co_best_t *b = (co_best_t *)arg;
+    for (int i = s0; i < e0; i++) {
+        const float *r = b->lg + (size_t)b->frame[i] * b->V;
+        int best = b->blank;
+        for (int v = 0; v < b->V; v++) if (r[v] > r[best] && v != b->skip) best = v;
+        b->lab[i] = best;
+    }
+}
+
+/* How many labels the CTC head hears (greedily) where text has nothing: in the gaps of
+ * over CO_UNWRITTEN_SEC between its characters' end times (co_ctc_times), before the first and
+ * after the last. Loud noise counts too. lg: the output of the head, [S][V]. */
+#define CO_UNWRITTEN_SEC 1.5f
+static int co_ctc_unwritten(co_model_t *m, const float *lg, int S, const float *times, int n) {
+    int *frame = (int *)malloc((size_t)(S + 1) * 2 * sizeof(int)), *lab = frame + S + 1;
+    int nf = 0;
+    for (int t = 0, i = 0; t < S; t++) {
+        float at = (t + 1) * 0.08f;
+        while (i < n && times[i] < at) i++;       /* the first character that ends here or later */
+        float a = i > 0 ? times[i - 1] : 0.0f, b = i < n ? times[i] : S * 0.08f;
+        if (b - a > CO_UNWRITTEN_SEC && at > a + 0.2f && at < b - 0.4f) frame[nf++] = t;
+    }
+    /* In Nano one label that means nothing is far above all others in every frame: a
+     * label that wins most frames is left out. */
+    co_best_t b = {lg, frame, lab, m->ctc_V, m->ablank, -1};
+    for (int again = 0; again < 2 && nf > 0; again++) {
+        int major = -1, votes = 0;
+        co_par(best_label_rows, &b, nf);
+        for (int i = 0; i < nf; i++) {
+            if (votes == 0) major = lab[i];
+            votes += lab[i] == major ? 1 : -1;
+        }
+        votes = 0;
+        for (int i = 0; i < nf; i++) votes += lab[i] == major;
+        if (major == m->ablank || 2 * votes <= nf) break;
+        b.skip = major;
+    }
+    int heard = 0;
+    for (int i = 0; i < nf; i++)
+        heard += lab[i] != m->ablank && (i == 0 || frame[i - 1] != frame[i] - 1 || lab[i] != lab[i - 1]);
+    free(frame);
+    return heard;
 }
 
 /* ---- load ---- */
@@ -1899,6 +1954,7 @@ static void cs_append(co_str_t *b, const char *p, size_t n) {
 static void cs_set(co_str_t *b, const char *p, size_t n) { b->n = 0; cs_append(b, p ? p : "", p ? n : 0); }
 
 static long *tok_offsets(const co_model_t *m, const int *ids, int n, const char *text);
+static int quiet_point(const float *x, int lo, int hi);
 
 /* transformers' CohereAsrFeatureExtractor._split_audio_chunks_energy */
 static int co_split(const float *x, int n, int *starts, int max_chunks) {
@@ -1953,6 +2009,71 @@ static int co_no_space_lang(const co_model_t *m, const char *joined) {
     return 2 * cj > letters;
 }
 
+/* A stretch of the audio with its text. */
+typedef struct {
+    int start, end;      /* samples */
+    char *text;
+    float *ends;         /* CTC end time of each character, s from start; NULL: none */
+    int n_ends;
+    int unwritten;       /* co_ctc_unwritten */
+    int n_tok;
+} co_part_t;
+
+static void co_part_free(co_part_t *p, int n) {
+    for (int i = 0; i < n; i++) { free(p[i].text); free(p[i].ends); }
+    free(p);
+}
+
+/* The decoder at times ends a clip early, or leaves out a stretch, though people go on
+ * talking. From this many unwritten labels on (about 6 s of speech) a clip is decoded
+ * again in two halves, which are taken if they leave much less unwritten; and so on with
+ * each half, while it is longer than CO_RETRY_SEC. */
+#define CO_UNWRITTEN_MAX 50
+#define CO_RETRY_SEC 12
+
+/* Decode samples [start, end): one part, or more if some speech was left out. */
+static co_part_t *co_decode_parts(co_model_t *m, qwen_ctx_t *ctx, const float *samples, int start, int end,
+                                  co_emit_t *em, int *n_parts) {
+    co_part_t *p = (co_part_t *)calloc(1, sizeof(*p));
+    *p = (co_part_t){.start = start, .end = end};
+    *n_parts = 1;
+    int ids[CO_MAX_LEN], n_ids = 0, S = 0;
+    float *hid = NULL;
+    p->text = co_clip(m, samples + start, end - start, em, NULL, 0, 0, ids, &n_ids,
+                      m->has_ctc ? &hid : NULL, m->has_ctc ? &S : NULL,
+                      &ctx->perf_encode_ms, &ctx->perf_decode_ms, &p->n_tok);
+    if (!hid) return p;
+    double t0 = now_ms();
+    p->ends = (float *)malloc((strlen(p->text) + 1) * sizeof(float));
+    long *off = tok_offsets(m, ids, n_ids, p->text);
+    float *lg = co_ctc_logits(m, hid, S);
+    p->n_ends = co_ctc_times(m, hid, lg, S, p->text, off, n_ids, p->ends, NULL);
+    free(off);
+    if (lg) p->unwritten = co_ctc_unwritten(m, lg, S, p->ends, p->n_ends);
+    free(hid);
+    ctx->perf_decode_ms += now_ms() - t0;
+    if (p->unwritten < CO_UNWRITTEN_MAX || end - start < CO_RETRY_SEC * QWEN_SAMPLE_RATE || qa_should_stop(ctx))
+        return p;
+
+    int n = end - start, cut = start + quiet_point(samples + start, n / 3, n - n / 3), na = 0, nb = 0;
+    co_part_t *a = co_decode_parts(m, ctx, samples, start, cut, NULL, &na);
+    co_part_t *b = co_decode_parts(m, ctx, samples, cut, end, NULL, &nb);
+    int left = 0;
+    for (int i = 0; i < na; i++) left += a[i].unwritten;
+    for (int i = 0; i < nb; i++) left += b[i].unwritten;
+    int better = 3 * left <= 2 * p->unwritten;
+    if (qwen_verbose >= 2)
+        qa_log("cohere: %.1f-%.1f s left speech out (%d), in two halves %d: %s\n", (double)start / QWEN_SAMPLE_RATE,
+               (double)end / QWEN_SAMPLE_RATE, p->unwritten, left, better ? "taken" : "not taken");
+    if (!better || qa_should_stop(ctx)) { co_part_free(a, na); co_part_free(b, nb); return p; }
+    co_part_free(p, 1);
+    a = (co_part_t *)realloc(a, (size_t)(na + nb) * sizeof(*a));
+    memcpy(a + na, b, (size_t)nb * sizeof(*b));
+    free(b);
+    *n_parts = na + nb;
+    return a;
+}
+
 char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
     co_model_t *m = (co_model_t *)ctx->cohere;
     m->call = ctx;
@@ -1962,60 +2083,43 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
     int max_chunks = n_samples / (QWEN_SAMPLE_RATE) + 4;
     int *starts = (int *)malloc((size_t)(max_chunks + 1) * sizeof(int));
     int nc = co_split(samples, n_samples, starts, max_chunks);
-    char **texts = (char **)calloc((size_t)nc, sizeof(char *));
-    size_t total = 1;
-    co_str_t sofar = {0};
-    for (int c = 0; c < nc; c++) {
-        /* the text goes out as it is decoded: with a space before it, if it needs one */
-        co_emit_t em = {ctx, 0, sofar.n > 0 && !co_no_space_lang(m, sofar.s)};
-        if (qa_should_stop(ctx)) { texts[c] = strdup(""); continue; }
-        int ids[CO_MAX_LEN], n_ids = 0;
-        float *dh = NULL;
-        int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") != NULL;
-        int timed = m->has_ctc && (dbg || ctx->cue_cb);
-        texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, 0, ids, &n_ids,
-                           timed ? &dh : NULL, timed ? &dS : NULL,
-                           &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-        float *ends = NULL;
-        int n_ends = 0;
-        if (dh) {   /* CTC end time of each character */
-            int cap = (int)strlen(texts[c]) + 1;
-            float *tm = (float *)malloc((size_t)cap * sizeof(float));
-            long *off = tok_offsets(m, ids, n_ids, texts[c]);
-            int ncp = co_ctc_times(m, dh, dS, texts[c], off, n_ids, tm, NULL);
-            free(off);
-            const char *q = texts[c];
-            for (int i = 0; dbg && i < ncp; i++) {
-                const char *s0 = q;
-                utf8_next(&q);
-                qa_log("%.*s@%.2f ", (int)(q - s0), s0, tm[i]);
+    co_str_t spaced = {0}, tight = {0};
+    cs_set(&spaced, NULL, 0);
+    cs_set(&tight, NULL, 0);
+    for (int c = 0; c < nc && !qa_should_stop(ctx); c++) {
+        /* The text goes out with a space before it, if it needs one: as it is decoded
+         * without a CTC head, else when nothing is left out. */
+        co_emit_t em = {ctx, 0, tight.n > 0 && !co_no_space_lang(m, tight.s)};
+        int np = 0;
+        co_part_t *p = co_decode_parts(m, ctx, samples, starts[c], starts[c + 1], m->has_ctc ? NULL : &em, &np);
+        for (int i = 0; i < np; i++) {
+            ctx->perf_text_tokens += p[i].n_tok;
+            if (getenv("QUICKASR_COHERE_TIMES") && p[i].ends) {
+                const char *q = p[i].text;
+                for (int k = 0; k < p[i].n_ends; k++) {
+                    const char *s0 = q;
+                    utf8_next(&q);
+                    qa_log("%.*s@%.2f ", (int)(q - s0), s0, p[i].ends[k]);
+                }
+                qa_log("\n");
             }
-            if (dbg) qa_log("\n");
-            free(dh);
-            ends = tm;
-            n_ends = ncp;
+            if (qa_should_stop(ctx)) continue;
+            qa_segment_cues(ctx, samples + p[i].start, p[i].end - p[i].start, p[i].start, p[i].text, p[i].ends, p[i].n_ends);
+            if (!p[i].text[0]) continue;
+            if (m->has_ctc && ctx->token_cb) {
+                if (tight.n > 0 && !co_no_space_lang(m, tight.s)) ctx->token_cb(" ", ctx->token_cb_userdata);
+                ctx->token_cb(p[i].text, ctx->token_cb_userdata);
+            }
+            if (spaced.n > 0) cs_append(&spaced, " ", 1);
+            cs_append(&spaced, p[i].text, strlen(p[i].text));
+            cs_append(&tight, p[i].text, strlen(p[i].text));
         }
-        if (!qa_should_stop(ctx))
-            qa_segment_cues(ctx, samples + starts[c], starts[c + 1] - starts[c], starts[c], texts[c], ends, n_ends);
-        free(ends);
-        total += strlen(texts[c]) + 1;
-        cs_append(&sofar, texts[c], strlen(texts[c]));
+        co_part_free(p, np);
     }
-    free(sofar.s);
-    char *spaced = (char *)malloc(total), *tight = (char *)malloc(total);
-    spaced[0] = tight[0] = '\0';
-    for (int c = 0; c < nc; c++) {
-        if (!texts[c][0]) { free(texts[c]); continue; }
-        if (spaced[0]) strcat(spaced, " ");
-        strcat(spaced, texts[c]);
-        strcat(tight, texts[c]);
-        free(texts[c]);
-    }
-    free(texts);
     free(starts);
     char *out;
-    if (co_no_space_lang(m, tight)) { out = tight; free(spaced); }
-    else { out = spaced; free(tight); }
+    if (co_no_space_lang(m, tight.s)) { out = tight.s; free(spaced.s); }
+    else { out = spaced.s; free(tight.s); }
     ctx->perf_audio_ms = 1000.0 * n_samples / QWEN_SAMPLE_RATE;
     ctx->perf_total_ms = now_ms() - t0;
     return out;
@@ -2353,7 +2457,7 @@ static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec,
     long *off = tok_offsets(m, st->hyp, st->n_hyp, hyp);
     if (hid) {
         tm = (float *)malloc((size_t)cap * sizeof(float));
-        ncp = co_ctc_times(m, hid, hS, hyp, off, st->n_hyp, tm, &sc);
+        ncp = co_ctc_times(m, hid, NULL, hS, hyp, off, st->n_hyp, tm, &sc);
     }
     while (st->nf > 0 && off[st->nf] < 0) st->nf--;
     /* code point index of a byte offset of hyp */
@@ -2446,7 +2550,7 @@ static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec,
         int ccap = (int)strlen(ch) + 1, cn = 0;
         float *ctm = (float *)malloc((size_t)ccap * sizeof(float)), sc2 = CO_NO_SCORE;
         long *coff = tok_offsets(m, cand, jg + add, ch);
-        if (more) cn = co_ctc_times(m, hid, hS, ch, coff, jg + add, ctm, &sc2);
+        if (more) cn = co_ctc_times(m, hid, NULL, hS, ch, coff, jg + add, ctm, &sc2);
         free(coff);
         int take = more && sc2 > sc - CO_GAP_MARGIN * (new_c - old_c);
         if (qwen_verbose >= 2)

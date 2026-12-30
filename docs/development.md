@@ -345,6 +345,12 @@ Environment variables (for experiments, not needed in normal use):
 
 `--debug` prints every streaming step (window, hypothesis, committed bytes, cuts).
 
+Offline, `co_decode_parts()` decodes a clip and again in halves if speech was left out:
+`co_ctc_unwritten()` counts the labels the CTC head hears in the gaps of the aligned text. Clips
+that were fine have under 25 as a rule, those cut short 75 to 250; train noise can reach 200,
+so the halves are taken only if they leave a third less. In Nano's head one label (8834) that
+means nothing outweighs all others in every frame and has to be left out.
+
 Reference checks: the mel spectrogram and encoder output match transformers (fp32)
 within 1e-4 (its dither aside: noise of the same level, but not the same numbers), and with
 the n-gram ban off the offline text matches token for token, except where the model wavers

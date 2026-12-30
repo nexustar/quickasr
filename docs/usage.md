@@ -82,7 +82,10 @@ are those of Qwen3-ASR, with these differences:
 - `--language` takes a code (`ja`) or an English name (`Japanese`); without it the model
   detects the language. `--prompt` is not supported.
 - Offline mode splits audio longer than 30 s at quiet points into chunks of up to 35 s, as
-  the reference implementation does; `-S` is not used.
+  the reference implementation does; `-S` is not used. The model sometimes ends a chunk early or
+  skips part of it: when its CTC head hears about 6 s of speech or more that the text lacks, the
+  chunk is decoded again in two halves (not with GGUF files without that head). Loud noise can
+  set this off too, which only costs time.
 - Streaming works differently inside and takes fewer options:
   [streaming.md](streaming.md#how-cohere-transcribe-2-streams).
 

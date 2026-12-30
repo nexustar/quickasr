@@ -907,6 +907,13 @@ def run_cohere_regression(*, samples_root: Path, binary: Path, model_dir: Path, 
     want = COHERE_JFK_WORD_ENDS
     off = max((abs(a - b) for a, b in zip(ends, want)), default=99.0) if len(ends) == len(want) else 99.0
     report(off <= 0.2, "word times", f"{len(ends)}/{len(want)} words, off by at most {off:.2f} s")
+    # The radio in the background, which the decoder leaves out of the whole clip.
+    wav = samples_root / "night_of_the_living_dead_1968" / "30s_i_wont_open_this_door_again.wav"
+    if wav.exists():
+        rc, text, err = run_once([str(binary), "-d", str(model_dir), "-i", str(wav), "--language", "en", "--debug",
+                                  *extra_args], timeout_s)
+        report(rc == 0 and "in two halves" in err and "bloodbath" in text and "go ahead" in text.lower(),
+               "speech left out", f"rc={rc} text={text.strip()[-60:]!r}")
     return failures
 
 
