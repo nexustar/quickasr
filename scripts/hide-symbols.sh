@@ -9,7 +9,8 @@ set -euo pipefail
 unique=$(mktemp)
 trap 'rm -f "$unique"' EXIT
 nm --defined-only "$1" | awk '$2 == "u" { print $3 }' > "$unique"
-objcopy --weaken-symbols="$unique" "$1"
+# objcopy fails on an empty list (no C++ linked in: make lib)
+if [ -s "$unique" ]; then objcopy --weaken-symbols="$unique" "$1"; fi
 objcopy -w '--keep-global-symbol=quickasr_*' "$1"
 others=$(nm -g --defined-only "$1" | awk 'NF == 3 && $3 !~ /^quickasr_/ { print $3 }')
 if [ -n "$others" ]; then

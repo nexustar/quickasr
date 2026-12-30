@@ -14,6 +14,7 @@ case "$(uname -m)" in
         key=win32-x64
         arch_flags=-march=x86-64-v3
         openblas_target=(TARGET=HASWELL DYNAMIC_ARCH=0)
+        openblas_anycpu="-march=x86-64 -mno-sse3"   # what later ones build on
         ;;
     *)
         echo "unsupported architecture: $(uname -m)" >&2
@@ -21,7 +22,7 @@ case "$(uname -m)" in
         ;;
 esac
 
-export OPENBLAS_PREFIX=${OPENBLAS_PREFIX:-$PWD/.openblas/$OPENBLAS_VERSION-$key}
+export OPENBLAS_PREFIX=${OPENBLAS_PREFIX:-$PWD/.openblas/$OPENBLAS_VERSION-$key-anycpu}
 JOBS=$(nproc)
 
 if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then
@@ -30,6 +31,10 @@ if [ ! -f "$OPENBLAS_PREFIX/lib/libopenblas.a" ]; then
         "https://github.com/OpenMathLib/OpenBLAS/releases/download/v$OPENBLAS_VERSION/OpenBLAS-$OPENBLAS_VERSION.tar.gz"
     echo "$OPENBLAS_SHA256  $work/openblas.tar.gz" | sha256sum -c -
     tar -xzf "$work/openblas.tar.gz" -C "$work"
+
+    # Its constructor (driver/others: threads and memory, no kernels) runs when the library is
+    # loaded, before quickasr_cpu.c can report a CPU without AVX2: compile that for any CPU
+    echo "override CFLAGS += $openblas_anycpu" >> "$work/OpenBLAS-$OPENBLAS_VERSION/driver/others/Makefile"
 
     # NUM_THREADS caps runtime threads; it defaults to the build machine's cores
     opts=("${openblas_target[@]}" USE_OPENMP=0 USE_THREAD=1 NUM_THREADS=256

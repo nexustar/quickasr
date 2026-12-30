@@ -42,6 +42,17 @@ driver still runs, on the CPU.
 `scripts/ggml-vulkan-spirv-cache.patch` keeps the SPIR-V that ggml compiles at run time in
 `shaders` in the cache directory, or in `GGML_VK_SPIRV_CACHE`.
 
+## CPU check
+
+There is no dispatch at run time: `-march` decides which kernels are compiled in, and the compiler
+uses the same instructions anywhere else. `src/quickasr_cpu.c` compares what the build uses with
+what the CPU has; the C API and the CLI ask it first and fail with an error instead of SIGILL. What
+runs before that (`quickasr_api.c`, `cli/main.c`, the Node addon, ...) is compiled for any x86-64
+CPU, between `QA_ANY_CPU_BEGIN` and `QA_ANY_CPU_END`. GCC undefines `__AVX2__` and the
+like in between, so nothing there can go by them. OpenBLAS has a constructor, which runs before
+any check: the release scripts compile its `driver/others`, which has no kernels, for any CPU too. To see it fail on a Mac with Rosetta, which
+has no AVX-512: `make lib CC="clang -arch x86_64" ARCH_FLAGS=-march=x86-64-v4`.
+
 ## Prebuilt binary (npm)
 
 Linux x86-64 with AVX2/FMA (Haswell or newer) or Linux arm64 with ARMv8.2

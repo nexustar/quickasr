@@ -62,6 +62,7 @@ Go by `code`; `message` is for people and may change. There may be more codes la
 | `unknown_model` | `-m` is no model name, directory or `.gguf` file |
 | `download_failed` | The model could not be downloaded, or is not the expected file |
 | `load_failed` | The model could not be loaded |
+| `unsupported_cpu` | The CPU lacks instructions this build needs (AVX2 and FMA on x86-64) |
 | `no_device` | No device has the name given with `--device` |
 | `unsupported_language` | The model does not have the `--language` |
 | `gpu_failed` | A GPU computation failed, usually out of GPU memory: use the CPU or a smaller model |

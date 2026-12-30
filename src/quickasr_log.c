@@ -4,6 +4,9 @@
  * quickasr_log.c - diagnostics output (see quickasr_log.h)
  */
 
+#include "quickasr_cpu.h"
+QA_ANY_CPU_BEGIN
+
 #include "quickasr_log.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -96,3 +99,5 @@ void qa_log(const char *fmt, ...) {
     qa_log_text(big);
     free(big);
 }
+
+QA_ANY_CPU_END

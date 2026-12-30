@@ -4,6 +4,10 @@
  * Usage: quickasr -d <model_dir> -i <input.wav> [options]
  */
 
+#include "quickasr_cpu.h"
+/* main reports a CPU that lacks what the rest was built for */
+QA_ANY_CPU_BEGIN
+
 #include "qwen_asr.h"
 #include "cohere_asr.h"
 #include "quickasr_audio.h"
@@ -344,6 +348,13 @@ int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8);
     argv = utf8_args(&argc, argv);
 #endif
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--stream-json") == 0) json_errors = 1;
+
+    char missing[160];
+    if (qa_cpu_missing(missing, sizeof(missing)))
+        return error("unsupported_cpu", "this CPU lacks %s, which this build of quickasr needs", missing);
+
     if (argc > 1 && strcmp(argv[1], "download") == 0)
         return download_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && strcmp(argv[1], "models") == 0) {
@@ -354,9 +365,6 @@ int main(int argc, char **argv) {
         usage_short(stderr, argv[0]);
         return 1;
     }
-
-    for (int i = 1; i < argc; i++)
-        if (strcmp(argv[i], "--stream-json") == 0) json_errors = 1;
 
     const char *model_dir = NULL;
     const char *model_spec = NULL;
@@ -669,3 +677,5 @@ int main(int argc, char **argv) {
     qwen_free(ctx);
     return 0;
 }
+
+QA_ANY_CPU_END

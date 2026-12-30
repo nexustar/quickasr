@@ -175,6 +175,13 @@ language menu, split it and show `quickasr_language_name(code)`; store the code.
 `languageCode` (Node), `language_name` / `language_code` (Python, Rust), `LanguageName` /
 `LanguageCode` (Go). The table is `src/quickasr_lang.c`.
 
+## CPU requirements
+
+The library uses the instructions it was built for (`-march`): the released ones need AVX2 and
+FMA (x86-64-v3) or ARMv8.2, a `make` build those of the machine that built it. On a CPU
+that lacks them, loading a model, finding one and the other calls that need no model fail with
+`QUICKASR_ERR_UNSUPPORTED`, and `quickasr_last_error` names what is missing.
+
 ## GPU failures
 
 If a GPU computation fails (out of GPU memory, usually), the call fails with

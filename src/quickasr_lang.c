@@ -4,6 +4,10 @@
  * quickasr_lang.c - the languages of the supported models
  */
 
+#include "quickasr_cpu.h"
+/* The API calls it without a model, so without a CPU check */
+QA_ANY_CPU_BEGIN
+
 #include "quickasr_lang.h"
 #include <ctype.h>
 #include <string.h>
@@ -77,3 +81,5 @@ const qa_lang_t *qa_lang_find(const char *s) {
         if (!isalnum((unsigned char)s[i]) && s[i] != '-' && s[i] != '_') return NULL;
     return by_code(s, n);
 }
+
+QA_ANY_CPU_END

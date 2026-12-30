@@ -64,7 +64,8 @@ typedef enum {
     QUICKASR_END = 2,                /* stream_next: the stream is over, every update was read */
 
     QUICKASR_ERR_INVALID = -1,       /* bad argument or option value */
-    QUICKASR_ERR_UNSUPPORTED = -2,   /* not supported by this model or build (language, prompt, device) */
+    QUICKASR_ERR_UNSUPPORTED = -2,   /* not supported by this model or build (language, prompt, device),
+                                        or the CPU lacks instructions the build needs */
     QUICKASR_ERR_LOAD = -3,          /* the model could not be loaded */
     QUICKASR_ERR_BUSY = -4,          /* another inference is running in this process */
     QUICKASR_ERR_STATE = -5,         /* not in this state (audio pushed after finish, ...) */

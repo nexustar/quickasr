@@ -19,6 +19,10 @@
  * also holds how far a download is, which index.js polls (tokenProgress).
  */
 
+#include "quickasr_cpu.h"
+/* Loads on a CPU the library cannot run on, whose functions then say so */
+QA_ANY_CPU_BEGIN
+
 #define NAPI_VERSION 8
 #ifdef _WIN32
 #define NAPI_EXTERN /* plain declarations: defined in quickasr_node_win.c */
@@ -1052,3 +1056,5 @@ NAPI_MODULE_INIT() {
     }
     return exports;
 }
+
+QA_ANY_CPU_END

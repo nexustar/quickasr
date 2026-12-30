@@ -12,6 +12,11 @@
  * Lock order: g_mu, then a stream's mu or its live buffer's mutex.
  */
 
+#include "quickasr_cpu.h"
+/* Callers get an error on a CPU that lacks what the library was built for (check_cpu),
+ * so nothing here may need it */
+QA_ANY_CPU_BEGIN
+
 #include "quickasr.h"
 #include "qwen_asr.h"
 #include "quickasr_audio.h"
@@ -71,6 +76,20 @@ static int fail_d(int code, const char *detail, const char *fmt, ...) {
     }
     return code;
 }
+
+/* First in what needs no model but calls into the rest of the library; what takes a
+ * model has passed it. */
+static int check_cpu(void) {
+    char missing[160];
+    if (!qa_cpu_missing(missing, sizeof(missing))) return QUICKASR_OK;
+    return fail(QUICKASR_ERR_UNSUPPORTED, "this CPU lacks %s, which this build of quickasr needs", missing);
+}
+
+#define CHECK_CPU()                                \
+    do {                                           \
+        int cpu_rc_ = check_cpu();                 \
+        if (cpu_rc_ != QUICKASR_OK) return cpu_rc_; \
+    } while (0)
 
 #define GPU_FAILED_MSG "a GPU computation failed (out of GPU memory?); free the model and " \
                        "load it again, or load it on the CPU"
@@ -206,6 +225,7 @@ void quickasr_set_log_callback(quickasr_log_fn fn, void *userdata) {
 }
 
 int quickasr_set_threads(int n_threads) {
+    CHECK_CPU();
     if (n_threads < 0) return fail(QUICKASR_ERR_INVALID, "n_threads must be >= 0");
     pthread_mutex_lock(&g_mu);
     if (g_busy) {
@@ -233,6 +253,7 @@ static FILE *scratch_file(void) {
 int quickasr_list_devices(char **out_json) {
     if (!out_json) return fail(QUICKASR_ERR_INVALID, "out_json is NULL");
     *out_json = NULL;
+    CHECK_CPU();
     pthread_mutex_lock(&g_mu);
     init_threads_locked();
     pthread_mutex_unlock(&g_mu);
@@ -263,6 +284,7 @@ int quickasr_read_wav(const char *path, float **out_samples, size_t *out_n_sampl
         return fail(QUICKASR_ERR_INVALID, "NULL argument");
     *out_samples = NULL;
     *out_n_samples = 0;
+    CHECK_CPU();
     int n = 0;
     qa_log_clear_last();
     float *x = qwen_load_wav(path, &n);
@@ -277,6 +299,7 @@ int quickasr_decode_wav(const void *data, size_t size, float **out_samples, size
         return fail(QUICKASR_ERR_INVALID, "NULL argument");
     *out_samples = NULL;
     *out_n_samples = 0;
+    CHECK_CPU();
     int n = 0;
     qa_log_clear_last();
     float *x = qwen_parse_wav_buffer((const uint8_t *)data, size, &n);
@@ -302,6 +325,7 @@ void quickasr_find_params_init(quickasr_find_params *p, size_t struct_size) {
 int quickasr_find_model(const char *name, const quickasr_find_params *params, char **out_path) {
     if (!out_path) return fail(QUICKASR_ERR_INVALID, "out_path is NULL");
     *out_path = NULL;
+    CHECK_CPU();   /* before a download of GBs, too */
     quickasr_find_params p;
     PARAMS_READ(quickasr_find_params, &p, params, find_defaults);
     char path[4096];
@@ -334,6 +358,7 @@ static int sb_json_string(sbuf_t *b, const char *s) {
 int quickasr_list_models(char **out_json) {
     if (!out_json) return fail(QUICKASR_ERR_INVALID, "out_json is NULL");
     *out_json = NULL;
+    CHECK_CPU();
     sbuf_t b = {0};
     int bad = sb_append(&b, "[");
     qa_model_info_t m;
@@ -385,6 +410,7 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
                         quickasr_model **out_model) {
     if (!model_dir || !out_model) return fail(QUICKASR_ERR_INVALID, "NULL argument");
     *out_model = NULL;
+    CHECK_CPU();
     quickasr_model_params p;
     PARAMS_READ(quickasr_model_params, &p, params, model_defaults);
     if (p.enc_window_sec < 1.0f || p.enc_window_sec > 8.0f)
@@ -982,3 +1008,5 @@ void quickasr_stream_free(quickasr_stream *stream) {
     stream_join(stream);
     stream_destroy(stream);
 }
+
+QA_ANY_CPU_END
