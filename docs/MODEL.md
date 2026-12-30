@@ -485,8 +485,7 @@ coherent output despite incremental processing.
 
 Our C pipeline uses a simplified approach: energy-based silence splitting
 (same algorithm as the official non-streaming mode) with configurable segment
-size. Each segment is processed independently with a fresh KV cache. Tokens
-are streamed to a callback as they are decoded.
+size. Each segment is processed independently with a fresh KV cache.
 
 This is a practical middle ground: shorter segments (e.g. 10 seconds) give
 lower latency output, while longer segments (e.g. 30+ seconds) give the model

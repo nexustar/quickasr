@@ -233,7 +233,7 @@ typedef struct {
     void *cue_cb_userdata;
 
     /* Segmentation settings */
-    float segment_sec;             /* 0 = no splitting, default full-audio decode */
+    float segment_sec;             /* 0 = by itself: 30 s for audio over a minute */
     float search_sec;              /* segment-cutting silence search window ± seconds (default 3) */
 
     /* Streaming settings */

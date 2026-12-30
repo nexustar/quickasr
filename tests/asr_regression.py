@@ -26,8 +26,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
@@ -321,6 +323,39 @@ def transcribe_stream_stdin(
     if show_output and out:
         print(out)
     return out
+
+
+def run_long_audio_regression(*, samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
+                              extra_args: Sequence[str]) -> int:
+    """Offline: audio over a minute is split by itself, and a decoder loop (the same
+    sentence ten times) does not cost the speech after it."""
+    if any(a in ("-S", "--stream", "--stdin", "--past-text") for a in extra_args):
+        return 0
+    failures = 0
+    base = [str(binary), "-d", str(model_dir), *extra_args]
+    wav = samples_root / "night_of_the_living_dead_1968" / "89s_ill_come_back_down_as_soon_as.wav"
+    if wav.exists():
+        rc, _, err = run_once(base + ["-i", str(wav), "--debug"], timeout_s)
+        ok = rc == 0 and "Splitting into 3 segments" in err
+        failures += not ok
+        print(f"[{C_GREEN + 'OK' if ok else C_RED + 'FAIL'}{C_RESET}] long audio, segments by itself | rc={rc}")
+    jfk, after = samples_root / "jfk.wav", samples_root / "test_speech.wav"
+    if jfk.exists() and after.exists():
+        with tempfile.TemporaryDirectory() as tmp:
+            looped = Path(tmp) / "loop.wav"
+            with wave.open(str(looped), "wb") as out:
+                with wave.open(str(jfk), "rb") as w:   # "ask what you can do for your country"
+                    out.setparams(w.getparams())
+                    w.setpos(8 * w.getframerate())
+                    out.writeframes(w.readframes(3 * w.getframerate()) * 10)
+                with wave.open(str(after), "rb") as w:
+                    out.writeframes(w.readframes(w.getnframes()))
+            rc, text, _ = run_once(base + ["-i", str(looped), "--silent"], timeout_s)
+        ok = rc == 0 and "this is a test" in normalize_text(text)
+        failures += not ok
+        print(f"[{C_GREEN + 'OK' if ok else C_RED + 'FAIL'}{C_RESET}] long audio, speech after a loop | rc={rc}"
+              + ("" if ok else f" text={text[-200:]!r}"))
+    return failures
 
 
 def run_stream_stdin_regression(
@@ -1149,6 +1184,13 @@ def main() -> int:
             extra_args=args.arg,
             min_ratio=args.segment_min_ratio,
             show_output=show_output,
+        )
+        failures += run_long_audio_regression(
+            samples_root=samples_root,
+            binary=binary,
+            model_dir=model_dir,
+            timeout_s=args.timeout_s,
+            extra_args=args.arg,
         )
 
     if run_stream:

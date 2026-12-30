@@ -462,7 +462,8 @@ class Model(_Handle):
 
         language: force it, by name ("Chinese") or code ("zh"); None detects it.
         prompt: context that biases spelling (Qwen only).
-        segment: split into segments of about this many seconds (default: decode all at once).
+        segment: split into segments of about this many seconds (default: 30 for audio over a
+            minute, shorter at once).
         search: look for a pause this far around a segment's end to cut there (default 3).
         past_text: condition segments on the previous text (default False).
         skip_silence: drop long silent spans first (default False).

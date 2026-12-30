@@ -634,7 +634,7 @@ pub struct TranscribeOptions {
     pub language: Option<String>,
     /// Context that biases spelling (Qwen only).
     pub prompt: Option<String>,
-    /// Split into segments of about this long; `None`: decode the whole audio at once.
+    /// Split into segments of about this long; `None`: 30 s for audio over a minute, shorter at once.
     pub segment: Option<Duration>,
     /// Look for a pause this far around a segment's end to cut there.
     pub search: Duration,

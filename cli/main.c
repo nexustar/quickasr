@@ -161,8 +161,8 @@ static void usage_short(FILE *out, const char *prog) {
         "  --language <lang>  zh, en, ja, ... or Chinese, English, ... (default: detected)\n"
         "  --device gpu       run on the GPU (Metal, Vulkan) when there is one, or cpu;\n"
         "                     default " QA_DEFAULT_DEVICE "\n"
-        "  -S <secs>          long recordings (over ~10 min): decode in segments of about this\n"
-        "                     many seconds, e.g. -S 30\n"
+        "  -S <secs>          decode in segments of about this many seconds (default: 30 for\n"
+        "                     recordings over a minute, shorter ones at once)\n"
         "  --format srt       subtitles instead of plain text; needs -m cohere-nano or -m cohere\n"
         "  --stream           streaming mode for live audio (with --stdin)\n"
         "  --prompt <text>    context that biases spelling, e.g. \"Names: Tanaka, PostgreSQL\"\n"
@@ -204,7 +204,7 @@ static void usage(const char *prog) {
     fprintf(o, "                array of {name, description, type, threads | free_mib, total_mib,\n");
     fprintf(o, "                default, gpu_default}\n");
     fprintf(o, "  -t <n>        Number of threads (default: all CPUs; performance cores on Apple Silicon)\n");
-    fprintf(o, "  -S <secs>     Segment target seconds (default: 0 = full-audio decode)\n");
+    fprintf(o, "  -S <secs>     Segment target seconds (default: 0 = 30 for audio over a minute, shorter at once)\n");
     fprintf(o, "  --format <f>  text (default) or srt: subtitles, with a Cohere model (-m cohere-nano,\n");
     fprintf(o, "                -m cohere), not with --stream\n");
     fprintf(o, "  -W <secs>     Segment-cutting silence search window ± seconds (default: 3.0)\n");

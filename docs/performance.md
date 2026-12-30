@@ -111,10 +111,11 @@ Where it goes:
 - The KV cache and the buffers of one decoding pass, which grow with the length of the
   segment or window.
 
-### Qwen3-ASR Offline: `-S 0` Grows With The Audio
+### Qwen3-ASR Offline: Decoding At Once Grows With The Audio
 
-Qwen3-ASR decodes a file in one pass by default (`-S 0`), so its buffers grow with the
-audio; a segmented run (`-S 20`, `-S 30`) stays flat. Peak memory, as defined above:
+Files over a minute are decoded in segments of 30 s by default, which keeps memory flat. In one
+pass (`-S 3600`; `-S 0` in these tables, from when that was the default) the buffers grow with the
+audio. Peak memory, as defined above:
 
 | Audio | 0.6B CPU `-S 0` | 0.6B CPU `-S 20` | 0.6B GPU `-S 0` | 1.7B CPU `-S 0` | 1.7B CPU `-S 20` | 1.7B GPU `-S 0` |
 |---|---|---|---|---|---|---|
@@ -132,8 +133,7 @@ For one segment the buffers scale with the sequence length:
 - KV cache: `2 * 28 * kv_max * 1024 * 4` bytes
 - Prefill buffers: `77,824 * pref_cap` bytes (0.6B), `131,072 * pref_cap` bytes (1.7B)
 
-In practice: for long files pick a segmented mode (`-S 20` or `-S 30`), which is also a
-little faster; keep `-S 0` for short files where the full context is worth it.
+Segments are also a little faster, and a decoder loop costs less there.
 `--past-text yes` adds the previous text to each segment's prompt and costs some memory
 again. Cohere always splits long audio, so it stays flat.
 

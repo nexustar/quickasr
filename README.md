@@ -49,8 +49,8 @@ ffmpeg -i audio.mp3 -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
 ffmpeg -f avfoundation -i ":0" -ar 16000 -ac 1 -f s16le - 2>/dev/null | \
     quickasr -m qwen --stdin --stream --device gpu
 
-# Long recordings: segmented offline mode (much faster than --stream for files)
-quickasr lecture.wav -m qwen-0.6b -S 30
+# Long recordings are decoded in segments (much faster than --stream for files)
+quickasr lecture.wav -m qwen-0.6b
 
 # Subtitles (docs/usage.md#subtitles---format-srt)
 quickasr talk.mp4 -m cohere-nano --format srt > talk.srt
@@ -72,7 +72,7 @@ Common options:
 | `--stream` | Streaming mode: 2 s chunks (`--stream-chunk-sec`), text as soon as it is stable |
 | `--stream-json` | JSON lines with `commit` / `tail` (with `--stream`) |
 | `--device cpu\|gpu\|<name>` | Where to run (default: `gpu` on Apple silicon, else `cpu`); `--list-devices` lists the GPUs |
-| `-S <secs>` | Segmented offline mode for long files |
+| `-S <secs>` | Segment length for files (default: 30 for those over a minute, shorter ones at once) |
 | `--format srt` | Subtitles instead of plain text (Cohere models, offline) |
 | `--language <name>` | Force the language (otherwise auto-detected), e.g. `Chinese`, `English` |
 | `--prompt <text>` | System prompt to bias spelling, e.g. `"Preserve spelling: PostgreSQL"` |

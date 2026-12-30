@@ -231,8 +231,8 @@ typedef struct {
     const char *language;    /* NULL = detect; else a code ("zh"), locale ("zh-CN") or
                                 English name ("Chinese") of quickasr_model_languages() */
     const char *prompt;      /* context text, Qwen only; NULL = none */
-    float segment_sec;       /* 0 = decode the whole audio at once (default);
-                                > 0 = split into segments of about this long */
+    float segment_sec;       /* > 0 = split into segments of about this long; 0 (default) =
+                                audio over a minute in segments of 30 s, shorter at once */
     float search_sec;        /* segment cut search window, +- s (default 3) */
     int past_text;           /* segments: condition on the previous text, 0/1 (default 0) */
     int skip_silence;        /* drop long silent spans first, 0/1 (default 0) */

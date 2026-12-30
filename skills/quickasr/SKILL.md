@@ -27,11 +27,8 @@ rather than taking all of it into context.
   - `-m qwen` (Qwen3-ASR 1.7B): more accurate than 0.6B (2.8 GB download, about half as fast); already the
     default on Apple Silicon. Use it for noisy or accented audio, or when the 0.6B
     transcript looks wrong.
-  - `-m cohere-nano` (0.5 GB): much better on Japanese, several times faster, and splits
-    long recordings by itself; only ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi,
+  - `-m cohere-nano` (0.5 GB): much better on Japanese, several times faster; only ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi,
     zh, and no `--prompt`.
-  - `-S 30`: for recordings over about 10 minutes, which are otherwise slow and
-    memory hungry.
   - `--device gpu`: faster with a Vulkan GPU (Linux, Windows). On Apple Silicon it is the
     default.
   - `--prompt "Names: Tanaka, PostgreSQL"`: biases the spelling of names and terms

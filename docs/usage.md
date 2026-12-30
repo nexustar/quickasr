@@ -92,37 +92,24 @@ are those of Qwen3-ASR, with these differences:
 ./quickasr -m qwen-0.6b -i recording.wav
 ```
 
-This is the default mode, and defaults to `-S 0` (full-audio offline decode).
-The model sees the entire recording in one shot, which is usually best for short/medium files.
-For long files, memory/time grow with sequence length, so segmented mode (`-S 20` or similar) is often preferable.
+This is the default mode. Audio up to a minute is decoded at once, longer audio in segments of about
+30 seconds (Cohere: always in clips of up to 35); `-S` sets another length.
 
-Tokens stream to stdout as they are generated. By default, timing info is printed to stderr (`Inference: ...` and `Audio: ... (Xx realtime)`). Use `--silent` or `--debug` to control verbosity:
+By default, timing info is printed to stderr (`Inference: ...` and `Audio: ... (Xx realtime)`). Use `--silent` or `--debug` to control verbosity:
 
 ```bash
 ./quickasr -m qwen-0.6b -i audio.wav --silent    # no stderr output
 ./quickasr -m qwen-0.6b -i audio.wav --debug      # per-layer/per-chunk details
 ```
 
-Token emission behavior depends on mode:
-- With `-S 0`, text is emitted token-by-token as soon as each decode step produces it.
-- With segmented mode (`-S > 0`), default behavior is still token-by-token ASAP.
-- With segmented mode plus `--past-text yes`, boundary cleanup is enabled automatically and output is emitted once per segment after post-processing.
+The text of each segment goes to stdout when the segment is done.
 
-For very long files, decoder cost still grows with sequence history. Use `--stream` when you need incremental output while audio is arriving.
+## Which Mode To Use
 
-## Which Mode To Use (By File Length)
-
-- **Up to ~60s**: use `-S 0` (which is the default) for best quality if speed is acceptable.
-- **Large prerecorded files**: use segmented offline mode, e.g. `-S 20` (or `-S 30`, or even more).
-- **Long live/continuous audio or low-latency UI needs**: use `--stream`.
-- **Batch/offline file transcription**: prefer `-S 20`/`-S 30`; it is usually much faster than interactive `--stream`.
-- **If segmented output drops/warps around boundaries**: try a different segment size and keep default `--past-text auto`.
-- **If you want stronger continuity across segments/chunks**: try `--past-text yes` (can help continuity, can also cause drift on some files).
-
-Large-file tradeoff summary:
-- `-S 20`: offline segmented decode, usually best throughput on long files, stable memory, and token-by-token output.
-- `-S 20 --past-text yes`: buffered per-segment output with boundary cleanup and continuity bias.
-- `--stream`: incremental output while audio arrives, lower interaction latency, but usually higher total compute for full prerecorded files.
+- **Files**: the default. It is much faster than `--stream`.
+- **Live audio, or text while the audio still arrives**: `--stream`.
+- **Text missing or odd around segment boundaries**: try another segment length, e.g. `-S 20`.
+- **More continuity between segments**: `--past-text yes` (can also cause drift on some files).
 
 ## Segment Splitting (`-S`)
 
@@ -132,9 +119,11 @@ Large-file tradeoff summary:
 
 Splits audio into segments of ~N seconds, finding segment-cutting silence boundaries within a search window (`-W`, default 3 seconds). Segments are transcribed and concatenated.
 
-Default segmented behavior (`-S > 0`) emits tokens ASAP, like full offline mode.
+`-S 0` is the default: 30 for audio over a minute, shorter audio at once. For all of a long file at once give a length above its own, e.g. `-S 3600`; that takes more memory, and more is at stake in a decoder loop.
 
-When `--past-text yes` is used, segmented mode switches to buffered per-segment emission and enables boundary post-processing:
+When the decoder gets into a loop (the same words over and over), the segment is cut in two at a quiet point and decoded again, down to 8 seconds, so the speech after the loop is not lost.
+
+With `--past-text yes`:
 - Split points are chosen near low-energy (silence-like) regions within the `-W` window to avoid cutting in the middle of words.
 - If past-text conditioning causes a segment collapse (too short for its duration) or large duplicate span, that segment is retried without conditioning.
 - If collapses keep happening, past-text conditioning is disabled for the remainder of the run.

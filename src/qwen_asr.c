@@ -740,7 +740,8 @@ static int find_split_point(const float *samples, int n_samples,
 /*
  * Transcribe a single audio segment. Returns malloc'd text or NULL.
  * speech_gate > 0: with a forced language, no text where the stream's speech
- * gate would skip the step.
+ * gate would skip the step. *out_looped: a decoder loop ended it, the rest of
+ * the audio is not in the text.
  */
 static int stream_tail_repeat_blocks(const int *tokens, int n_tokens, int max_period,
                                      int *out_period);
@@ -748,7 +749,9 @@ static int stream_tail_repeat_blocks(const int *tokens, int n_tokens, int max_pe
 static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
                                 int n_samples, const qwen_tokenizer_t *tokenizer,
                                 const int *past_tokens, int n_past_tokens,
-                                float speech_gate, int *out_text_tokens) {
+                                float speech_gate, int *out_text_tokens,
+                                int *out_looped) {
+    if (out_looped) *out_looped = 0;
     const qwen_config_t *cfg = &ctx->config;
     int dim = cfg->dec_hidden;
     double seg_t0 = get_time_ms();
@@ -924,6 +927,7 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
                     last_break = n_gen;
                     if (loop_breaks++ > 0) {
                         if (qwen_verbose >= 2) qa_log("  Loop: segment ended\n");
+                        if (out_looped) *out_looped = 1;
                         break;
                     }
                     token = qwen_decoder_next_excluding(ctx, token);
@@ -953,6 +957,8 @@ static char *transcribe_segment(qwen_ctx_t *ctx, const float *samples,
         tok_embed_f32(tmp_embed, &ctx->decoder.tok_emb, token);
         token = qwen_decoder_forward(ctx, tmp_embed);
     }
+    /* Only a loop of long blocks gets that far. */
+    if (n_generated >= max_tokens && out_looped) *out_looped = 1;
 
     double decode_ms = get_time_ms() - t0;
     if (qwen_verbose >= 2)
@@ -1004,20 +1010,10 @@ static int should_retry_unconditioned_segment(const char *full_result,
     return 0;
 }
 
-static int should_insert_boundary_space(int prev_ch, int next_ch) {
-    if (prev_ch <= 0 || next_ch <= 0) return 0;
-    if (isspace((unsigned char)prev_ch)) return 0;
-    if (isspace((unsigned char)next_ch)) return 0;
-    if (ispunct((unsigned char)next_ch)) return 0;
-    return 1;
-}
-
-/* After punctuation, a word of a script written with spaces between words
- * (Latin, Cyrillic, Hangul, ...) starts with a space. Not CJK, kana, Thai,
- * Lao, Myanmar or Khmer, which are written without them. */
-static int stream_seam_needs_space(int prev_ch, const char *next) {
-    if (prev_ch <= 0 || !strchr(".,?!;:", prev_ch) || !next || !*next) return 0;
-    const unsigned char *u = (const unsigned char *)next;
+/* A letter of a script written with spaces between words (Latin, Cyrillic, Hangul,
+ * ...), at p. Not CJK, kana, Thai, Lao, Myanmar or Khmer, which are written without. */
+static int is_spaced_script(const char *p) {
+    const unsigned char *u = (const unsigned char *)p;
     unsigned cp;
     if (u[0] < 0x80) return isalpha(u[0]) != 0;
     if ((u[0] & 0xE0) == 0xC0 && u[1]) cp = ((u[0] & 0x1Fu) << 6) | (u[1] & 0x3Fu);
@@ -1032,6 +1028,26 @@ static int stream_seam_needs_space(int prev_ch, const char *next) {
     if (cp >= 0xF900 && cp <= 0xFAFF) return 0;
     if (cp >= 0xFF00 && cp <= 0xFFEF) return 0;               /* full-width forms */
     return 1;
+}
+
+/* Whether text may need a space before what follows it: not after a space, nor after
+ * a character of a script written without them, nor after its punctuation. */
+static int takes_space_after(const char *text, size_t len) {
+    if (len == 0) return 0;
+    unsigned char c = (unsigned char)text[len - 1];
+    if (c < 0x80) return !isspace(c);
+    size_t i = len - 1;
+    while (i > 0 && ((unsigned char)text[i] & 0xC0) == 0x80) i--;
+    return is_spaced_script(text + i);
+}
+
+static int takes_space_before(const char *next) {
+    return isdigit((unsigned char)next[0]) || is_spaced_script(next);
+}
+
+/* After punctuation, a word of a script written with spaces starts with one. */
+static int stream_seam_needs_space(int prev_ch, const char *next) {
+    return prev_ch > 0 && strchr(".,?!;:", prev_ch) && next && is_spaced_script(next);
 }
 
 static int stream_piece_ends_sentence(const char *piece) {
@@ -1068,13 +1084,72 @@ static void segment_emit_cb(const char *piece, void *userdata) {
     if (!st->saw_first_piece) {
         st->saw_first_piece = 1;
         if (st->maybe_prepend_space) {
-            unsigned char c0 = (unsigned char)piece[0];
-            if (c0 != '\0' && !isspace(c0) && !ispunct(c0)) {
-                st->downstream_cb(" ", st->downstream_userdata);
-            }
+            if (takes_space_before(piece)) st->downstream_cb(" ", st->downstream_userdata);
         }
     }
     st->downstream_cb(piece, st->downstream_userdata);
+}
+
+/* segment_sec 0: audio up to this long in one piece, longer in segments. */
+#define AUTO_WHOLE_SEC 60
+#define AUTO_SEGMENT_SEC 30
+#define MAX_SEGMENT_SEC 100000.0f   /* in samples it still fits an int */
+
+/* Audio this short is not split again when the decoder loops on it. */
+#define LOOP_SPLIT_MIN_SEC 8
+
+/*
+ * transcribe_segment(), and when the decoder loops, the audio again in two halves,
+ * cut at a quiet point: a loop does not cost the speech after it. The text goes to
+ * the token callback at the end then, as what a loop wrote cannot be taken back.
+ */
+static char *transcribe_split_on_loop(qwen_ctx_t *ctx, const float *samples, int n_samples,
+                                      const qwen_tokenizer_t *tokenizer,
+                                      const int *past_tokens, int n_past_tokens,
+                                      int *out_text_tokens) {
+    if (n_samples < LOOP_SPLIT_MIN_SEC * QWEN_SAMPLE_RATE)
+        return transcribe_segment(ctx, samples, n_samples, tokenizer, past_tokens, n_past_tokens,
+                                  0, out_text_tokens, NULL);
+
+    qwen_token_cb cb = ctx->token_cb;
+    int looped = 0;
+    ctx->token_cb = NULL;
+    char *text = transcribe_segment(ctx, samples, n_samples, tokenizer, past_tokens, n_past_tokens,
+                                    0, out_text_tokens, &looped);
+    ctx->token_cb = cb;
+    if (!text) return NULL;
+    if (!looped || qa_should_stop(ctx)) {
+        if (cb && text[0]) cb(text, ctx->token_cb_userdata);
+        return text;
+    }
+
+    int cut = find_split_point(samples, n_samples, n_samples / 2,
+                               (float)n_samples / QWEN_SAMPLE_RATE / 6.0f);
+    if (qwen_verbose >= 2)
+        qa_log("  Loop: %.1f s decoded again in two parts, cut at %.1f s\n",
+               (float)n_samples / QWEN_SAMPLE_RATE, (float)cut / QWEN_SAMPLE_RATE);
+    free(text);
+    int n_a = 0, n_b = 0;
+    char *a = transcribe_split_on_loop(ctx, samples, cut, tokenizer, NULL, 0, &n_a);
+    if (!a) return NULL;
+    segment_emit_state_t emit = {cb, ctx->token_cb_userdata, takes_space_after(a, strlen(a)), 0};
+    if (cb) {
+        ctx->token_cb = segment_emit_cb;
+        ctx->token_cb_userdata = &emit;
+    }
+    char *b = transcribe_split_on_loop(ctx, samples + cut, n_samples - cut, tokenizer, NULL, 0, &n_b);
+    ctx->token_cb = cb;
+    ctx->token_cb_userdata = emit.downstream_userdata;
+    if (out_text_tokens) *out_text_tokens = n_a + n_b;
+    if (!b || !b[0]) { free(b); return a; }
+
+    size_t la = strlen(a), lb = strlen(b);
+    char *both = (char *)realloc(a, la + lb + 2);
+    if (!both) { free(b); return a; }
+    if (takes_space_after(both, la) && takes_space_before(b)) both[la++] = ' ';
+    memcpy(both + la, b, lb + 1);
+    free(b);
+    return both;
 }
 
 static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_samples);
@@ -1131,14 +1206,19 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
     /* Determine segment boundaries.
      * Clamp search window to half the segment size so split points
      * can never overlap and produce zero-length segments. */
+    float segment = ctx->segment_sec;
+    if (segment <= 0) {
+        segment = audio_n_samples > AUTO_WHOLE_SEC * QWEN_SAMPLE_RATE ? AUTO_SEGMENT_SEC : AUTO_WHOLE_SEC;
+    }
+    if (segment > MAX_SEGMENT_SEC) segment = MAX_SEGMENT_SEC;
     float search = ctx->search_sec;
-    if (search > ctx->segment_sec / 2.0f) search = ctx->segment_sec / 2.0f;
-    int target_samples = (int)(ctx->segment_sec * QWEN_SAMPLE_RATE);
+    if (search > segment / 2.0f) search = segment / 2.0f;
+    int target_samples = (int)(segment * QWEN_SAMPLE_RATE);
     int margin_samples = (int)(search * QWEN_SAMPLE_RATE);
 
-    /* No splitting if segment_sec is 0 or audio fits in one segment */
-    if (ctx->segment_sec <= 0 || audio_n_samples <= target_samples + margin_samples) {
-        char *text = transcribe_segment(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, 0, NULL);
+    /* No splitting if the audio fits in one segment */
+    if (audio_n_samples <= target_samples + margin_samples) {
+        char *text = transcribe_split_on_loop(ctx, audio_samples, audio_n_samples, tokenizer, NULL, 0, NULL);
         free(compacted_samples);
         return text;
     }
@@ -1225,17 +1305,16 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
              * begin with whitespace/punctuation. */
             emit_state.downstream_cb = saved_cb;
             emit_state.downstream_userdata = saved_cb_userdata;
-            emit_state.maybe_prepend_space =
-                (result_len > 0 && !isspace((unsigned char)result[result_len - 1]));
+            emit_state.maybe_prepend_space = takes_space_after(result, result_len);
             emit_state.saw_first_piece = 0;
             ctx->token_cb = segment_emit_cb;
             ctx->token_cb_userdata = &emit_state;
         }
 
         int seg_text_tokens = 0;
-        char *seg_text = transcribe_segment(ctx, seg_ptr, seg_samples, tokenizer,
-                                            past_tokens, n_past_tokens, 0,
-                                            &seg_text_tokens);
+        char *seg_text = transcribe_split_on_loop(ctx, seg_ptr, seg_samples, tokenizer,
+                                                  past_tokens, n_past_tokens,
+                                                  &seg_text_tokens);
         if (do_boundary_cleanup &&
             use_past_conditioning && n_past_tokens > 0 &&
             should_retry_unconditioned_segment(result, seg_text,
@@ -1253,8 +1332,8 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
             /* Guardrail: if conditioned decode collapses or drifts,
              * retry this segment without past-text conditioning. */
             free(seg_text);
-            seg_text = transcribe_segment(ctx, seg_ptr, seg_samples, tokenizer, NULL, 0, 0,
-                                          &seg_text_tokens);
+            seg_text = transcribe_split_on_loop(ctx, seg_ptr, seg_samples, tokenizer, NULL, 0,
+                                                &seg_text_tokens);
             if (conditioning_collapses >= 2) {
                 use_past_conditioning = 0;
                 if (qwen_verbose >= 2) {
@@ -1281,9 +1360,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
         }
 
         size_t add_len = strlen(seg_text + cut_pos);
-        int need_space = should_insert_boundary_space(
-            result_len > 0 ? (int)(unsigned char)result[result_len - 1] : 0,
-            (int)(unsigned char)seg_text[cut_pos]);
+        int need_space = takes_space_after(result, result_len) && takes_space_before(seg_text + cut_pos);
         size_t need = result_len + add_len + (size_t)(need_space ? 2 : 1);
         if (need > result_cap) {
             size_t cap = result_cap;
@@ -2192,7 +2269,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                         int text_tokens = ctx->perf_text_tokens;
                         ctx->token_cb = NULL;
                         char *guess = transcribe_segment(ctx, local_samples, (int)local_n_samples, tokenizer,
-                                                         NULL, 0, speech_gate, NULL);
+                                                         NULL, 0, speech_gate, NULL, NULL);
                         ctx->token_cb = token_cb;
                         ctx->perf_text_tokens = text_tokens;
                         if (qwen_verbose >= 2)

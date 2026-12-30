@@ -439,7 +439,7 @@ type TranscribeOptions struct {
 	Language string
 	// Context that biases spelling (Qwen only).
 	Prompt string
-	// Split into segments of about this long; 0: decode the whole audio at once.
+	// Split into segments of about this long; 0: 30 s for audio over a minute, shorter at once.
 	Segment time.Duration
 	// Look for a pause this far around a segment's end to cut there (default 3 s; negative: do not).
 	Search time.Duration

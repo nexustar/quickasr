@@ -33,7 +33,7 @@ export interface TranscribeOptions {
   language?: string;
   /** Context that biases spelling (Qwen only). */
   prompt?: string;
-  /** 0 = decode the whole audio at once (default); > 0 = segments of about this many seconds. */
+  /** Segments of about this many seconds; 0 (default) = 30 for audio over a minute, shorter at once. */
   segmentSec?: number;
   /** Segment cut search window, +- seconds (default 3). */
   searchSec?: number;
