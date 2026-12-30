@@ -1137,7 +1137,13 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
     }
 
     /* Build split points */
-    int splits[128]; /* max 128 segments */
+    int max_splits = 127;
+    if (target_samples >= QWEN_SAMPLE_RATE) max_splits = audio_n_samples / (target_samples / 2) + 2;
+    int *splits = (int *)malloc((size_t)(max_splits + 1) * sizeof(int));
+    if (!splits) {
+        free(compacted_samples);
+        return NULL;
+    }
     int n_splits = 0;
     splits[n_splits++] = 0;
 
@@ -1147,7 +1153,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
                                      pos + target_samples, search);
         splits[n_splits++] = split;
         pos = split;
-        if (n_splits >= 127) break; /* safety */
+        if (n_splits >= max_splits) break; /* safety */
     }
     splits[n_splits] = audio_n_samples; /* end sentinel */
 
@@ -1294,6 +1300,7 @@ static char *transcribe_audio_impl(qwen_ctx_t *ctx, const float *samples, int n_
     ctx->token_cb = saved_cb;
     ctx->token_cb_userdata = saved_cb_userdata;
     free(compacted_samples);
+    free(splits);
     return result;
 }
 
