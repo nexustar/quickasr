@@ -21,6 +21,7 @@
 #include "quickasr_gguf.h"
 #include "cohere_asr.h"
 #include "cohere_asr_impl.h"
+#include "quickasr_subtitle.h"
 #include "qwen_asr.h"
 #include "quickasr_kernels.h"
 #include "quickasr_safetensors.h"
@@ -1487,6 +1488,10 @@ int cohere_on_gpu(void *co) {
     return co && ((co_model_t *)co)->gpu != NULL;
 }
 
+int cohere_has_times(void *co) {
+    return ((co_model_t *)co)->has_ctc;
+}
+
 int cohere_gpu_failed(void *co) {
     return co && ((co_model_t *)co)->gpu_failed;
 }
@@ -1966,26 +1971,33 @@ char *cohere_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_sampl
         if (qa_should_stop(ctx)) { texts[c] = strdup(""); continue; }
         int ids[CO_MAX_LEN], n_ids = 0;
         float *dh = NULL;
-        int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") && m->has_ctc;
+        int dS = 0, dbg = getenv("QUICKASR_COHERE_TIMES") != NULL;
+        int timed = m->has_ctc && (dbg || ctx->cue_cb);
         texts[c] = co_clip(m, samples + starts[c], starts[c + 1] - starts[c], &em, NULL, 0, 0, ids, &n_ids,
-                           dbg ? &dh : NULL, dbg ? &dS : NULL,
+                           timed ? &dh : NULL, timed ? &dS : NULL,
                            &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
-        if (dh) {
-            /* debug: CTC end time of each character */
+        float *ends = NULL;
+        int n_ends = 0;
+        if (dh) {   /* CTC end time of each character */
             int cap = (int)strlen(texts[c]) + 1;
             float *tm = (float *)malloc((size_t)cap * sizeof(float));
             long *off = tok_offsets(m, ids, n_ids, texts[c]);
             int ncp = co_ctc_times(m, dh, dS, texts[c], off, n_ids, tm, NULL);
             free(off);
             const char *q = texts[c];
-            for (int i = 0; i < ncp; i++) {
+            for (int i = 0; dbg && i < ncp; i++) {
                 const char *s0 = q;
                 utf8_next(&q);
                 qa_log("%.*s@%.2f ", (int)(q - s0), s0, tm[i]);
             }
-            qa_log("\n");
-            free(tm); free(dh);
+            if (dbg) qa_log("\n");
+            free(dh);
+            ends = tm;
+            n_ends = ncp;
         }
+        if (!qa_should_stop(ctx))
+            qa_segment_cues(ctx, samples + starts[c], starts[c + 1] - starts[c], starts[c], texts[c], ends, n_ends);
+        free(ends);
         total += strlen(texts[c]) + 1;
         cs_append(&sofar, texts[c], strlen(texts[c]));
     }

@@ -530,6 +530,13 @@ int qa_model_dir(const char *spec, const qa_download_t *dl, char *out, size_t ca
     return dl ? download(m, out, dl) : QA_MODEL_MISSING;
 }
 
+const char *qa_model_name(const char *spec) {
+    if (!spec || !*spec) spec = qa_getenv("QUICKASR_MODEL");
+    if (!spec || !*spec) spec = QA_DEFAULT_MODEL;
+    const model_t *m = find_model(spec);
+    return m ? m->name : NULL;
+}
+
 int qa_model_info(int i, qa_model_info_t *info) {
     if (i < 0 || i >= N_MODELS) return 0;
     const model_t *m = &MODELS[i];

@@ -51,6 +51,9 @@ ffmpeg -f avfoundation -i ":0" -ar 16000 -ac 1 -f s16le - 2>/dev/null | \
 
 # Long recordings: segmented offline mode (much faster than --stream for files)
 quickasr lecture.wav -m qwen-0.6b -S 30
+
+# Subtitles (docs/usage.md#subtitles---format-srt)
+quickasr talk.mp4 -m cohere-nano --format srt > talk.srt
 ```
 
 For applications, `--stream-json` prints one object per line: `commit` is final text to
@@ -70,6 +73,7 @@ Common options:
 | `--stream-json` | JSON lines with `commit` / `tail` (with `--stream`) |
 | `--device cpu\|gpu\|<name>` | Where to run (default: `gpu` on Apple silicon, else `cpu`); `--list-devices` lists the GPUs |
 | `-S <secs>` | Segmented offline mode for long files |
+| `--format srt` | Subtitles instead of plain text (Cohere models, offline) |
 | `--language <name>` | Force the language (otherwise auto-detected), e.g. `Chinese`, `English` |
 | `--prompt <text>` | System prompt to bias spelling, e.g. `"Preserve spelling: PostgreSQL"` |
 | `--skip-silence` | Skip silent audio; on by default with `--stdin --stream` (`--no-skip-silence` turns it off) |

@@ -180,6 +180,9 @@ typedef void (*qwen_token_cb)(const char *piece, void *userdata);
  * valid UTF-8 and either may be empty. */
 typedef void (*qwen_stream_update_cb)(const char *commit, const char *tail, void *userdata);
 
+/* A subtitle cue: its times in seconds and its text, one line or two. */
+typedef void (*qa_cue_cb)(double start, double end, const char *text, void *userdata);
+
 /* ========================================================================
  * Main Context
  * ======================================================================== */
@@ -226,6 +229,8 @@ typedef struct {
     void *token_cb_userdata;
     qwen_stream_update_cb stream_update_cb;
     void *stream_update_cb_userdata;
+    qa_cue_cb cue_cb;              /* offline: subtitle cues, segment by segment (quickasr_subtitle.h) */
+    void *cue_cb_userdata;
 
     /* Segmentation settings */
     float segment_sec;             /* 0 = no splitting, default full-audio decode */
@@ -333,6 +338,11 @@ void qwen_set_token_callback(qwen_ctx_t *ctx, qwen_token_cb cb, void *userdata);
 /* Set a callback receiving committed text plus the provisional tail in
  * --stream mode. Set to NULL to disable. */
 void qwen_set_stream_update_callback(qwen_ctx_t *ctx, qwen_stream_update_cb cb, void *userdata);
+
+/* Set a callback receiving subtitle cues, in order, as qwen_transcribe_audio()
+ * decodes each segment. NULL: none. -1 if the model does not time its text: Qwen3-ASR,
+ * or a Cohere model without its CTC head. */
+int qa_set_cue_callback(qwen_ctx_t *ctx, qa_cue_cb cb, void *userdata);
 
 /* Set optional system prompt text (UTF-8). Pass NULL or "" to clear.
  * Returns 0 on success, -1 on allocation/encoding errors. */

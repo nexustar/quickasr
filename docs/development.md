@@ -174,6 +174,12 @@ Cohere Transcribe 2 against its reference implementation (no text for silence, w
 tests/asr_regression.py --cohere-check-only --binary ./quickasr --model-dir <nano dir>
 ```
 
+Subtitles, on a Cohere model (format, text, and the start times on `jfk.wav`):
+
+```bash
+tests/asr_regression.py --srt-check-only --binary ./quickasr --model-dir <nano dir>
+```
+
 Output format:
 - Each sample starts with a progress line: `START i/N`.
 - Live model text is shown while that sample is transcribed.
@@ -312,6 +318,13 @@ Debug/env switch:
 - `QUICKASR_GPU_COPY=1` copies every weight to the GPU; by default Metal uses the Q8_0 matrices of a GGUF file straight from its mapping (debug/A-B only; output is identical either way)
 - `QWEN_STREAM_NO_DRAFT=1` disables reusing the previous step's tokens as a draft (debug/regression only; output is identical either way)
 
+
+## Subtitles
+
+`src/quickasr_subtitle.c` makes the cues of `--format srt`: `cohere_transcribe_audio()` gives
+`qa_segment_cues()` each decoded clip with the CTC end time of every character, and it cuts the text at
+sentence ends, long pauses and by length. Qwen3-ASR has no such times. Estimating them from
+the pauses in the audio was tried: within 0.5 s in clear speech, but off by seconds in films and noise.
 
 ## Cohere internals
 

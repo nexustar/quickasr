@@ -44,6 +44,9 @@ typedef struct {
 #define QA_MODEL_CANCELLED (-4)
 int qa_model_dir(const char *spec, const qa_download_t *download, char *out, size_t cap);
 
+/* The full name of the model `spec` names (NULL or "": as above); NULL for a path. */
+const char *qa_model_name(const char *spec);
+
 /* The i-th named model; returns 0 past the last one. */
 typedef struct {
     const char *name;

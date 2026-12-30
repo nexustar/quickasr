@@ -36,7 +36,8 @@ rather than taking all of it into context.
     default.
   - `--prompt "Names: Tanaka, PostgreSQL"`: biases the spelling of names and terms
     you already know.
-- **Output**: plain text, no timestamps or speaker labels. Errors go to stderr, with
+- **Output**: plain text, no speaker labels; `-m cohere-nano --format srt` gives
+  subtitles with times (not with the Qwen models). Errors go to stderr, with
   exit status 1.
 - Names, products and rare terms are often misheard ("Vox Troll" for Voxtral). Flag
   doubtful ones to the user; with the right spelling, `--prompt` fixes them.

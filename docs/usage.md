@@ -165,6 +165,21 @@ Tradeoffs:
 - Useful for podcasts, meetings, and captured audio with long pauses.
 - Can slightly alter timing-sensitive boundary behavior and punctuation.
 
+## Subtitles (`--format srt`)
+
+```bash
+quickasr talk.mp4 -m cohere-nano --format srt > talk.srt
+```
+
+Prints SRT cues instead of plain text, as each segment is decoded. A cue is a sentence or part of
+one: at most two lines of 42 columns (Chinese and Japanese: one line of about 20 characters) and
+about 7 s; short sentences close together share one.
+
+It needs a Cohere model (`-m cohere-nano` or `-m cohere`), whose CTC head times every character, and
+so one of their [14 languages](#cohere-transcribe-2). Qwen3-ASR writes no times, and `--format srt`
+is an error with it, as it is with `--stream` or a Cohere GGUF without the CTC head. The C API and
+its bindings do not have it yet.
+
 ## GPU (`--device`)
 
 ```bash

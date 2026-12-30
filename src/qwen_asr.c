@@ -89,6 +89,13 @@ void qwen_set_stream_update_callback(qwen_ctx_t *ctx, qwen_stream_update_cb cb, 
     ctx->stream_update_cb_userdata = userdata;
 }
 
+int qa_set_cue_callback(qwen_ctx_t *ctx, qa_cue_cb cb, void *userdata) {
+    if (cb && !(ctx->cohere && cohere_has_times(ctx->cohere))) return -1;
+    ctx->cue_cb = cb;
+    ctx->cue_cb_userdata = userdata;
+    return 0;
+}
+
 void qa_supported_languages(const qwen_ctx_t *ctx, int with_names, char *out, size_t cap) {
     size_t n = 0;
     if (cap) out[0] = '\0';

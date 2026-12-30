@@ -11,6 +11,7 @@ the code wins.
   `Inference: <ms> ms, <tokens> text tokens (<tok/s> tok/s, encoding: <ms>ms, decoding: <ms>ms)`
   `Audio: <audio_s> s processed in <infer_s> s (<x>x realtime)`
   (encoding = mel + encoder, decoding = prefill + generation).
+- `--format srt` prints SRT cues instead of the text; Cohere models only (docs/usage.md).
 - With `--stream-json` a failure ends in `{"error":{"code","message"}}` on stdout; keep the
   codes (docs/streaming.md), apps go by them.
 - `--language` is the only language flag; `--past-text` takes exactly `yes|no|auto`
@@ -26,7 +27,7 @@ the code wins.
 - `make blas` (`make gpu`: with GPU; `make lib`: with the C library).
 - `make test` = `tests/asr_regression.py --binary ./quickasr --model-dir qwen3-asr-1.7b`; it also
   needs `qwen3-asr-0.6b` (stream-cache check). Focused: `--segment-check-only`,
-  `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`, `--cohere-check-only`.
+  `--stream-check-only`, `--stream-cache-check-only`, `--sdk-check-only`, `--cohere-check-only`, `--srt-check-only`.
 - Quality checks use only WAVs with a sibling `.txt`; `--generate-missing` /
   `--refresh-refs` (re)write those references.
 - Bindings (C API changes): `QUICKASR_ADDON=$PWD/quickasr.node QUICKASR_TEST_MODEL=<dir>

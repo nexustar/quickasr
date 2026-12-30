@@ -794,6 +794,49 @@ COHERE_JFK_WORD_ENDS = [
 ]
 
 
+def run_srt_regression(*, samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
+                       extra_args: Sequence[str]) -> int:
+    """--format srt: well-formed cues in order, the same text as without it, and on
+    jfk.wav cues that start with their first word (Cohere models only)."""
+    failures = 0
+    base = [str(binary), "-d", str(model_dir), "--silent", *extra_args]
+    stamp = r"(\d\d):(\d\d):(\d\d),(\d\d\d)"
+    for name in ("jfk.wav", "night_of_the_living_dead_1968/31s_hes_wrong_you_know.wav"):
+        wav = samples_root / name
+        if not wav.exists():
+            continue
+        rc, out, err = run_once(base + ["-i", str(wav), "--format", "srt"], timeout_s)
+        _, text, _ = run_once(base + ["-i", str(wav)], timeout_s)
+        problems = [] if rc == 0 else [f"exit {rc}: {err[-200:]}"]
+        cues, last = [], 0.0
+        for i, block in enumerate(out.strip().split("\n\n"), 1):
+            lines = block.split("\n")
+            m = re.fullmatch(f"{stamp} --> {stamp}", lines[1]) if len(lines) in (3, 4) else None
+            if not m or lines[0] != str(i):
+                problems.append(f"cue {i} is malformed: {block!r}")
+                break
+            v = [int(x) for x in m.groups()]
+            start, end = (v[k] * 3600 + v[k + 1] * 60 + v[k + 2] + v[k + 3] / 1000 for k in (0, 4))
+            if start < last or end <= start:
+                problems.append(f"cue {i} overlaps or is empty")
+            last = end
+            cues.append((start, " ".join(lines[2:])))
+        if " ".join(c[1] for c in cues).split() != text.split():
+            problems.append("text differs from plain output")
+        if name == "jfk.wav":
+            word = 0
+            for start, cue in cues:
+                lo = COHERE_JFK_WORD_ENDS[word - 1] if word else 0.0
+                if word >= len(COHERE_JFK_WORD_ENDS) or not lo - 0.5 <= start <= COHERE_JFK_WORD_ENDS[word] + 0.3:
+                    problems.append(f"{cue!r} starts at {start:.2f}")
+                    break
+                word += len(cue.split())
+        failures += bool(problems)
+        print(f"[{C_RED + 'FAIL' if problems else C_GREEN + 'OK'}{C_RESET}] srt {wav.name} | "
+              + (" | ".join(problems) or f"{len(cues)} cues"))
+    return failures
+
+
 def run_cohere_regression(*, samples_root: Path, binary: Path, model_dir: Path, timeout_s: int,
                           extra_args: Sequence[str]) -> int:
     """Cohere Transcribe 2 against its reference implementation: no text for digital
@@ -895,6 +938,11 @@ def parse_args() -> argparse.Namespace:
         "--skip-segment-check",
         action="store_true",
         help="Skip segmented-conditioning collapse regression check",
+    )
+    ap.add_argument(
+        "--srt-check-only",
+        action="store_true",
+        help="Run only the subtitle check (--format srt), on a Cohere model",
     )
     ap.add_argument(
         "--stream-check-only",
@@ -1015,6 +1063,14 @@ def main() -> int:
             extra_args=args.arg,
         )
         return 1 if failures else 0
+
+    if args.srt_check_only:
+        model_dir = Path(args.model_dir).resolve()
+        if not model_dir.exists():
+            print(f"missing model dir: {model_dir}", file=sys.stderr)
+            return 2
+        return 1 if run_srt_regression(samples_root=samples_root, binary=binary, model_dir=model_dir,
+                                       timeout_s=args.timeout_s, extra_args=args.arg) else 0
 
     all_wavs = find_wavs(samples_root)
     if not all_wavs:

@@ -14,6 +14,7 @@ QA_ANY_CPU_BEGIN
 #include "quickasr_kernels.h"
 #include "quickasr_models.h"
 #include "quickasr_gguf.h"
+#include "quickasr_subtitle.h"
 #include "audio.h"
 #include "quickasr_log.h"
 #include <ctype.h>
@@ -37,6 +38,18 @@ QA_ANY_CPU_BEGIN
 static void stream_token(const char *piece, void *userdata) {
     (void)userdata;
     fputs(piece, stdout);
+    fflush(stdout);
+}
+
+#define SRT_NEEDS_COHERE "--format srt needs a model that times its text: -m cohere-nano or -m cohere, not Qwen3-ASR"
+
+/* --format srt: one cue */
+static void srt_cue(double start, double end, const char *text, void *userdata) {
+    int *n = (int *)userdata;
+    char a[32], b[32];
+    qa_srt_time(start, a);
+    qa_srt_time(end, b);
+    printf("%d\n%s --> %s\n%s\n\n", ++*n, a, b, text);
     fflush(stdout);
 }
 
@@ -150,6 +163,7 @@ static void usage_short(FILE *out, const char *prog) {
         "                     default " QA_DEFAULT_DEVICE "\n"
         "  -S <secs>          long recordings (over ~10 min): decode in segments of about this\n"
         "                     many seconds, e.g. -S 30\n"
+        "  --format srt       subtitles instead of plain text; needs -m cohere-nano or -m cohere\n"
         "  --stream           streaming mode for live audio (with --stdin)\n"
         "  --prompt <text>    context that biases spelling, e.g. \"Names: Tanaka, PostgreSQL\"\n"
         "  --silent           the transcription only, nothing on stderr\n"
@@ -191,6 +205,8 @@ static void usage(const char *prog) {
     fprintf(o, "                default, gpu_default}\n");
     fprintf(o, "  -t <n>        Number of threads (default: all CPUs; performance cores on Apple Silicon)\n");
     fprintf(o, "  -S <secs>     Segment target seconds (default: 0 = full-audio decode)\n");
+    fprintf(o, "  --format <f>  text (default) or srt: subtitles, with a Cohere model (-m cohere-nano,\n");
+    fprintf(o, "                -m cohere), not with --stream\n");
     fprintf(o, "  -W <secs>     Segment-cutting silence search window ± seconds (default: 3.0)\n");
     fprintf(o, "  --stream      Streaming mode: process in chunks with prefix rollback\n");
     fprintf(o, "  --stream-max-new-tokens <n>  Max generated tokens per stream step (default: 32);\n");
@@ -389,6 +405,7 @@ int main(int argc, char **argv) {
     int list_devices = 0;
     int warmup = 0;
     int emit_tokens = 1;
+    int srt = 0, n_cues = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -428,6 +445,12 @@ int main(int argc, char **argv) {
             speech_gate = (float)atof(argv[++i]);
             if (speech_gate < 0.0f || speech_gate > 1.0f) {
                 return error("usage", "--speech-gate must be in [0, 1]");
+            }
+        } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            const char *format = argv[++i];
+            srt = strcmp(format, "srt") == 0;
+            if (!srt && strcmp(format, "text") != 0) {
+                return error("usage", "--format must be text or srt, got '%s'", format);
             }
         } else if (strcmp(argv[i], "--stream-json") == 0) {
             stream_json = 1;
@@ -520,6 +543,13 @@ int main(int argc, char **argv) {
     if (stream_json && !stream_mode) {
         return error("usage", "--stream-json requires --stream");
     }
+    if (srt && stream_mode) {
+        return error("usage", "--format srt does not work with --stream");
+    }
+    const char *model_name = model_dir ? NULL : qa_model_name(model_spec);
+    if (srt && model_name && strncmp(model_name, "qwen", 4) == 0) {   /* before it is downloaded */
+        return error("usage", SRT_NEEDS_COHERE);
+    }
     if (stream_max_new_tokens == 0 || stream_max_new_tokens < -1) {
         return error("usage", "--stream-max-new-tokens must be > 0");
     }
@@ -608,6 +638,14 @@ int main(int argc, char **argv) {
         qwen_set_token_callback(ctx, NULL, NULL);
         qwen_set_stream_update_callback(ctx, stream_update_json, NULL);
         ctx->stream_log = (verbosity >= 1);
+    } else if (srt) {
+        qwen_set_token_callback(ctx, NULL, NULL);
+        if (qa_set_cue_callback(ctx, srt_cue, &n_cues) != 0) {
+            int rc = error("usage", ctx->cohere ? "--format srt needs the model's CTC head, which this file lacks" : SRT_NEEDS_COHERE);
+            free(file_samples);
+            qwen_free(ctx);
+            return rc;
+        }
     } else if (emit_tokens) qwen_set_token_callback(ctx, stream_token, NULL);
     else qwen_set_token_callback(ctx, NULL, NULL);
 
@@ -648,7 +686,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (live) live_stdin_free(live);
-    if (stream_json) { /* everything was already reported line by line */ }
+    if (stream_json || srt) { /* everything was already printed */ }
     else if (emit_tokens) {
         printf("\n");
         fflush(stdout);   /* before the summary on stderr */

@@ -30,6 +30,9 @@ int cohere_has_language(const char *code);
 /* 1 if the model runs on a GPU (--device). */
 int cohere_on_gpu(void *co);
 
+/* 1 if the model has its CTC head, which times the characters. */
+int cohere_has_times(void *co);
+
 /* 1 once a GPU computation failed (see qa_gpu_failed). */
 int cohere_gpu_failed(void *co);
 
