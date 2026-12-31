@@ -2033,31 +2033,35 @@ static void co_part_free(co_part_t *p, int n) {
 #define CO_UNWRITTEN_MAX 50
 #define CO_RETRY_SEC 12
 
-/* The text of p was turned away from a loop. Words said over and over look the same, and
- * what follows them may be missing now: the text as the decoder writes it freely is taken
- * if the CTC head finds that one better for the audio, which the decoder still has. */
-static void co_real_repeats(co_model_t *m, const float *hid, int S, int *ids, int *n_ids, co_part_t *p) {
-    int free_ids[CO_MAX_LEN];
-    int n = co_generate(m, free_ids, CO_MAX_LEN, NULL, NULL, 0, 0, 0);
-    char *text = co_text(m, free_ids, n);
+/* The text (tokens ids) was turned away from a loop, or lost its repeats. Words said over
+ * and over look the same, and what follows them may be missing now: the text as the decoder
+ * writes it freely after the first nf tokens is taken if the CTC head finds that one better
+ * for the audio, which the decoder still has. Returns 1 if so. */
+static int co_real_repeats(co_model_t *m, const float *hid, int S, int *ids, int *n_ids, int nf, char **text) {
+    int free_ids[CO_MAX_LEN], guard = m->loop_guard;
+    m->loop_guard = 0;
+    int n = co_generate(m, free_ids, CO_MAX_LEN, NULL, ids, *n_ids, nf, 0);
+    m->loop_guard = guard;
+    char *free_text = co_text(m, free_ids, n);
     float *lg = co_ctc_logits(m, hid, S), sc = CO_NO_SCORE, free_sc = CO_NO_SCORE;
-    size_t len = strlen(text) > strlen(p->text) ? strlen(text) : strlen(p->text);
+    size_t len = strlen(free_text) > strlen(*text) ? strlen(free_text) : strlen(*text);
     float *times = (float *)malloc((len + 1) * sizeof(float));
-    long *off = tok_offsets(m, ids, *n_ids, p->text), *free_off = tok_offsets(m, free_ids, n, text);
-    co_ctc_times(m, hid, lg, S, p->text, off, *n_ids, times, &sc);
-    co_ctc_times(m, hid, lg, S, text, free_off, n, times, &free_sc);
+    long *off = tok_offsets(m, ids, *n_ids, *text), *free_off = tok_offsets(m, free_ids, n, free_text);
+    co_ctc_times(m, hid, lg, S, *text, off, *n_ids, times, &sc);
+    co_ctc_times(m, hid, lg, S, free_text, free_off, n, times, &free_sc);
     free(times); free(off); free(free_off);
+    int real = free_sc > sc;
     if (qwen_verbose >= 2)
-        qa_log("cohere: with the repeats CTC score %.1f, without %.1f: %s\n", free_sc, sc, free_sc > sc ? "kept" : "dropped");
-    if (free_sc > sc) {
-        char *t = p->text;
-        p->text = text;
-        text = t;
+        qa_log("cohere: with the repeats CTC score %.1f, without %.1f: %s\n", free_sc, sc, real ? "kept" : "dropped");
+    if (real) {
+        char *t = *text;
+        *text = free_text;
+        free_text = t;
         memcpy(ids, free_ids, (size_t)n * sizeof(int));
-        p->n_tok += n - *n_ids;
         *n_ids = n;
     }
-    free(text);
+    free(free_text);
+    return real;
 }
 
 /* Decode samples [start, end): one part, or more if some speech was left out. */
@@ -2075,7 +2079,11 @@ static co_part_t *co_decode_parts(co_model_t *m, qwen_ctx_t *ctx, const float *s
     m->loop_guard = 0;
     if (!hid) return p;
     double t0 = now_ms();
-    if (m->loop_met) co_real_repeats(m, hid, S, ids, &n_ids, p);
+    if (m->loop_met) {
+        p->n_tok -= n_ids;
+        co_real_repeats(m, hid, S, ids, &n_ids, 0, &p->text);
+        p->n_tok += n_ids;
+    }
     p->ends = (float *)malloc((strlen(p->text) + 1) * sizeof(float));
     long *off = tok_offsets(m, ids, n_ids, p->text);
     float *lg = co_ctc_logits(m, hid, S);
@@ -2477,12 +2485,14 @@ static int st_step_guarded(co_stream_t *st, const float *x, int n, double b_sec,
                         &ctx->perf_encode_ms, &ctx->perf_decode_ms, &ctx->perf_text_tokens);
     double t0 = co_prof_on > 0 ? now_ms() : 0;
     if (st->nf > st->n_hyp) st->nf = st->n_hyp;   /* decoding was cut short */
-    int keep = loop_cut(m, st->hyp, st->n_hyp, st->nf);
+    int looped = m->loop_met, keep = loop_cut(m, st->hyp, st->n_hyp, st->nf);
     if (keep < st->n_hyp) {
         st->n_hyp = keep;
         free(hyp);
         hyp = co_text(m, st->hyp, keep);
+        looped = 1;
     }
+    if (looped && hid) co_real_repeats(m, hid, hS, st->hyp, &st->n_hyp, st->nf, &hyp);
     int cap = (int)strlen(hyp) + 1, ncp = 0;
     float *tm = NULL;
     float sc = CO_NO_SCORE;   /* CTC score of hyp */

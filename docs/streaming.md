@@ -167,7 +167,9 @@ greedy decoding.
    off. Text of which half the characters, through 64 of them, repeat the one a fixed
    distance (up to 20) before is taken as one. The decoder looks for it every 8 tokens:
    it goes back to the end of the first round and on with its next best token there, so
-   that what follows is decoded from a clean context; a second loop ends the text. A
+   that what follows is decoded from a clean context; a second loop ends the text.
+   Words really said over and over look the same, so the window is then also decoded
+   without this, and the text the CTC head scores higher is taken. A
    loop that only shows with the text before it is removed afterwards, the first round
    and what follows it stay.
 5. Character times come from the model's CTC head (`aux_ctc`) by forced alignment of the

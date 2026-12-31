@@ -928,10 +928,11 @@ def run_cohere_regression(*, samples_root: Path, binary: Path, model_dir: Path, 
                 out.writeframes(w.readframes(w.getframerate() * 3 // 2) * 14)
             with wave.open(str(samples_root / "test_speech.wav"), "rb") as w:
                 out.writeframes(w.readframes(w.getnframes()))
-        rc, text, err = run_once([str(binary), "-d", str(model_dir), "-i", str(looped), "--language", "en", "--debug",
-                                  *extra_args], timeout_s)
-    report(rc == 0 and "loop met" in err and "this is a test" in text, "speech after a loop",
-           f"rc={rc} text={text.strip()[-60:]!r}")
+        for mode in ([], ["--stream"]):
+            rc, text, err = run_once([str(binary), "-d", str(model_dir), "-i", str(looped), "--language", "en",
+                                      "--debug", *mode, *extra_args], timeout_s)
+            report(rc == 0 and "loop met" in err and "this is a test" in text,
+                   "speech after a loop" + (", stream" if mode else ""), f"rc={rc} text={text.strip()[-60:]!r}")
     return failures
 
 
