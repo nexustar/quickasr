@@ -351,6 +351,12 @@ that were fine have under 25 as a rule, those cut short 75 to 250; train noise c
 so the halves are taken only if they leave a third less. In Nano's head one label (8834) that
 means nothing outweighs all others in every frame and has to be left out.
 
+A decoder loop is stopped as in a stream (`loop_guard`: back to its first round and on another
+way, a second one ends the text). Offline nothing hears the clip again, and words really said over
+and over look like a loop, so the clip is then also decoded without the guard, and the text the CTC
+head scores higher is taken (`co_real_repeats()`): per added character real repeats gain 4 to 40,
+a loop loses 0.5 to 8.
+
 Reference checks: the mel spectrogram and encoder output match transformers (fp32)
 within 1e-4 (its dither aside: noise of the same level, but not the same numbers), and with
 the n-gram ban off the offline text matches token for token, except where the model wavers

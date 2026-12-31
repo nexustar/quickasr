@@ -95,7 +95,8 @@ typedef struct {
     char lang_code[8];   /* "" for auto */
     int clean_mode;
     int no_repeat_ngram;
-    int loop_guard;      /* a stream step is decoding: a loop is stopped as it starts */
+    int loop_met;        /* it stopped one in the last text */
+    int loop_guard;      /* a decoder loop is stopped as it starts */
 
     /* mel */
     float *mel_fb;       /* [128, 257] */

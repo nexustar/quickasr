@@ -919,6 +919,19 @@ def run_cohere_regression(*, samples_root: Path, binary: Path, model_dir: Path, 
                                   *extra_args], timeout_s)
         report(rc == 0 and "in two halves" in err and "bloodbath" in text and "go ahead" in text.lower(),
                "speech left out", f"rc={rc} text={text.strip()[-60:]!r}")
+    # The same words over and over look like a decoder loop: what follows them stays.
+    with tempfile.TemporaryDirectory() as tmp:
+        looped = Path(tmp) / "loop.wav"
+        with wave.open(str(looped), "wb") as out:
+            with wave.open(str(samples_root / "jfk.wav"), "rb") as w:
+                out.setparams(w.getparams())
+                out.writeframes(w.readframes(w.getframerate() * 3 // 2) * 14)
+            with wave.open(str(samples_root / "test_speech.wav"), "rb") as w:
+                out.writeframes(w.readframes(w.getnframes()))
+        rc, text, err = run_once([str(binary), "-d", str(model_dir), "-i", str(looped), "--language", "en", "--debug",
+                                  *extra_args], timeout_s)
+    report(rc == 0 and "loop met" in err and "this is a test" in text, "speech after a loop",
+           f"rc={rc} text={text.strip()[-60:]!r}")
     return failures
 
 

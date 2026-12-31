@@ -1803,6 +1803,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
     if (n_force > n_draft) n_force = n_draft;
     if (n_force > 0) pending = draft[0];
     int n_out = 0, dp = 0;                      /* dp: draft index expected next */
+    m->loop_met = 0;
     int checked = n_force, looped = 0;          /* tokens at the last look for a loop; one was met */
     int nb_max = CO_MULTI;                      /* adapts to how much of the draft holds */
     while (pending != m->tok_eos && n_out < max_new && len < CO_MAX_LEN) {
@@ -1843,7 +1844,7 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
         }
         len += r + 1;
         if (nb > 1) nb_max = qa_draft_batch_size(nb, r + 1, CO_MULTI);
-        /* In a stream a loop is stopped as it starts: the decoder goes back to the end of
+        /* A loop is stopped as it starts: the decoder goes back to the end of
          * its first round and on with the best token that does not go round again (what
          * follows the loop then comes from a clean context); a second loop ends the text. */
         if (m->loop_guard && n_out - checked >= CO_LOOP_EVERY) {
@@ -1852,8 +1853,9 @@ static int co_generate(co_model_t *m, int *ids, int max_new, co_emit_t *em, cons
             if (gen_loop(m, ids, n_out, n_force, &from, &to)) {
                 int was = ids[from];
                 if (qwen_verbose >= 2)
-                    qa_log("[cohere stream] loop met at token %d of %d: %s\n", from, n_out,
+                    qa_log("cohere: loop met at token %d of %d: %s\n", from, n_out,
                            looped ? "the text ends there" : "another way is taken");
+                m->loop_met = 1;
                 n_out = from;
                 len = CO_PROMPT_LEN + from;
                 checked = n_out;
@@ -2031,6 +2033,33 @@ static void co_part_free(co_part_t *p, int n) {
 #define CO_UNWRITTEN_MAX 50
 #define CO_RETRY_SEC 12
 
+/* The text of p was turned away from a loop. Words said over and over look the same, and
+ * what follows them may be missing now: the text as the decoder writes it freely is taken
+ * if the CTC head finds that one better for the audio, which the decoder still has. */
+static void co_real_repeats(co_model_t *m, const float *hid, int S, int *ids, int *n_ids, co_part_t *p) {
+    int free_ids[CO_MAX_LEN];
+    int n = co_generate(m, free_ids, CO_MAX_LEN, NULL, NULL, 0, 0, 0);
+    char *text = co_text(m, free_ids, n);
+    float *lg = co_ctc_logits(m, hid, S), sc = CO_NO_SCORE, free_sc = CO_NO_SCORE;
+    size_t len = strlen(text) > strlen(p->text) ? strlen(text) : strlen(p->text);
+    float *times = (float *)malloc((len + 1) * sizeof(float));
+    long *off = tok_offsets(m, ids, *n_ids, p->text), *free_off = tok_offsets(m, free_ids, n, text);
+    co_ctc_times(m, hid, lg, S, p->text, off, *n_ids, times, &sc);
+    co_ctc_times(m, hid, lg, S, text, free_off, n, times, &free_sc);
+    free(times); free(off); free(free_off);
+    if (qwen_verbose >= 2)
+        qa_log("cohere: with the repeats CTC score %.1f, without %.1f: %s\n", free_sc, sc, free_sc > sc ? "kept" : "dropped");
+    if (free_sc > sc) {
+        char *t = p->text;
+        p->text = text;
+        text = t;
+        memcpy(ids, free_ids, (size_t)n * sizeof(int));
+        p->n_tok += n - *n_ids;
+        *n_ids = n;
+    }
+    free(text);
+}
+
 /* Decode samples [start, end): one part, or more if some speech was left out. */
 static co_part_t *co_decode_parts(co_model_t *m, qwen_ctx_t *ctx, const float *samples, int start, int end,
                                   co_emit_t *em, int *n_parts) {
@@ -2039,11 +2068,14 @@ static co_part_t *co_decode_parts(co_model_t *m, qwen_ctx_t *ctx, const float *s
     *n_parts = 1;
     int ids[CO_MAX_LEN], n_ids = 0, S = 0;
     float *hid = NULL;
+    m->loop_guard = em == NULL;   /* what went out already cannot be taken back */
     p->text = co_clip(m, samples + start, end - start, em, NULL, 0, 0, ids, &n_ids,
                       m->has_ctc ? &hid : NULL, m->has_ctc ? &S : NULL,
                       &ctx->perf_encode_ms, &ctx->perf_decode_ms, &p->n_tok);
+    m->loop_guard = 0;
     if (!hid) return p;
     double t0 = now_ms();
+    if (m->loop_met) co_real_repeats(m, hid, S, ids, &n_ids, p);
     p->ends = (float *)malloc((strlen(p->text) + 1) * sizeof(float));
     long *off = tok_offsets(m, ids, n_ids, p->text);
     float *lg = co_ctc_logits(m, hid, S);
