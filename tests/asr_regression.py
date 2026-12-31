@@ -333,6 +333,11 @@ def run_long_audio_regression(*, samples_root: Path, binary: Path, model_dir: Pa
         return 0
     failures = 0
     base = [str(binary), "-d", str(model_dir), *extra_args]
+    for bad in ("-1", "abc"):
+        rc, out, err = run_once(base + ["-i", str(samples_root / "jfk.wav"), "-S", bad], timeout_s)
+        ok = rc != 0 and not out and "-S must be" in err
+        failures += not ok
+        print(f"[{C_GREEN + 'OK' if ok else C_RED + 'FAIL'}{C_RESET}] -S {bad} is an error | rc={rc}")
     wav = samples_root / "night_of_the_living_dead_1968" / "89s_ill_come_back_down_as_soon_as.wav"
     if wav.exists():
         rc, _, err = run_once(base + ["-i", str(wav), "--debug"], timeout_s)

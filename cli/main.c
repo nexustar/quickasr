@@ -422,7 +422,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             n_threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-S") == 0 && i + 1 < argc) {
-            segment_sec = (float)atof(argv[++i]);
+            char *end;
+            segment_sec = strtof(argv[++i], &end);
+            if (end == argv[i] || *end || !(segment_sec >= 0.0f)) {
+                return error("usage", "-S must be 0 (automatic) or a number of seconds, got '%s'; for no segments "
+                             "give more than the length of the recording, e.g. -S 3600", argv[i]);
+            }
         } else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc) {
             search_sec = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--stream") == 0) {
