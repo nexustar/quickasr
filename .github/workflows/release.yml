@@ -260,6 +260,7 @@ jobs:
           ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav
           ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav gpu
           ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav gpu --exit-running
+          ./sdktest/sdk_test cache/models/qwen3-asr-0.6b samples/jfk.wav cpu --concurrent 2
 
       # The npm package's library API: the Node addon next to the binary
       - name: Node API tests

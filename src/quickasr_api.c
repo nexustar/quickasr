@@ -3,13 +3,14 @@
 /*
  * quickasr_api.c - the public C API (quickasr.h) over the qwen_* runtime
  *
- * The runtime keeps process-wide state (thread pool, kernel scratch
- * buffers, --device), so one inference runs at a time: g_busy. A stream
+ * A model has max_concurrent slots, each a qwen_ctx_t: a call takes one until it is over.
+ * The first is the loaded one, the others share its weights and are made when first
+ * needed. The thread pool serves them all. A stream
  * runs qwen_transcribe_stream_live() on its own thread over a live audio
  * buffer the caller fills; its updates are merged into one pending
  * (commit, tail) pair that quickasr_stream_next() hands out.
  *
- * Lock order: g_mu, then a stream's mu or its live buffer's mutex.
+ * Lock order: g_load_mu, g_mu, then a stream's mu or its live buffer's mutex.
  */
 
 #include "quickasr_cpu.h"
@@ -95,32 +96,17 @@ static int check_cpu(void) {
                        "load it again, or load it on the CPU"
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_busy;          /* an inference is running (guarded by g_mu) */
+static int g_running;       /* inferences and loads under way (guarded by g_mu) */
 static int g_threads_set;   /* the thread pool was sized (guarded by g_mu) */
+
+/* One load at a time: it reads its device and mmproj from globals */
+static pthread_mutex_t g_load_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void init_threads_locked(void) {
     if (!g_threads_set) {
         qwen_set_threads(qwen_get_num_cpus());
         g_threads_set = 1;
     }
-}
-
-static int acquire(void) {
-    pthread_mutex_lock(&g_mu);
-    if (g_busy) {
-        pthread_mutex_unlock(&g_mu);
-        return fail(QUICKASR_ERR_BUSY, "another transcription or stream is running in this process");
-    }
-    g_busy = 1;
-    init_threads_locked();
-    pthread_mutex_unlock(&g_mu);
-    return QUICKASR_OK;
-}
-
-static void release(void) {
-    pthread_mutex_lock(&g_mu);
-    g_busy = 0;
-    pthread_mutex_unlock(&g_mu);
 }
 
 static int spawn(pthread_t *t, void *(*fn)(void *), void *arg) {
@@ -228,9 +214,9 @@ int quickasr_set_threads(int n_threads) {
     CHECK_CPU();
     if (n_threads < 0) return fail(QUICKASR_ERR_INVALID, "n_threads must be >= 0");
     pthread_mutex_lock(&g_mu);
-    if (g_busy) {
+    if (g_running) {
         pthread_mutex_unlock(&g_mu);
-        return fail(QUICKASR_ERR_BUSY, "cannot change threads while an inference runs");
+        return fail(QUICKASR_ERR_BUSY, "cannot change threads while an inference runs or a model loads");
     }
     qwen_set_threads(n_threads > 0 ? n_threads : qwen_get_num_cpus());
     g_threads_set = 1;
@@ -259,7 +245,9 @@ int quickasr_list_devices(char **out_json) {
     pthread_mutex_unlock(&g_mu);
     FILE *f = scratch_file();
     if (!f) return fail(QUICKASR_ERR_IO, "cannot create a temporary file: %s", strerror(errno));
+    pthread_mutex_lock(&g_load_mu);
     qwen_list_devices(f, 1);
+    pthread_mutex_unlock(&g_load_mu);
     long n = ftell(f);
     char *buf = n >= 0 ? (char *)malloc((size_t)n + 1) : NULL;
     if (!buf) {
@@ -386,20 +374,88 @@ int quickasr_list_models(char **out_json) {
     return QUICKASR_OK;
 }
 
+/* What one call runs on; guarded by g_mu, but for ctx in the call that took it. */
+typedef struct {
+    qwen_ctx_t *ctx;           /* NULL until first needed */
+    int taken;                 /* by a call */
+    int running;               /* which can be cancelled: it has reset ctx's flag */
+    quickasr_stream *stream;   /* that call, if it is a stream */
+} slot_t;
+
+#define QA_MAX_CONCURRENT 64
+
 struct quickasr_model {
-    qwen_ctx_t *ctx;
     char *device;
     char languages[160];       /* codes its `language` options take, comma-separated */
-    quickasr_stream *active;   /* stream running on it (guarded by g_mu) */
-    int offline_running;       /* quickasr_transcribe running on it (guarded by g_mu) */
-    quickasr_stats stats;      /* of the last call (guarded by g_mu) */
+    int gpu_failed;            /* in one of its calls (guarded by g_mu) */
+    quickasr_stats stats;      /* of the last call that ended (guarded by g_mu) */
+    int n_slots;
+    slot_t slots[];            /* slots[0].ctx: the one loaded, which owns the weights */
 };
+
+/* A slot for a call, with its ctx; slot_release() when it is over. */
+static int slot_acquire(quickasr_model *m, slot_t **out) {
+    slot_t *s = NULL;
+    pthread_mutex_lock(&g_mu);
+    if (m->gpu_failed) {
+        pthread_mutex_unlock(&g_mu);
+        return fail(QUICKASR_ERR_FAILED, GPU_FAILED_MSG);
+    }
+    for (int i = 0; i < m->n_slots; i++)   /* one that has its ctx before one without */
+        if (!m->slots[i].taken && (!s || (!s->ctx && m->slots[i].ctx))) s = &m->slots[i];
+    if (!s) {
+        pthread_mutex_unlock(&g_mu);
+        return fail(QUICKASR_ERR_BUSY, "the model already runs %d transcription%s or stream%s (max_concurrent)",
+                    m->n_slots, m->n_slots > 1 ? "s" : "", m->n_slots > 1 ? "s" : "");
+    }
+    s->taken = 1;
+    g_running++;
+    init_threads_locked();
+    int have = s->ctx != NULL;
+    pthread_mutex_unlock(&g_mu);
+
+    if (!have) {
+        qa_log_clear_last();
+        qwen_ctx_t *ctx = qa_ctx_share(m->slots[0].ctx);
+        pthread_mutex_lock(&g_mu);
+        s->ctx = ctx;
+        if (!ctx) {
+            s->taken = 0;
+            g_running--;
+        }
+        pthread_mutex_unlock(&g_mu);
+        if (!ctx) return fail_d(QUICKASR_ERR_NOMEM, qa_log_last_line(), "out of memory for another transcription");
+    }
+    *out = s;
+    return QUICKASR_OK;
+}
+
+/* Under g_mu: from now on it can be cancelled. */
+static void slot_start_locked(slot_t *s, quickasr_stream *stream) {
+    qa_cancel_reset(s->ctx);
+    s->stream = stream;
+    s->running = 1;
+}
+
+static void slot_release_locked(quickasr_model *m, slot_t *s) {
+    if (qa_gpu_failed(s->ctx)) m->gpu_failed = 1;
+    s->taken = s->running = 0;
+    s->stream = NULL;
+    g_running--;
+}
+
+static void slot_release(quickasr_model *m, slot_t *s) {
+    pthread_mutex_lock(&g_mu);
+    slot_release_locked(m, s);
+    pthread_mutex_unlock(&g_mu);
+}
 
 static void model_defaults(quickasr_model_params *p) {
     memset(p, 0, sizeof(*p));
     p->struct_size = sizeof(*p);
     p->device = NULL;
     p->enc_window_sec = 8.0f;
+    p->max_concurrent = 1;
 }
 
 void quickasr_model_params_init(quickasr_model_params *p, size_t struct_size) {
@@ -415,38 +471,44 @@ int quickasr_model_load(const char *model_dir, const quickasr_model_params *para
     PARAMS_READ(quickasr_model_params, &p, params, model_defaults);
     if (p.enc_window_sec < 1.0f || p.enc_window_sec > 8.0f)
         return fail(QUICKASR_ERR_INVALID, "enc_window_sec must be in [1, 8], got %g", p.enc_window_sec);
+    if (p.max_concurrent < 1 || p.max_concurrent > QA_MAX_CONCURRENT)
+        return fail(QUICKASR_ERR_INVALID, "max_concurrent must be in [1, %d], got %d", QA_MAX_CONCURRENT, p.max_concurrent);
     qa_stat_t st;
     if (qa_stat(model_dir, &st) != 0 || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)))
         return fail(QUICKASR_ERR_INVALID, "no model directory or .gguf file %s", model_dir);
 
-    quickasr_model *m = (quickasr_model *)calloc(1, sizeof(*m));
+    quickasr_model *m = (quickasr_model *)calloc(1, sizeof(*m) + (size_t)p.max_concurrent * sizeof(slot_t));
     const char *dev = nonempty(p.device);
     if (!m || (dev && !(m->device = strdup(dev)))) {
         free(m);
         return fail(QUICKASR_ERR_NOMEM, "out of memory");
     }
-    int rc = acquire();
-    if (rc != QUICKASR_OK) {
-        free(m->device);
-        free(m);
-        return rc;
-    }
+    m->n_slots = p.max_concurrent;
+    pthread_mutex_lock(&g_load_mu);
+    pthread_mutex_lock(&g_mu);
+    g_running++;
+    init_threads_locked();
+    pthread_mutex_unlock(&g_mu);
     qwen_device = dev ? m->device : QA_DEFAULT_DEVICE;   /* read only while loading, as the mmproj */
     qa_gguf_set_mmproj(p.mmproj);
     qa_log_clear_last();
-    m->ctx = qa_load(model_dir);
+    qwen_ctx_t *ctx = qa_load(model_dir);
     qwen_device = QA_DEFAULT_DEVICE;
     qa_gguf_set_mmproj(NULL);
-    release();
-    if (!m->ctx) {
+    pthread_mutex_lock(&g_mu);
+    g_running--;
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_load_mu);
+    if (!ctx) {
         free(m->device);
         free(m);
         return fail_d(QUICKASR_ERR_LOAD, qa_log_last_line(), "cannot load a model from %s%s%s",
                       model_dir, dev ? " on device " : "", dev ? dev : "");
     }
     int frames = (int)(p.enc_window_sec * 100.0f + 0.5f);
-    m->ctx->config.enc_n_window_infer = frames < 100 ? 100 : frames > 800 ? 800 : frames;
-    qa_supported_languages(m->ctx, 0, m->languages, sizeof(m->languages));
+    ctx->config.enc_n_window_infer = frames < 100 ? 100 : frames > 800 ? 800 : frames;
+    qa_supported_languages(ctx, 0, m->languages, sizeof(m->languages));
+    m->slots[0].ctx = ctx;
     *out_model = m;
     return QUICKASR_OK;
 }
@@ -456,14 +518,14 @@ static void stream_stop_flags(quickasr_stream *s);
 
 void quickasr_model_free(quickasr_model *model) {
     if (!model) return;
-    pthread_mutex_lock(&g_mu);
-    quickasr_stream *s = model->active;
-    pthread_mutex_unlock(&g_mu);
-    if (s) {
-        quickasr_stream_cancel(s);
-        stream_join(s);
+    quickasr_model_cancel(model);
+    for (int i = 0; i < model->n_slots; i++) {
+        pthread_mutex_lock(&g_mu);
+        quickasr_stream *s = model->slots[i].stream;
+        pthread_mutex_unlock(&g_mu);
+        if (s) stream_join(s);
     }
-    qwen_free(model->ctx);
+    for (int i = model->n_slots - 1; i >= 0; i--) qwen_free(model->slots[i].ctx);   /* the weights last */
     free(model->device);
     free(model);
 }
@@ -471,11 +533,11 @@ void quickasr_model_free(quickasr_model *model) {
 int quickasr_model_cancel(quickasr_model *model) {
     if (!model) return fail(QUICKASR_ERR_INVALID, "NULL argument");
     pthread_mutex_lock(&g_mu);
-    if (model->active) {
-        stream_stop_flags(model->active);
-        qa_cancel(model->ctx);
-    } else if (model->offline_running) {
-        qa_cancel(model->ctx);
+    for (int i = 0; i < model->n_slots; i++) {
+        slot_t *s = &model->slots[i];
+        if (!s->running) continue;
+        if (s->stream) stream_stop_flags(s->stream);
+        qa_cancel(s->ctx);
     }
     pthread_mutex_unlock(&g_mu);
     return QUICKASR_OK;
@@ -483,13 +545,15 @@ int quickasr_model_cancel(quickasr_model *model) {
 
 const char *quickasr_model_name(const quickasr_model *model) {
     if (!model) return NULL;
-    if (model->ctx->cohere) return "cohere-transcribe-2";
-    return model->ctx->config.enc_layers == 24 ? "qwen3-asr-1.7b" : "qwen3-asr-0.6b";
+    const qwen_ctx_t *ctx = model->slots[0].ctx;
+    if (ctx->cohere) return "cohere-transcribe-2";
+    return ctx->config.enc_layers == 24 ? "qwen3-asr-1.7b" : "qwen3-asr-0.6b";
 }
 
 const char *quickasr_model_device(const quickasr_model *model) {
     if (!model) return NULL;
-    int gpu = model->ctx->cohere ? cohere_on_gpu(model->ctx->cohere) : model->ctx->ggml_dec != NULL;
+    const qwen_ctx_t *ctx = model->slots[0].ctx;
+    int gpu = ctx->cohere ? cohere_on_gpu(ctx->cohere) : ctx->ggml_dec != NULL;
     return gpu ? "gpu" : "cpu";
 }
 
@@ -522,8 +586,7 @@ int quickasr_model_stats(const quickasr_model *model, quickasr_stats *out_stats)
 }
 
 /* Under g_mu, at the end of a call. */
-static void save_stats_locked(quickasr_model *m) {
-    qwen_ctx_t *ctx = m->ctx;
+static void save_stats_locked(quickasr_model *m, const qwen_ctx_t *ctx) {
     memset(&m->stats, 0, sizeof(m->stats));
     m->stats.struct_size = sizeof(m->stats);
     m->stats.audio_ms = ctx->perf_audio_ms;
@@ -533,7 +596,7 @@ static void save_stats_locked(quickasr_model *m) {
     m->stats.text_tokens = ctx->perf_text_tokens;
 }
 
-/* Language and prompt of a call; with g_busy held. */
+/* Language and prompt of a call, on its slot's ctx. */
 static int apply_text_opts(qwen_ctx_t *ctx, const char *language, const char *prompt) {
     language = nonempty(language);
     prompt = nonempty(prompt);
@@ -593,11 +656,6 @@ static void *offline_main(void *arg) {
     return NULL;
 }
 
-/* Under g_busy: a model whose GPU failed takes no more work. */
-static int check_gpu(qwen_ctx_t *ctx) {
-    return qa_gpu_failed(ctx) ? fail(QUICKASR_ERR_FAILED, GPU_FAILED_MSG) : QUICKASR_OK;
-}
-
 int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_samples,
                         const quickasr_transcribe_params *params, char **out_text) {
     if (!model || !out_text || (!samples && n_samples))
@@ -617,11 +675,11 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
         return *out_text ? QUICKASR_OK : fail(QUICKASR_ERR_NOMEM, "out of memory");
     }
 
-    rc = acquire();
+    slot_t *slot;
+    rc = slot_acquire(model, &slot);
     if (rc != QUICKASR_OK) return rc;
-    qwen_ctx_t *ctx = model->ctx;
-    rc = check_gpu(ctx);
-    if (rc == QUICKASR_OK) rc = apply_text_opts(ctx, p.language, p.prompt);
+    qwen_ctx_t *ctx = slot->ctx;
+    rc = apply_text_opts(ctx, p.language, p.prompt);
     float *resampled = NULL;
     if (rc == QUICKASR_OK && p.sample_rate != QWEN_SAMPLE_RATE) {
         int n = 0;
@@ -632,12 +690,11 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
         n_samples = (size_t)n;
     }
     if (rc != QUICKASR_OK) {
-        release();
+        slot_release(model, slot);
         return rc;
     }
     pthread_mutex_lock(&g_mu);
-    qa_cancel_reset(ctx);
-    model->offline_running = 1;
+    slot_start_locked(slot, NULL);
     pthread_mutex_unlock(&g_mu);
     ctx->cancel_flag = p.cancel;
     ctx->segment_sec = p.segment_sec;
@@ -652,14 +709,13 @@ int quickasr_transcribe(quickasr_model *model, const float *samples, size_t n_sa
     free(resampled);
 
     pthread_mutex_lock(&g_mu);
-    save_stats_locked(model);
-    model->offline_running = 0;
-    int cancelled = qa_cancelled(ctx);
+    save_stats_locked(model, ctx);
+    int cancelled = qa_cancelled(ctx), gpu_failed = qa_gpu_failed(ctx);
     ctx->cancel_flag = NULL;   /* the caller's memory */
-    g_busy = 0;
+    slot_release_locked(model, slot);
     pthread_mutex_unlock(&g_mu);
     if (!job.text) {
-        if (qa_gpu_failed(ctx)) return fail(QUICKASR_ERR_FAILED, GPU_FAILED_MSG);
+        if (gpu_failed) return fail(QUICKASR_ERR_FAILED, GPU_FAILED_MSG);
         if (cancelled) return fail(QUICKASR_ERR_CANCELLED, "cancelled");
         return fail_d(QUICKASR_ERR_FAILED, job.detail, "transcription failed");
     }
@@ -687,8 +743,7 @@ int quickasr_transcribe_s16(quickasr_model *model, const int16_t *samples, size_
 
 struct quickasr_stream {
     quickasr_model *model;     /* used only while running */
-    qwen_ctx_t *ctx;
-    int running;               /* the decoding thread holds the process (guarded by g_mu) */
+    slot_t *slot;              /* the decoding thread's; NULL once it is over (guarded by g_mu) */
     qwen_live_audio_t *live;
     pthread_mutex_t push_mu;   /* one push or finish at a time */
     qa_resampler_t *resampler; /* NULL: the audio is 16 kHz */
@@ -745,19 +800,19 @@ static void on_update(const char *commit, const char *tail, void *userdata) {
 static void *stream_main(void *arg) {
     quickasr_stream *s = (quickasr_stream *)arg;
     quickasr_model *m = s->model;
+    qwen_ctx_t *ctx = s->slot->ctx;
     qa_log_clear_last();
-    char *text = qwen_transcribe_stream_live(m->ctx, s->live);
-    qwen_set_stream_update_callback(m->ctx, NULL, NULL);
-    int gpu_failed = qa_gpu_failed(m->ctx);
+    char *text = qwen_transcribe_stream_live(ctx, s->live);
+    qwen_set_stream_update_callback(ctx, NULL, NULL);
+    int gpu_failed = qa_gpu_failed(ctx);
     char detail[512];
     snprintf(detail, sizeof(detail), "%s", qa_log_last_line());
 
-    /* Free the process for the next inference before the reader sees END. */
+    /* Free the slot for the next call before the reader sees END. */
     pthread_mutex_lock(&g_mu);
-    save_stats_locked(m);
-    if (m->active == s) m->active = NULL;
-    s->running = 0;
-    g_busy = 0;
+    save_stats_locked(m, ctx);
+    slot_release_locked(m, s->slot);
+    s->slot = NULL;
     pthread_mutex_unlock(&g_mu);
 
     pthread_mutex_lock(&s->mu);
@@ -821,20 +876,19 @@ int quickasr_stream_start(quickasr_model *model, const quickasr_stream_params *p
     }
     s->commit.s[0] = s->tail.s[0] = s->out_commit.s[0] = s->out_tail.s[0] = '\0';
 
-    rc = acquire();
+    slot_t *slot;
+    rc = slot_acquire(model, &slot);
     if (rc != QUICKASR_OK) {
         stream_destroy(s);
         return rc;
     }
-    qwen_ctx_t *ctx = model->ctx;
-    rc = check_gpu(ctx);
-    if (rc == QUICKASR_OK) rc = apply_text_opts(ctx, p.language, p.prompt);
+    qwen_ctx_t *ctx = slot->ctx;
+    rc = apply_text_opts(ctx, p.language, p.prompt);
     if (rc != QUICKASR_OK) {
-        release();
+        slot_release(model, slot);
         stream_destroy(s);
         return rc;
     }
-    s->ctx = ctx;
     ctx->stream_chunk_sec = p.chunk_sec;
     ctx->stream_max_new_tokens = p.max_new_tokens;
     ctx->skip_silence = p.skip_silence != 0;
@@ -846,17 +900,12 @@ int quickasr_stream_start(quickasr_model *model, const quickasr_stream_params *p
     qwen_set_stream_update_callback(ctx, on_update, s);
 
     pthread_mutex_lock(&g_mu);
-    qa_cancel_reset(ctx);
-    model->active = s;
-    s->running = 1;
+    slot_start_locked(slot, s);
+    s->slot = slot;
     pthread_mutex_unlock(&g_mu);
     if (spawn(&s->thread, stream_main, s) != 0) {
         qwen_set_stream_update_callback(ctx, NULL, NULL);
-        pthread_mutex_lock(&g_mu);
-        model->active = NULL;
-        s->running = 0;
-        g_busy = 0;
-        pthread_mutex_unlock(&g_mu);
+        slot_release(model, slot);
         stream_destroy(s);
         return fail(QUICKASR_ERR_FAILED, "cannot start the decoding thread");
     }
@@ -939,7 +988,7 @@ int quickasr_stream_cancel(quickasr_stream *stream) {
     stream_stop_flags(stream);
     /* Only while running: once it is over, its model may run something else. */
     pthread_mutex_lock(&g_mu);
-    if (stream->running) qa_cancel(stream->ctx);
+    if (stream->slot) qa_cancel(stream->slot->ctx);
     pthread_mutex_unlock(&g_mu);
     return QUICKASR_OK;
 }

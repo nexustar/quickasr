@@ -387,6 +387,8 @@ struct job {
     void (*execute)(job_t *);
     napi_value (*resolve)(napi_env, job_t *);   /* NULL on failure */
     void (*done)(napi_env, job_t *);            /* bookkeeping on the JS thread */
+    const char *name;
+    int again;                 /* set by execute: not over, queue it once more */
     int rc;
     char err[1024];
     /* inputs and outputs */
@@ -429,8 +431,16 @@ static void job_free(napi_env env, job_t *j) {
     free(j);
 }
 
+static int job_queue(napi_env env, job_t *j);
+
 static void job_complete(napi_env env, napi_status status, void *data) {
     job_t *j = (job_t *)data;
+    if (status == napi_ok && j->again) {
+        j->again = 0;
+        if (job_queue(env, j) == 0) return;
+        j->rc = QUICKASR_ERR_FAILED;
+        snprintf(j->err, sizeof(j->err), "cannot queue the work");
+    }
     if (j->done) j->done(env, j);
     napi_value result = NULL;
     if (status == napi_ok && j->rc >= 0) result = j->resolve(env, j);
@@ -447,14 +457,23 @@ static void job_complete(napi_env env, napi_status status, void *data) {
     job_free(env, j);
 }
 
+/* Hand j to libuv's thread pool. */
+static int job_queue(napi_env env, job_t *j) {
+    napi_value rname;
+    if (j->work) napi_delete_async_work(env, j->work);   /* one is good for one run */
+    j->work = NULL;
+    return napi_create_string_utf8(env, j->name, NAPI_AUTO_LENGTH, &rname) == napi_ok &&
+           napi_create_async_work(env, NULL, rname, job_execute, job_complete, j, &j->work) == napi_ok &&
+           napi_queue_async_work(env, j->work) == napi_ok ? 0 : -1;
+}
+
 /* Queue j; returns its promise. ref_target: the external it uses, if any. */
 static napi_value job_start(napi_env env, job_t *j, napi_value ref_target, const char *name) {
-    napi_value promise, rname;
+    napi_value promise;
+    j->name = name;
     if (ref_target) NAPI_OK(env, napi_create_reference(env, ref_target, 1, &j->ref));
     NAPI_OK(env, napi_create_promise(env, &j->deferred, &promise));
-    NAPI_OK(env, napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &rname));
-    NAPI_OK(env, napi_create_async_work(env, NULL, rname, job_execute, job_complete, j, &j->work));
-    NAPI_OK(env, napi_queue_async_work(env, j->work));
+    if (job_queue(env, j) != 0) return throw_status(env, QUICKASR_ERR_FAILED, "cannot queue the work");
     return promise;
 }
 
@@ -574,7 +593,7 @@ static napi_value js_find_model(napi_env env, napi_callback_info info) {
     return job_start(env, j, NULL, "quickasr.findModel");
 }
 
-/* --- modelLoad(dir, {device, encWindowSec, mmproj}) -> Promise<external> --- */
+/* --- modelLoad(dir, {device, encWindowSec, mmproj, maxConcurrent}) -> Promise<external> --- */
 
 static void load_execute(job_t *j) {
     quickasr_model_params p;
@@ -582,6 +601,7 @@ static void load_execute(job_t *j) {
     p.device = j->s2;
     p.mmproj = j->file;
     if (j->flags & 1) p.enc_window_sec = (float)j->d[0];
+    if (j->flags & 2) p.max_concurrent = j->d[1] >= 1 && j->d[1] <= 1000 ? (int)j->d[1] : 0;   /* 0: refused */
     j->rc = quickasr_model_load(j->s1, &p, &j->loaded);
 }
 
@@ -616,11 +636,13 @@ static napi_value js_model_load(napi_env env, napi_callback_info info) {
         return NULL;
     }
     int r = opt_double(env, argc > 1 ? argv[1] : NULL, "encWindowSec", &j->d[0]);
-    if (r < 0) {
+    int r2 = r < 0 ? r : opt_double(env, argc > 1 ? argv[1] : NULL, "maxConcurrent", &j->d[1]);
+    if (r2 < 0) {
         job_free(env, j);
         return NULL;
     }
     if (r > 0) j->flags |= 1;
+    if (r2 > 0) j->flags |= 2;
     return job_start(env, j, NULL, "quickasr.load");
 }
 
@@ -934,38 +956,27 @@ static napi_value js_stream_close(napi_env env, napi_callback_info info) {
 }
 
 /* streamNext(stream, timeoutMs) -> Promise<{commit, tail} | null at the end>.
- * It waits in slices, so a close() is noticed while it waits. A timeout
- * rejects with QUICKASR_TIMEOUT. */
+ * It waits in slices, so a close() is noticed while it waits, and goes to the end of
+ * libuv's queue after each: the pool has 4 threads by default, and as many waiting streams
+ * would keep fs and dns from running. A timeout rejects with QUICKASR_TIMEOUT. */
 static void next_execute(job_t *j) {
     stream_t *w = (stream_t *)j->stream;
     double left = j->d[0];   /* < 0: no limit */
-    for (;;) {
-        int slice = 200;
-        if (left >= 0 && left < slice) slice = (int)ceil(left);   /* 0.5 ms must not become a busy poll */
-        const char *c = NULL, *t = NULL;
-        int rc = quickasr_stream_next(w->s, slice, &c, &t);
-        if (rc == QUICKASR_OK) {
-            j->commit = strdup(c ? c : "");
-            j->tail = strdup(t ? t : "");
-            j->rc = rc;
-            return;
-        }
-        if (rc != QUICKASR_TIMEOUT) {
-            j->rc = rc;
-            return;
-        }
-        if (__atomic_load_n(&w->closing, __ATOMIC_RELAXED)) {
-            j->rc = QUICKASR_END;
-            return;
-        }
-        if (left >= 0) {
-            left -= slice;
-            if (left <= 0) {
-                j->rc = QUICKASR_TIMEOUT;
-                return;
-            }
-        }
+    int slice = 200;
+    if (left >= 0 && left < slice) slice = (int)ceil(left);   /* 0.5 ms must not become a busy poll */
+    const char *c = NULL, *t = NULL;
+    j->rc = quickasr_stream_next(w->s, slice, &c, &t);
+    if (j->rc == QUICKASR_OK) {
+        j->commit = strdup(c ? c : "");
+        j->tail = strdup(t ? t : "");
     }
+    if (j->rc != QUICKASR_TIMEOUT) return;
+    if (__atomic_load_n(&w->closing, __ATOMIC_RELAXED)) {
+        j->rc = QUICKASR_END;
+        return;
+    }
+    if (left >= 0 && (j->d[0] = left - slice) <= 0) return;
+    j->again = 1;
 }
 
 static napi_value next_resolve(napi_env env, job_t *j) {

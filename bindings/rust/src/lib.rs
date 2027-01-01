@@ -45,8 +45,8 @@
 //! `lib\quickasr.dll` next to the program; a build script of a crate that depends on this one finds
 //! its directory in `DEP_QUICKASR_RUNTIME_DIR`. Elsewhere the library is linked in.
 //!
-//! One transcription or stream runs at a time per process; another fails
-//! with [`Status::Busy`].
+//! A model runs [`ModelOptions::max_concurrent`] transcriptions and streams at a time
+//! (default 1); another fails with [`Status::Busy`].
 
 pub mod sys;
 
@@ -438,13 +438,21 @@ pub struct ModelOptions {
     pub enc_window: Duration,
     /// GGUF models: the mmproj file, when it is not the one beside the model.
     pub mmproj: Option<PathBuf>,
+    /// Transcriptions and streams that may run on the model at the same time, 1..=64
+    /// (default 1). Each beyond the first takes some memory of its own; they share the weights.
+    pub max_concurrent: u32,
 }
 
 impl Default for ModelOptions {
     fn default() -> Self {
         let mut p: sys::quickasr_model_params = unsafe { std::mem::zeroed() };
         unsafe { sys::quickasr_model_params_init(&mut p, std::mem::size_of_val(&p)) };
-        ModelOptions { device: None, enc_window: Duration::from_secs_f32(p.enc_window_sec), mmproj: None }
+        ModelOptions {
+            device: None,
+            enc_window: Duration::from_secs_f32(p.enc_window_sec),
+            mmproj: None,
+            max_concurrent: p.max_concurrent as u32,
+        }
     }
 }
 
@@ -465,8 +473,7 @@ struct RawModel {
     calls: Mutex<CancelToken>,
 }
 
-// The C library serializes inference (Busy) and its per-model calls are
-// thread-safe; freeing has the only reference left (Drop).
+// The C library's per-model calls are thread-safe; freeing has the only reference left (Drop).
 unsafe impl Send for RawModel {}
 unsafe impl Sync for RawModel {}
 
@@ -476,8 +483,8 @@ impl Drop for RawModel {
     }
 }
 
-/// A loaded model; clones share it. Its calls run one at a time per process
-/// (others fail with [`Status::Busy`]), from any thread.
+/// A loaded model; clones share it. It takes calls from any thread, up to
+/// [`ModelOptions::max_concurrent`] at a time (others fail with [`Status::Busy`]).
 #[derive(Clone)]
 pub struct Model {
     raw: Arc<RawModel>,
@@ -502,6 +509,7 @@ impl Model {
         p.device = ptr_of(&device);
         p.enc_window_sec = options.enc_window.as_secs_f32();
         p.mmproj = ptr_of(&mmproj);
+        p.max_concurrent = options.max_concurrent.min(c_int::MAX as u32) as c_int;
         let mut m = ptr::null_mut();
         check(unsafe { sys::quickasr_model_load(path.as_ptr(), &p, &mut m) })?;
         let ptr = NonNull::new(m).expect("quickasr_model_load returned no model");
@@ -532,7 +540,7 @@ impl Model {
         self.raw.calls.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Stop its transcriptions ([`Status::Cancelled`]) and its stream, from another thread.
+    /// Stop its transcriptions ([`Status::Cancelled`]) and its streams, from another thread.
     pub fn cancel(&self) {
         std::mem::take(&mut *self.calls()).cancel(); // later calls get a new token
         unsafe { sys::quickasr_model_cancel(self.ptr()) };

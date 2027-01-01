@@ -83,9 +83,10 @@ downloaded, and `downloadModel(name, { onProgress: (done, total) => … })` repo
 it is. Audio other than WAV is for you to decode: the library takes samples (only the CLI
 reads other formats).
 
-One transcription or stream runs at a time per process, whatever the model: until it is
-over, another one fails with `code` `QUICKASR_ERR_BUSY`, and so does `Model.load()`, of any
-model. Load the models first, or wait.
+A model runs one transcription or stream at a time; until it is over, another one fails with
+`code` `QUICKASR_ERR_BUSY`. For more, on the same copy of the weights, load it with
+`{ maxConcurrent: n }`; they share the CPU threads and the GPU. A transcription holds one
+of libuv's threads, of which there are 4: set `UV_THREADPOOL_SIZE` higher to run that many.
 
 `stream.close()` on a stream that is still decoding waits for the step in progress, and
 blocks the event loop meanwhile (up to 0.2 s on an M1 Pro's CPU, more on slower machines);

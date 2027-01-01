@@ -26,6 +26,11 @@ export interface ModelOptions {
   encWindowSec?: number;
   /** GGUF models: the mmproj file, when it is not the one beside the model. */
   mmproj?: string;
+  /**
+   * Transcriptions and streams that may run on the model at the same time, 1..64 (default 1).
+   * Each beyond the first takes some memory of its own; they share the weights.
+   */
+  maxConcurrent?: number;
 }
 
 export interface TranscribeOptions {
@@ -85,14 +90,11 @@ export interface Stats {
 }
 
 /**
- * A loaded model. One transcription or stream runs at a time per process; until it is
- * over, another one and Model.load() fail with code QUICKASR_ERR_BUSY.
+ * A loaded model. It runs options.maxConcurrent transcriptions and streams at a time (default
+ * 1); another one fails with code QUICKASR_ERR_BUSY.
  */
 export class Model {
-  /**
-   * Load a model directory or .gguf file; downloadModel() gives a named model's. Rejects with
-   * code QUICKASR_ERR_BUSY while a transcription or stream runs, on any model.
-   */
+  /** Load a model directory or .gguf file; downloadModel() gives a named model's. */
   static load(path: string, options?: ModelOptions): Promise<Model>;
   readonly name: string;
   /** "cpu" or "gpu": where it actually runs. */
@@ -103,7 +105,7 @@ export class Model {
   transcribe(audio: Float32Array | Int16Array | string | Uint8Array, options?: TranscribeOptions): Promise<string>;
   /** Start a stream; push audio, read updates with next() or for await. */
   stream(options?: StreamOptions): Stream;
-  /** Stop its transcriptions (they reject with QUICKASR_ERR_CANCELLED) and its stream. */
+  /** Stop its transcriptions (they reject with QUICKASR_ERR_CANCELLED) and its streams. */
   cancel(): void;
   stats(): Stats;
   /**

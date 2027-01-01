@@ -810,6 +810,11 @@ def run_sdk_regression(
         problems = []
         if rc != 0:
             problems.append(f"sdk_test exit {rc}: " + "; ".join(failed_checks or [err[-200:]]))
+        if name == "jfk.wav":   # several calls at once on one model
+            rc, out, err = run_once(cmd[:3] + [device[0] if device else "cpu", "--concurrent", "3"], timeout_s)
+            if rc != 0:
+                bad = [line for line in out.splitlines() if line.startswith("FAIL")]
+                problems.append(f"sdk_test --concurrent exit {rc}: " + "; ".join(bad or [err[-200:]]))
         for key in ("offline", "stream"):
             if got.get(key) != want[key].strip():
                 problems.append(f"{key} text differs from the CLI")

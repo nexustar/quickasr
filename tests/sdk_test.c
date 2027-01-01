@@ -1,12 +1,14 @@
 /*
  * sdk_test.c - checks of the quickasr C API (quickasr.h)
  *
- *   sdk_test <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running]]
+ *   sdk_test <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running | --concurrent n]]
  *
  * --gpu-fail makes a GPU computation fail (QUICKASR_GPU_FAIL_AT) and checks
  * the model reports it, refuses more work, and can be freed and reloaded.
  * --exit-running returns from main with a model loaded and a stream decoding:
  * the exit status must still be 0.
+ * --concurrent runs n calls at a time on one model, transcriptions and streams, and
+ * checks that each gives the text it gives alone; it prints the times too.
  *
  * Prints one line per check and, last, the offline and streaming texts as
  * "offline: ..." / "stream: ..." (asr_regression.py --sdk-check-only
@@ -163,6 +165,138 @@ static int exit_running(const char *model_dir, const char *device, const float *
     return 0;
 }
 
+/* One call of --concurrent: a transcription or a stream of its own audio */
+typedef struct {
+    quickasr_model *model;
+    const float *x;
+    size_t n;
+    int stream, rc;
+    char *text;
+} call_t;
+
+static void *call_main(void *arg) {
+    call_t *j = (call_t *)arg;
+    j->text = NULL;
+    if (!j->stream) {
+        j->rc = quickasr_transcribe(j->model, j->x, j->n, NULL, &j->text);
+        return NULL;
+    }
+    quickasr_stream *s;
+    if ((j->rc = quickasr_stream_start(j->model, NULL, &s)) != 0) return NULL;
+    quickasr_stream_push(s, j->x, j->n);
+    quickasr_stream_finish(s);
+    while ((j->rc = quickasr_stream_next(s, -1, NULL, NULL)) == QUICKASR_OK) {}
+    if (j->rc == QUICKASR_END) j->rc = 0;
+    if (quickasr_stream_text(s)) j->text = strdup(quickasr_stream_text(s));
+    quickasr_stream_free(s);
+    return NULL;
+}
+
+#define MAX_CALLS 16
+
+static int concurrent_test(const char *model_dir, const char *device, int k, const float *audio, size_t n) {
+    if (k < 2 || k > MAX_CALLS) return 2;
+    char what[256];
+    quickasr_model_params mp;
+    quickasr_model_params_init(&mp, sizeof mp);
+    mp.device = device;
+    quickasr_model *model = NULL, *second = NULL;
+    mp.max_concurrent = 0;
+    check(quickasr_model_load(model_dir, &mp, &model) == QUICKASR_ERR_INVALID, "concurrent: max_concurrent 0 is INVALID");
+    mp.max_concurrent = k;
+    check(quickasr_model_load(model_dir, &mp, &model) == 0, "concurrent: load");
+    if (!model) return 1;
+
+    /* Different audio for each, so that a mix-up shows: from i * 0.5 s on */
+    call_t alone[2][MAX_CALLS], calls[MAX_CALLS];
+    pthread_t th[MAX_CALLS];
+    double t_alone[2];
+    for (int stream = 0; stream < 2; stream++) {
+        double t0 = now_ms();
+        for (int i = 0; i < k; i++) {
+            size_t off = (size_t)i * 8000 % (n / 2);
+            alone[stream][i] = (call_t){model, audio + off, n - off, stream, 0, NULL};
+            call_main(&alone[stream][i]);
+        }
+        t_alone[stream] = now_ms() - t0;
+    }
+    for (int mode = 0; mode < 3; mode++) {   /* transcriptions, streams, both */
+        static const char *const name[] = {"transcriptions", "streams", "of both"};
+        int same = 0, rounds = mode == 2 ? 2 : 1;
+        double t0 = now_ms();
+        for (int r = 0; r < rounds; r++) {
+            for (int i = 0; i < k; i++) {
+                calls[i] = alone[mode == 2 ? (i + r) & 1 : mode][i];
+                pthread_create(&th[i], NULL, call_main, &calls[i]);
+            }
+            for (int i = 0; i < k; i++) {
+                pthread_join(th[i], NULL);
+                const char *want = alone[calls[i].stream][i].text;
+                if (calls[i].rc == 0 && calls[i].text && want && want[0] && strcmp(calls[i].text, want) == 0) same++;
+                else printf("     %d: rc %d\n     alone: %s\n     now:   %s\n", i, calls[i].rc, want, calls[i].text);
+                quickasr_free(calls[i].text);
+            }
+        }
+        double ms = now_ms() - t0, was = mode == 2 ? t_alone[0] + t_alone[1] : t_alone[mode];
+        snprintf(what, sizeof what, "concurrent: %d %s give the text of each alone (%.0f ms, in turn %.0f)", k, name[mode], ms, was);
+        check(same == k * rounds, what);
+    }
+
+    /* k streams at once: one call more is BUSY, another model is not */
+    quickasr_stream *s[MAX_CALLS];
+    int ok = 1;
+    for (int i = 0; i < k; i++) ok &= quickasr_stream_start(model, NULL, &s[i]) == 0;
+    check(ok, "concurrent: as many streams as max_concurrent");
+    char *text = NULL;
+    check(quickasr_transcribe(model, audio, n, NULL, &text) == QUICKASR_ERR_BUSY && !text, "concurrent: one more is BUSY");
+    printf("     %s\n", quickasr_last_error());
+    check(quickasr_set_threads(2) == QUICKASR_ERR_BUSY, "concurrent: set_threads is BUSY");
+    mp.max_concurrent = 1;
+    check(quickasr_model_load(model_dir, &mp, &second) == 0, "concurrent: a model loads while streams run");
+    check(quickasr_transcribe(second, audio, n, NULL, &text) == 0 && text && strcmp(text, alone[0][0].text) == 0,
+          "concurrent: and transcribes");
+    quickasr_free(text);
+    quickasr_model_free(second);
+
+    /* One stream cancelled: the others go on. Then the model's cancel, for all. */
+    for (int i = 0; i < k; i++) quickasr_stream_push(s[i], audio, n);
+    quickasr_stream_cancel(s[0]);
+    while ((ok = quickasr_stream_next(s[0], -1, NULL, NULL)) == QUICKASR_OK) {}
+    quickasr_stream_finish(s[1]);
+    int rc;
+    while ((rc = quickasr_stream_next(s[1], -1, NULL, NULL)) == QUICKASR_OK) {}
+    check(ok == QUICKASR_END && !quickasr_stream_text(s[0]) && rc == QUICKASR_END && quickasr_stream_text(s[1]) &&
+          strcmp(quickasr_stream_text(s[1]), alone[1][0].text) == 0, "concurrent: cancelling a stream leaves the others");
+    quickasr_stream_free(s[0]);
+    check(quickasr_stream_start(model, NULL, &s[0]) == 0, "concurrent: its place is free");
+    quickasr_stream_push(s[0], audio, n);
+    quickasr_model_cancel(model);
+    ok = 1;
+    for (int i = 0; i < k; i++) {
+        while ((rc = quickasr_stream_next(s[i], -1, NULL, NULL)) == QUICKASR_OK) {}
+        ok &= rc == QUICKASR_END && (i == 1 || !quickasr_stream_text(s[i]));
+        quickasr_stream_free(s[i]);
+    }
+    check(ok, "concurrent: model_cancel ends every stream");
+
+    /* The model freed under its streams */
+    for (int i = 0; i < k; i++) {
+        quickasr_stream_start(model, NULL, &s[i]);
+        quickasr_stream_push(s[i], audio, n);
+    }
+    quickasr_model_free(model);
+    ok = 1;
+    for (int i = 0; i < k; i++) {
+        while ((rc = quickasr_stream_next(s[i], -1, NULL, NULL)) == QUICKASR_OK) {}
+        ok &= rc == QUICKASR_END;
+        quickasr_stream_free(s[i]);
+    }
+    check(ok, "concurrent: model free cancels its streams");
+    for (int i = 0; i < 2 * k; i++) free(alone[i / k][i % k].text);
+    printf("%s: %d failed\n", n_fail ? "FAILED" : "PASSED", n_fail);
+    return n_fail ? 1 : 0;
+}
+
 /* Push in 100 ms pieces, reading updates as they come, then finish and
  * drain. Returns the commits joined; *last_tail gets the final tail. */
 static int run_stream(quickasr_stream *s, const float *x, size_t n, int s16,
@@ -205,7 +339,7 @@ static int run_stream(quickasr_stream *s, const float *x, size_t n, int s16,
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running]]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model_dir> <file.wav> [device [--gpu-fail offline|stream | --exit-running | --concurrent n]]\n", argv[0]);
         return 2;
     }
     const char *model_dir = argv[1];
@@ -231,6 +365,9 @@ int main(int argc, char **argv) {
     if (rc) return 1;
     if (argc > 5 && strcmp(argv[4], "--gpu-fail") == 0)
         return gpu_fail_test(model_dir, argv[3], argv[5], audio, n);
+
+    if (argc > 5 && strcmp(argv[4], "--concurrent") == 0)
+        return concurrent_test(model_dir, argv[3], atoi(argv[5]), audio, n);
 
     if (argc > 4 && strcmp(argv[4], "--exit-running") == 0)
         return exit_running(model_dir, argv[3], audio, n);

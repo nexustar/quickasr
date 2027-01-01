@@ -323,9 +323,6 @@ static int ensure_rope_cache(qwen_ctx_t *ctx, int required_pos, int head_dim, fl
  * ======================================================================== */
 
 #ifdef USE_GGML
-/* Row of the last ggml logits that qwen_decoder_next_excluding refers to. */
-static int ggml_row = 0;
-
 static int argmax_excl(const float *v, int n, int excl) {
     int best = -1;
     float bv = -1e30f;
@@ -499,15 +496,12 @@ static void ensure_dec_buffers(qwen_ctx_t *ctx) {
     ctx->dec_rope_sin = (float *)malloc(head_dim * sizeof(float));
 }
 
-/* Final hidden state of the last decoder step, for qwen_decoder_next_excluding. */
-static const float *decoder_last_x = NULL;
-
 int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
 #ifdef USE_GGML
     if (ctx->ggml_dec) {
         if (qwen_ggml_decode(ctx, input_embed, 1, 1) != 0) return QWEN_TOKEN_IM_END;
         ctx->kv_cache_len++;
-        ggml_row = 0;
+        ctx->last_row = 0;
         return argmax_excl(qwen_ggml_logits(ctx, 0), ctx->config.vocab_size, -1);
     }
 #endif
@@ -591,16 +585,14 @@ int qwen_decoder_forward(qwen_ctx_t *ctx, const float *input_embed) {
 
     /* Final norm + streaming argmax (no logits buffer needed) */
     qwen_rms_norm(x, x, dec->norm, 1, dim, eps);
-    decoder_last_x = x;
+    ctx->last_x = x;
     return qwen_w_argmax(x, &dec->tok_emb);
 }
 
 /* Row buffers for qwen_decoder_forward_batch, grown on demand. */
-static float *bx, *bx_norm, *bq, *bk, *bv, *battn, *bproj, *bgate, *bffn;
-static int b_cap = 0, b_dim = 0;
-
-static int ensure_batch_buffers(const qwen_config_t *cfg, int n) {
-    if (n <= b_cap) return 0;
+static int ensure_batch_buffers(qwen_ctx_t *ctx, int n) {
+    if (n <= ctx->bat_cap) return 0;
+    const qwen_config_t *cfg = &ctx->config;
     int dim = cfg->dec_hidden;
     int q_dim = cfg->dec_heads * cfg->dec_head_dim;
     int kv_dim = cfg->dec_kv_heads * cfg->dec_head_dim;
@@ -608,10 +600,11 @@ static int ensure_batch_buffers(const qwen_config_t *cfg, int n) {
 #define GROW(p, cnt) do { void *t_ = realloc((p), (size_t)(cnt) * n * sizeof(float)); \
                           if (!t_) return -1; \
                           (p) = (float *)t_; } while (0)
-    GROW(bx, dim); GROW(bx_norm, dim); GROW(bq, q_dim); GROW(bk, kv_dim); GROW(bv, kv_dim);
-    GROW(battn, q_dim); GROW(bproj, dim); GROW(bgate, 2 * inter); GROW(bffn, dim);
+    GROW(ctx->bat_x, dim); GROW(ctx->bat_x_norm, dim); GROW(ctx->bat_q, q_dim); GROW(ctx->bat_k, kv_dim);
+    GROW(ctx->bat_v, kv_dim); GROW(ctx->bat_attn_out, q_dim); GROW(ctx->bat_proj_out, dim);
+    GROW(ctx->bat_gate, 2 * inter); GROW(ctx->bat_ffn_out, dim);
 #undef GROW
-    b_cap = n;
+    ctx->bat_cap = n;
     return 0;
 }
 
@@ -622,7 +615,7 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
         ctx->kv_cache_len += n;
         for (int i = 0; i < n; i++)
             pred[i] = argmax_excl(qwen_ggml_logits(ctx, i), ctx->config.vocab_size, -1);
-        ggml_row = n - 1;
+        ctx->last_row = n - 1;
         return 0;
     }
 #endif
@@ -637,7 +630,7 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
 
-    if (n < 1 || n > QWEN_MULTI_MAX_X || ensure_batch_buffers(cfg, n) != 0) return -1;
+    if (n < 1 || n > QWEN_MULTI_MAX_X || ensure_batch_buffers(ctx, n) != 0) return -1;
     int pos = ctx->kv_cache_len;
     if (pos + n > ctx->kv_cache_max && kv_cache_grow(ctx, pos + n + 1024) != 0) return -1;
     if (ensure_rope_cache(ctx, pos + n, head_dim, cfg->dec_rope_theta) != 0) return -1;
@@ -645,7 +638,10 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
     const float *rope_sin = ctx->rope_cache_sin + (size_t)pos * head_dim;
     float scale = 1.0f / sqrtf((float)head_dim);
 
-    b_dim = dim;
+    float *bx = ctx->bat_x, *bx_norm = ctx->bat_x_norm;
+    float *bq = ctx->bat_q, *bk = ctx->bat_k, *bv = ctx->bat_v;
+    float *battn = ctx->bat_attn_out, *bproj = ctx->bat_proj_out;
+    float *bgate = ctx->bat_gate, *bffn = ctx->bat_ffn_out;
     memcpy(bx, embeds, (size_t)n * dim * sizeof(float));
 
     /* Same operations as qwen_decoder_forward, row by row where that path
@@ -686,15 +682,13 @@ int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int 
     ctx->kv_cache_len = pos + n;
     qwen_rms_norm(bx, bx, dec->norm, n, dim, eps);
     qwen_w_argmax_multi(bx, dim, &dec->tok_emb, n, pred);
-    decoder_last_x = bx + (size_t)(n - 1) * dim;
+    ctx->last_x = bx + (size_t)(n - 1) * dim;
     return 0;
 }
 
-void qwen_decoder_select_batch_row(int i) {
-#ifdef USE_GGML
-    ggml_row = i;
-#endif
-    decoder_last_x = bx + (size_t)i * b_dim;
+void qwen_decoder_select_batch_row(qwen_ctx_t *ctx, int i) {
+    ctx->last_row = i;
+    if (ctx->bat_x) ctx->last_x = ctx->bat_x + (size_t)i * ctx->config.dec_hidden;
 }
 
 /* The most likely next token other than `excl`, for the step just run. */
@@ -702,9 +696,9 @@ int qwen_decoder_next_excluding(qwen_ctx_t *ctx, int excl) {
 #ifdef USE_GGML
     if (ctx->ggml_dec) {
         if (ctx->gpu_failed) return QWEN_TOKEN_IM_END;
-        return argmax_excl(qwen_ggml_logits(ctx, ggml_row), ctx->config.vocab_size, excl);
+        return argmax_excl(qwen_ggml_logits(ctx, ctx->last_row), ctx->config.vocab_size, excl);
     }
 #endif
-    if (!decoder_last_x) return excl;
-    return qwen_w_argmax_excl(decoder_last_x, &ctx->decoder.tok_emb, excl);
+    if (!ctx->last_x) return excl;
+    return qwen_w_argmax_excl(ctx->last_x, &ctx->decoder.tok_emb, excl);
 }

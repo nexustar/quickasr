@@ -252,12 +252,38 @@ int qa_enc_f32(void) {
     return e && *e && *e != '0';
 }
 
-/* max_layers > 0 cuts a Qwen3-ASR model to that many (qa_warmup_model) */
-static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
+/* An empty ctx with the default settings */
+static qwen_ctx_t *ctx_new(void) {
     qwen_ctx_t *ctx = (qwen_ctx_t *)calloc(1, sizeof(qwen_ctx_t));
     if (!ctx) return NULL;
-    snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);
+    if (!(ctx->scratch = qa_scratch_new())) {
+        free(ctx);
+        return NULL;
+    }
     ctx->probe_row = -1;
+
+    /* Default transcription mode: full-audio offline decode (no splitting). */
+    ctx->segment_sec = 0.0f;
+    ctx->search_sec = 3.0f;
+
+    /* Default streaming parameters */
+    ctx->stream_chunk_sec = 2.0f;
+    ctx->stream_rollback = 5;
+    ctx->stream_unfixed_chunks = 2;
+    ctx->stream_idle_flush_ms = 800;
+    ctx->stream_pause_reset_ms = 3000;
+    ctx->stream_speech_gate = 0.5f;
+    ctx->stream_max_new_tokens = 32;
+    ctx->past_text_conditioning = 0;
+    ctx->skip_silence = 0;
+    return ctx;
+}
+
+/* max_layers > 0 cuts a Qwen3-ASR model to that many (qa_warmup_model) */
+static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
+    qwen_ctx_t *ctx = ctx_new();
+    if (!ctx) return NULL;
+    snprintf(ctx->model_dir, sizeof(ctx->model_dir), "%s", model_dir);
     qa_no_device = 0;
 
     /* Open safetensors (multi-shard) */
@@ -267,7 +293,7 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
     multi_safetensors_t *ms = multi_safetensors_open(model_dir);
     if (!ms) {
         qa_log("qa_load: cannot open safetensors in %s\n", model_dir);
-        free(ctx);
+        qwen_free(ctx);
         return NULL;
     }
     ctx->safetensors = ms;
@@ -279,12 +305,6 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
             qwen_free(ctx);
             return NULL;
         }
-        ctx->segment_sec = 0.0f;
-        ctx->search_sec = 3.0f;
-        ctx->stream_chunk_sec = 2.0f;
-        ctx->stream_idle_flush_ms = 800;
-        ctx->stream_pause_reset_ms = 3000;
-        ctx->stream_max_new_tokens = 32;
         if (qwen_verbose >= 1) qa_log("Model loaded.\n");
         return ctx;
     }
@@ -349,27 +369,32 @@ static qwen_ctx_t *load_model(const char *model_dir, int max_layers) {
         return NULL;
     }
 
-    /* Default transcription mode: full-audio offline decode (no splitting). */
-    ctx->segment_sec = 0.0f;
-    ctx->search_sec = 3.0f;
-
-    /* Default streaming parameters */
-    ctx->stream_chunk_sec = 2.0f;
-    ctx->stream_rollback = 5;
-    ctx->stream_unfixed_chunks = 2;
-    ctx->stream_idle_flush_ms = 800;
-    ctx->stream_pause_reset_ms = 3000;
-    ctx->stream_speech_gate = 0.5f;
-    ctx->stream_max_new_tokens = 32;
-    ctx->past_text_conditioning = 0;
-    ctx->skip_silence = 0;
-
     if (qwen_verbose >= 1) qa_log("Model loaded.\n");
     return ctx;
 }
 
 qwen_ctx_t *qa_load(const char *model_dir) {
     return load_model(model_dir, 0);
+}
+
+qwen_ctx_t *qa_ctx_share(const qwen_ctx_t *of) {
+    qwen_ctx_t *ctx = ctx_new();
+    if (!ctx) return NULL;
+    ctx->shares = 1;
+    ctx->config = of->config;
+    ctx->encoder = of->encoder;
+    ctx->decoder = of->decoder;
+    ctx->safetensors = of->safetensors;
+    ctx->tokenizer = of->tokenizer;
+    ctx->ggml_enc = of->ggml_enc;
+    memcpy(ctx->model_dir, of->model_dir, sizeof(ctx->model_dir));
+    int ok = !of->cohere || (ctx->cohere = cohere_share(of->cohere)) != NULL;
+#ifdef USE_GGML
+    if (ok && of->ggml_dec) ok = (ctx->ggml_dec = qa_ggml_share(of->ggml_dec, &ctx->config)) != NULL;
+#endif
+    if (ok) return ctx;
+    qwen_free(ctx);
+    return NULL;
 }
 
 int qa_warmup_model(const char *model_dir) {
@@ -395,10 +420,9 @@ int qa_warmup_model(const char *model_dir) {
  * Free
  * ======================================================================== */
 
-void qwen_free(qwen_ctx_t *ctx) {
-    if (!ctx) return;
+/* What qa_ctx_share() does not copy: the weights' heap memory, the tokenizer, the files */
+static void free_model(qwen_ctx_t *ctx) {
     qwen_tokenizer_free(ctx->tokenizer);
-    if (ctx->cohere) { cohere_free(ctx->cohere); ctx->cohere = NULL; }
 
     #define FREE0(p) do { free(p); (p) = NULL; } while (0)
     #define FREE_F(w) do { free((void *)(w).f); (w).f = NULL; } while (0)   /* the f32 copy */
@@ -438,9 +462,19 @@ void qwen_free(qwen_ctx_t *ctx) {
     #undef FREE0
     #undef FREE_F
 
+    if (ctx->safetensors) multi_safetensors_close((multi_safetensors_t *)ctx->safetensors);
+}
+
+void qwen_free(qwen_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->cohere) { cohere_free(ctx->cohere); ctx->cohere = NULL; }
 #ifdef USE_GGML
     qwen_ggml_decoder_free(ctx);
 #endif
+    if (!ctx->shares) free_model(ctx);
+
+    qa_scratch_free(ctx->scratch);
+
     /* KV cache */
     free(ctx->kv_cache_k);
     free(ctx->kv_cache_v);
@@ -458,6 +492,12 @@ void qwen_free(qwen_ctx_t *ctx) {
     free(ctx->pref_attn_out); free(ctx->pref_proj_out); free(ctx->pref_ffn_out);
     free(ctx->pref_gate); free(ctx->pref_gate_up);
 
+    /* Batch buffers */
+    free(ctx->bat_x); free(ctx->bat_x_norm);
+    free(ctx->bat_q); free(ctx->bat_k); free(ctx->bat_v);
+    free(ctx->bat_attn_out); free(ctx->bat_proj_out);
+    free(ctx->bat_gate); free(ctx->bat_ffn_out);
+
     /* Decoder RoPE caches */
     free(ctx->rope_cache_cos); free(ctx->rope_cache_sin);
     free(ctx->rope_inv_freq);
@@ -467,11 +507,6 @@ void qwen_free(qwen_ctx_t *ctx) {
     free(ctx->force_language);
     free(ctx->prompt_tokens);
     free(ctx->force_prompt_tokens);
-
-    /* Close safetensors */
-    if (ctx->safetensors) {
-        multi_safetensors_close((multi_safetensors_t *)ctx->safetensors);
-    }
 
     free(ctx);
 }
@@ -1165,8 +1200,10 @@ static char *stopped_null(qwen_ctx_t *ctx, char *text) {
 }
 
 char *qwen_transcribe_audio(qwen_ctx_t *ctx, const float *samples, int n_samples) {
+    qa_scratch_use(ctx->scratch);
     char *text = ctx->cohere ? cohere_transcribe_audio(ctx, samples, n_samples)
                              : transcribe_audio_impl(ctx, samples, n_samples);
+    qa_scratch_use(NULL);
     return stopped_null(ctx, text);
 }
 
@@ -2932,7 +2969,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
             }
             if (batch_used < n_batch) {
                 ctx->kv_cache_len++;
-                qwen_decoder_select_batch_row(batch_used);
+                qwen_decoder_select_batch_row(ctx, batch_used);
                 token = batch_pred[batch_used++];
             } else {
                 tok_embed_f32(tmp_embed, &ctx->decoder.tok_emb, token);
@@ -3281,7 +3318,7 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
                      * the new text, so rewording ("3000個" / "三千個") and a
                      * looped copy at the end still match. */
                     enum { ST_T = QWEN_STREAM_STITCH_TAIL, ST_C = 160 };
-                    static int st[ST_T + 1][ST_C + 1];
+                    int st[ST_T + 1][ST_C + 1];
                     int tn = n_emitted_text_tokens < ST_T ? n_emitted_text_tokens : ST_T;
                     const int *tail = emitted_text_tokens + (n_emitted_text_tokens - tn);
                     int cm = candidate_len < ST_C ? candidate_len : ST_C;
@@ -3622,12 +3659,19 @@ static char *stream_impl(qwen_ctx_t *ctx, const float *samples, int n_samples,
     return result;
 }
 
+static char *stream_run(qwen_ctx_t *ctx, const float *samples, int n_samples, qwen_live_audio_t *live) {
+    qa_scratch_use(ctx->scratch);
+    char *text = stream_impl(ctx, samples, n_samples, live);
+    qa_scratch_use(NULL);
+    return stopped_null(ctx, text);
+}
+
 char *qwen_transcribe_stream(qwen_ctx_t *ctx, const float *samples, int n_samples) {
-    return stopped_null(ctx, stream_impl(ctx, samples, n_samples, NULL));
+    return stream_run(ctx, samples, n_samples, NULL);
 }
 
 char *qwen_transcribe_stream_live(qwen_ctx_t *ctx, qwen_live_audio_t *live) {
-    return stopped_null(ctx, stream_impl(ctx, NULL, 0, live));
+    return stream_run(ctx, NULL, 0, live);
 }
 
 char *qwen_transcribe(qwen_ctx_t *ctx, const char *wav_path) {

@@ -43,54 +43,55 @@
 
 typedef void (*parallel_fn_t)(int tid, int n_threads, void *arg);
 
-static struct {
-    pthread_t threads[QWEN_MAX_THREADS - 1];
-    int tids[QWEN_MAX_THREADS - 1];
-    int n_threads;
-    int shutdown;
-
+/* One parallel_for: its parts (tid 0..n-1) are taken in order, by the workers and by
+ * the thread that called it. */
+typedef struct pool_job {
     parallel_fn_t fn;
     void *arg;
-    int generation;
+    int n, next, done;
+    pthread_cond_t *cond_done;
+    struct pool_job *after;
+} pool_job_t;
 
+/* The workers serve every inference that runs: jobs wait in a queue, oldest first, and a
+ * caller takes parts of its own job only, so it gets on with the workers busy elsewhere. */
+static struct {
+    pthread_t threads[QWEN_MAX_THREADS - 1];
+    int n_threads;
+    int shutdown;
+    pool_job_t *queue;          /* jobs with parts left to take */
     pthread_mutex_t mutex;
     pthread_cond_t cond_work;
-    pthread_cond_t cond_done;
-    int n_done;
 } tp = {
     .n_threads = 1,
-    .shutdown = 0,
-    .generation = 0,
     .mutex = PTHREAD_MUTEX_INITIALIZER,
     .cond_work = PTHREAD_COND_INITIALIZER,
-    .cond_done = PTHREAD_COND_INITIALIZER,
 };
 
-static void *worker_loop(void *arg) {
-    int tid = *(int *)arg;
-    int my_gen = 0;
-
-    for (;;) {
-        pthread_mutex_lock(&tp.mutex);
-        while (tp.generation == my_gen && !tp.shutdown)
-            pthread_cond_wait(&tp.cond_work, &tp.mutex);
-        if (tp.shutdown) {
-            pthread_mutex_unlock(&tp.mutex);
-            return NULL;
-        }
-        my_gen = tp.generation;
-        parallel_fn_t fn = tp.fn;
-        void *a = tp.arg;
-        int nt = tp.n_threads;
-        pthread_mutex_unlock(&tp.mutex);
-
-        fn(tid, nt, a);
-
-        pthread_mutex_lock(&tp.mutex);
-        if (++tp.n_done >= tp.n_threads - 1)
-            pthread_cond_signal(&tp.cond_done);
-        pthread_mutex_unlock(&tp.mutex);
+/* Take and run the next part of j; called and returns with the mutex held. */
+static void pool_run_part(pool_job_t *j) {
+    int tid = j->next++;
+    if (j->next == j->n) {
+        pool_job_t **q = &tp.queue;
+        while (*q != j) q = &(*q)->after;
+        *q = j->after;
     }
+    pthread_mutex_unlock(&tp.mutex);
+    j->fn(tid, j->n, j->arg);
+    pthread_mutex_lock(&tp.mutex);
+    if (++j->done == j->n) pthread_cond_signal(j->cond_done);   /* j may be gone once unlocked */
+}
+
+static void *worker_loop(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&tp.mutex);
+    for (;;) {
+        while (!tp.queue && !tp.shutdown) pthread_cond_wait(&tp.cond_work, &tp.mutex);
+        if (tp.shutdown) break;
+        pool_run_part(tp.queue);
+    }
+    pthread_mutex_unlock(&tp.mutex);
+    return NULL;
 }
 
 int qwen_get_threads(void) { return tp.n_threads; }
@@ -108,7 +109,6 @@ void qwen_set_threads(int n) {
         for (int i = 0; i < tp.n_threads - 1; i++)
             pthread_join(tp.threads[i], NULL);
         tp.shutdown = 0;
-        tp.generation = 0;
     }
 
     tp.n_threads = n;
@@ -118,10 +118,8 @@ void qwen_set_threads(int n) {
 #endif
     if (n <= 1) return;
 
-    for (int i = 0; i < n - 1; i++) {
-        tp.tids[i] = i + 1;
-        pthread_create(&tp.threads[i], NULL, worker_loop, &tp.tids[i]);
-    }
+    for (int i = 0; i < n - 1; i++)
+        pthread_create(&tp.threads[i], NULL, worker_loop, NULL);
 
     if (qwen_verbose >= 2)
         qa_log("Thread pool: %d threads\n", n);
@@ -149,26 +147,69 @@ int qwen_get_num_cpus(void) {
 #endif
 }
 
-/* Dispatch work to all threads; main thread is tid=0 */
+/* What the kernels keep from call to call, for one inference at a time */
+struct qa_scratch {
+    pthread_cond_t cond_done;   /* its parallel_for is over */
+    float *f32;                 /* a weight as f32 */
+    size_t f32_cap;
+    int8_t *act_q;              /* a quantized activation, shared by all threads */
+    float *act_d;
+    int act_cap;
+    float *scores;              /* attention scores, per thread */
+    size_t scores_cap;
+    float *part;                /* split-K attention, per block */
+    size_t part_cap;
+};
+
+static _Thread_local qa_scratch_t own_scratch = {.cond_done = PTHREAD_COND_INITIALIZER};
+static _Thread_local qa_scratch_t *cur_scratch;
+
+static inline qa_scratch_t *scratch(void) { return cur_scratch ? cur_scratch : &own_scratch; }
+
+void qa_scratch_use(qa_scratch_t *s) { cur_scratch = s; }
+
+qa_scratch_t *qa_scratch_new(void) {
+    qa_scratch_t *s = (qa_scratch_t *)calloc(1, sizeof(*s));
+    if (s) pthread_cond_init(&s->cond_done, NULL);
+    return s;
+}
+
+void qa_scratch_free(qa_scratch_t *s) {
+    if (!s) return;
+    pthread_cond_destroy(&s->cond_done);
+    free(s->f32);
+    free(s->act_q);
+    free(s->act_d);
+    free(s->scores);
+    free(s->part);
+    free(s);
+}
+
+/* *buf with room for n floats, its content lost when it grows; NULL without memory */
+static float *scratch_floats(float **buf, size_t *cap, size_t n) {
+    if (n > *cap) {
+        free(*buf);
+        *buf = (float *)malloc(n * sizeof(float));
+        *cap = *buf ? n : 0;
+    }
+    return *buf;
+}
+
+/* Run fn for every tid; the caller is tid 0 and takes more once done with it */
 static void parallel_for(parallel_fn_t fn, void *arg) {
     if (tp.n_threads <= 1) {
         fn(0, 1, arg);
         return;
     }
 
+    pool_job_t job = {.fn = fn, .arg = arg, .n = tp.n_threads, .cond_done = &scratch()->cond_done};
     pthread_mutex_lock(&tp.mutex);
-    tp.fn = fn;
-    tp.arg = arg;
-    tp.n_done = 0;
-    tp.generation++;
+    pool_job_t **q = &tp.queue;
+    while (*q) q = &(*q)->after;
+    *q = &job;
     pthread_cond_broadcast(&tp.cond_work);
-    pthread_mutex_unlock(&tp.mutex);
-
-    fn(0, tp.n_threads, arg);
-
-    pthread_mutex_lock(&tp.mutex);
-    while (tp.n_done < tp.n_threads - 1)
-        pthread_cond_wait(&tp.cond_done, &tp.mutex);
+    while (job.next < job.n) pool_run_part(&job);
+    while (job.done < job.n) pthread_cond_wait(job.cond_done, &tp.mutex);
     pthread_mutex_unlock(&tp.mutex);
 }
 
@@ -342,10 +383,6 @@ static void bf16_to_f32_buf(float *dst, const uint16_t *src, size_t n) {
         d[i] = ((uint32_t)src[i]) << 16;
 }
 
-/* Reusable scratch buffer for bf16->f32 conversion */
-static float *bf16_scratch = NULL;
-static size_t bf16_scratch_cap = 0;
-
 typedef struct {
     float *dst;
     const uint16_t *src;
@@ -371,12 +408,8 @@ static void bf16_to_f32_parallel(float *dst, const uint16_t *src, size_t n) {
 }
 
 static float *bf16_get_scratch(size_t n) {
-    if (n > bf16_scratch_cap) {
-        free(bf16_scratch);
-        bf16_scratch = (float *)malloc(n * sizeof(float));
-        bf16_scratch_cap = bf16_scratch ? n : 0;
-    }
-    return bf16_scratch;
+    qa_scratch_t *s = scratch();
+    return scratch_floats(&s->f32, &s->f32_cap, n);
 }
 
 typedef struct {
@@ -385,6 +418,7 @@ typedef struct {
     float *dst_f32;
 } bf16_cache_entry_t;
 
+static pthread_mutex_t bf16_cache_mu = PTHREAD_MUTEX_INITIALIZER;   /* entries stay for good */
 static bf16_cache_entry_t *bf16_cache = NULL;
 static int bf16_cache_len = 0;
 static int bf16_cache_cap = 0;
@@ -411,16 +445,12 @@ static void bf16_cache_init_limit(void) {
     }
 }
 
-static const float *bf16_get_cached_f32(const uint16_t *src, size_t n) {
-    bf16_cache_init_limit();
-
+static const float *bf16_cache_get_locked(const uint16_t *src, size_t n) {
     for (int i = 0; i < bf16_cache_len; i++) {
         if (bf16_cache[i].src == src && bf16_cache[i].n == n) {
             return bf16_cache[i].dst_f32;
         }
     }
-
-    if (bf16_cache_limit_bytes == 0) return NULL;
 
     size_t bytes = n * sizeof(float);
     if (bytes > bf16_cache_limit_bytes) return NULL;
@@ -448,6 +478,14 @@ static const float *bf16_get_cached_f32(const uint16_t *src, size_t n) {
     bf16_cache_len++;
     bf16_cache_bytes += bytes;
     return dst;
+}
+
+static const float *bf16_get_cached_f32(const uint16_t *src, size_t n) {
+    pthread_mutex_lock(&bf16_cache_mu);
+    bf16_cache_init_limit();
+    const float *w = bf16_cache_limit_bytes ? bf16_cache_get_locked(src, n) : NULL;
+    pthread_mutex_unlock(&bf16_cache_mu);
+    return w;
 }
 
 static const float *bf16_get_f32_view(const uint16_t *src, size_t n) {
@@ -912,24 +950,21 @@ static void q8_quantize_f32(int8_t *q, float *d, const float *v, int n) {
     }
 }
 
-/* Activation quantized once per matvec call, shared by all threads. */
-static int8_t *q8_act_q = NULL;
-static float *q8_act_d = NULL;
-static int q8_act_cap = 0;
-
-/* nx vectors of n, ldx apart, one after another */
-static int q8_quantize_act(const float *x, int ldx, int n, int nx) {
-    if (n * nx > q8_act_cap) {
-        free(q8_act_q); free(q8_act_d);
-        q8_act_q = (int8_t *)malloc((size_t)n * nx);
-        q8_act_d = (float *)malloc((size_t)(n / QWEN_Q8_BLOCK) * nx * sizeof(float));
-        q8_act_cap = (q8_act_q && q8_act_d) ? n * nx : 0;
-        if (!q8_act_cap) return -1;
+/* Quantize the activation once per matvec call, for all threads: nx vectors of n, ldx
+ * apart, to one after another in act_q and act_d of the scratch it returns (NULL: no memory) */
+static const qa_scratch_t *q8_quantize_act(const float *x, int ldx, int n, int nx) {
+    qa_scratch_t *s = scratch();
+    if (n * nx > s->act_cap) {
+        free(s->act_q); free(s->act_d);
+        s->act_q = (int8_t *)malloc((size_t)n * nx);
+        s->act_d = (float *)malloc((size_t)(n / QWEN_Q8_BLOCK) * nx * sizeof(float));
+        s->act_cap = (s->act_q && s->act_d) ? n * nx : 0;
+        if (!s->act_cap) return NULL;
     }
     for (int i = 0; i < nx; i++)
-        q8_quantize_f32(q8_act_q + (size_t)i * n, q8_act_d + (size_t)i * (n / QWEN_Q8_BLOCK),
+        q8_quantize_f32(s->act_q + (size_t)i * n, s->act_d + (size_t)i * (n / QWEN_Q8_BLOCK),
                         x + (size_t)i * ldx, n);
-    return 0;
+    return s;
 }
 
 typedef struct {
@@ -941,6 +976,7 @@ typedef struct {
     int total_rows;
     int in_dim;
     int nx;
+    const qa_scratch_t *act;    /* the quantized activations */
 } q8_matvec_task_t;
 
 /* Rows of up to 3 matrices (Q/K/V) are treated as one range split across
@@ -963,8 +999,8 @@ static void q8_matvec_worker(int tid, int n_threads, void *arg) {
             for (int r = a; r < e; r += Q8_TILE_ROWS) {
                 int re = r + Q8_TILE_ROWS < e ? r + Q8_TILE_ROWS : e;
                 for (int i = 0; i < t->nx; i++) {
-                    const int8_t *xq = q8_act_q + (size_t)i * t->in_dim;
-                    const float *xd = q8_act_d + (size_t)i * nb;
+                    const int8_t *xq = t->act->act_q + (size_t)i * t->in_dim;
+                    const float *xd = t->act->act_d + (size_t)i * nb;
                     float *y = t->y[s] + (size_t)i * t->ldy[s] + r;
                     if (W->blk)
                         qwen_q80_matvec_impl(y, xq, xd, W->blk, W->blk2, t->in_dim, r, re);
@@ -1036,9 +1072,10 @@ static void q8_to_f32_buf(float *dst, const qwen_q8_t *W) {
 void qwen_linear_nobias_q8(float *y, const float *x, const qwen_q8_t *W,
                            int seq_len, int in_dim, int out_dim) {
     if (seq_len == 1) {
-        if (q8_quantize_act(x, in_dim, in_dim, 1) != 0) return;
+        const qa_scratch_t *act = q8_quantize_act(x, in_dim, in_dim, 1);
+        if (!act) return;
         q8_matvec_task_t task = { .y = { y }, .W = { W }, .rows = { out_dim }, .ldy = { out_dim },
-                                  .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = 1 };
+                                  .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = 1, .act = act };
         q8_matvec_run(&task);
         return;
     }
@@ -1058,19 +1095,21 @@ void qwen_linear_nobias_q8_qkv(float *q, float *k, float *v, const float *x,
 /* The batched decoder path: nx independent activations, one pass over the weights. */
 void qwen_matvec_q8_multi(float *y, int ldy, const float *x, int ldx, const qwen_q8_t *W,
                           int in_dim, int out_dim, int nx) {
-    if (q8_quantize_act(x, ldx, in_dim, nx) != 0) return;
+    const qa_scratch_t *act = q8_quantize_act(x, ldx, in_dim, nx);
+    if (!act) return;
     q8_matvec_task_t task = { .y = { y }, .W = { W }, .rows = { out_dim }, .ldy = { ldy },
-                              .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = nx };
+                              .n_seg = 1, .total_rows = out_dim, .in_dim = in_dim, .nx = nx, .act = act };
     q8_matvec_run(&task);
 }
 
 void qwen_matvec_q8_qkv_multi(float *q, float *k, float *v, const float *x, int ldx,
                               const qwen_q8_t *Wq, const qwen_q8_t *Wk, const qwen_q8_t *Wv,
                               int in_dim, int q_dim, int kv_dim, int nx) {
-    if (q8_quantize_act(x, ldx, in_dim, nx) != 0) return;
+    const qa_scratch_t *act = q8_quantize_act(x, ldx, in_dim, nx);
+    if (!act) return;
     q8_matvec_task_t task = { .y = { q, k, v }, .W = { Wq, Wk, Wv },
                               .rows = { q_dim, kv_dim, kv_dim }, .ldy = { q_dim, kv_dim, kv_dim },
-                              .n_seg = 3, .total_rows = q_dim + 2 * kv_dim, .in_dim = in_dim, .nx = nx };
+                              .n_seg = 3, .total_rows = q_dim + 2 * kv_dim, .in_dim = in_dim, .nx = nx, .act = act };
     q8_matvec_run(&task);
 }
 
@@ -1598,17 +1637,9 @@ static inline void qwen_vec_scale_add(float *dst, const float *src, float correc
 #if defined(USE_BLAS) && (defined(__APPLE__) || defined(USE_OPENBLAS))
 #define QWEN_GEMM_ATTENTION 1
 
-static float *attn_scores = NULL;
-static size_t attn_scores_cap = 0;
-
 static float *attn_scores_get(size_t per_thread) {
-    size_t need = (size_t)(tp.n_threads > 1 ? tp.n_threads : 1) * per_thread;
-    if (need > attn_scores_cap) {
-        free(attn_scores);
-        attn_scores = (float *)malloc(need * sizeof(float));
-        attn_scores_cap = attn_scores ? need : 0;
-    }
-    return attn_scores;
+    qa_scratch_t *s = scratch();
+    return scratch_floats(&s->scores, &s->scores_cap, (size_t)(tp.n_threads > 1 ? tp.n_threads : 1) * per_thread);
 }
 
 /* Softmax over row[0, n); row[n, len) is zeroed (masked keys). */
@@ -1941,26 +1972,19 @@ static void splitk_attn_worker(int tid, int n_threads, void *arg) {
     }
 }
 
-static float *splitk_part = NULL;
-static size_t splitk_part_cap = 0;
-
 static int splitk_causal_attention(float *out, const float *Q, const float *K, const float *V,
                                    int seq_q, int seq_k, int n_heads, int n_kv_heads,
                                    int head_dim, float scale, int q_offset) {
     int n_blocks = (seq_k + SPLITK_BLOCK - 1) / SPLITK_BLOCK;
     size_t stride = (size_t)n_heads * (2 + head_dim);
-    size_t need = (size_t)n_blocks * seq_q * stride;
-    if (need > splitk_part_cap) {
-        free(splitk_part);
-        splitk_part = (float *)malloc(need * sizeof(float));
-        splitk_part_cap = splitk_part ? need : 0;
-        if (!splitk_part) return -1;
-    }
+    qa_scratch_t *sc = scratch();
+    float *part = scratch_floats(&sc->part, &sc->part_cap, (size_t)n_blocks * seq_q * stride);
+    if (!part) return -1;
     splitk_attn_task_t task = {
         .Q = Q, .K = K, .V = V,
         .seq_q = seq_q, .seq_k = seq_k, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
         .head_dim = head_dim, .q_offset = q_offset, .scale = scale,
-        .n_blocks = n_blocks, .next_block = 0, .part = splitk_part,
+        .n_blocks = n_blocks, .next_block = 0, .part = part,
     };
     if (tp.n_threads > 1 && n_blocks > 1) parallel_for(splitk_attn_worker, &task);
     else splitk_attn_worker(0, 1, &task);
@@ -1971,13 +1995,13 @@ static int splitk_causal_attention(float *out, const float *Q, const float *K, c
             float *o = out + ((size_t)i * n_heads + h) * D;
             float mx = -1e30f;
             for (int b = 0; b < n_blocks; b++) {
-                const float *ph = splitk_part + ((size_t)b * seq_q + i) * stride + (size_t)h * (2 + D);
+                const float *ph = part + ((size_t)b * seq_q + i) * stride + (size_t)h * (2 + D);
                 if (ph[1] > 0.0f && ph[0] > mx) mx = ph[0];
             }
             float sum = 0.0f;
             memset(o, 0, D * sizeof(float));
             for (int b = 0; b < n_blocks; b++) {
-                const float *ph = splitk_part + ((size_t)b * seq_q + i) * stride + (size_t)h * (2 + D);
+                const float *ph = part + ((size_t)b * seq_q + i) * stride + (size_t)h * (2 + D);
                 if (ph[1] <= 0.0f) continue;
                 float w = expf(ph[0] - mx);
                 sum += w * ph[1];

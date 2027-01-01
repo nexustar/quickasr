@@ -1323,6 +1323,14 @@ static int co_ctc_unwritten(co_model_t *m, const float *lg, int S, const float *
 /* ---- load ---- */
 
 /* max_layers > 0 (warmup): only the first layers of the encoder and decoder, no CTC head */
+/* What a co_model_t needs of its own from the start */
+static int co_state_new(co_model_t *m) {
+    m->kv_k = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
+    m->kv_v = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
+    m->lang_tok = m->tok_unklang;
+    return m->kv_k && m->kv_v ? 0 : -1;
+}
+
 static co_model_t *co_load(const char *model_dir, void *safetensors, int max_layers) {
     multi_safetensors_t *ms = (multi_safetensors_t *)safetensors;
     co_model_t *m = (co_model_t *)calloc(1, sizeof(co_model_t));
@@ -1454,10 +1462,7 @@ static co_model_t *co_load(const char *model_dir, void *safetensors, int max_lay
     }
 
     build_mel(m);
-    m->kv_k = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
-    m->kv_v = (float *)malloc((size_t)m->n_dec * CO_MAX_LEN * m->dkv * m->dhd * sizeof(float));
-    m->lang_tok = m->tok_unklang;
-    m->lang_code[0] = '\0';
+    if (co_state_new(m) != 0) { qa_log("cohere: out of memory\n"); cohere_free(m); return NULL; }
     const char *cm = getenv("QUICKASR_COHERE_CLEAN");
     m->clean_mode = cm && cm[0] == '1' && m->tok_clean >= 0;
     const char *nr = getenv("QUICKASR_COHERE_NO_REPEAT_NGRAM");
@@ -1487,6 +1492,21 @@ void *cohere_load(const char *model_dir, void *safetensors) {
     return co_load(model_dir, safetensors, 0);
 }
 
+void *cohere_share(const void *cv) {
+    const co_model_t *of = (const co_model_t *)cv;
+    co_model_t *m = (co_model_t *)calloc(1, sizeof(co_model_t));
+    if (!m) return NULL;
+    memcpy(m, of, offsetof(co_model_t, shares));
+    m->shares = 1;
+    int ok = co_state_new(m) == 0;
+#ifdef USE_GGML
+    if (ok && of->gpu) ok = co_gpu_share(m, of) == 0;
+#endif
+    if (ok) return m;
+    cohere_free(m);
+    return NULL;
+}
+
 int cohere_warmup(const char *model_dir, void *safetensors) {
     co_model_t *m = co_load(model_dir, safetensors, 2);
     if (!m) return -1;
@@ -1504,8 +1524,11 @@ void cohere_free(void *cv) {
 #ifdef USE_GGML
     co_gpu_free(m);
 #endif
-    free(m->c0_wt); free(m->c2_wt); free(m->c5_wt);
     for (int i = 0; i < 3; i++) free(m->scr[i]);
+    free(m->kv_k); free(m->kv_v); free(m->ck); free(m->cv);
+    free(m->dither);
+    if (m->shares) { free(m); return; }
+    free(m->c0_wt); free(m->c2_wt); free(m->c5_wt);
     free(m->c0_w); free(m->c0_b); free(m->c2_w); free(m->c2_b); free(m->c5_w); free(m->c5_b);
     free(m->c3_b); free(m->c6_b); free(m->pre_out_b); free(m->final_norm);
     if (m->enc_f32) { free((void *)m->c3.f); free((void *)m->c6.f); free((void *)m->pre_out.f); }
@@ -1530,10 +1553,9 @@ void cohere_free(void *cv) {
     if (m->pieces) for (int i = 0; i < m->vocab; i++) free(m->pieces[i]);
     if (m->special) for (int i = 0; i < m->n_special; i++) free(m->special[i]);
     free(m->pieces); free(m->byte_of); free(m->special); free(m->mel_fb);
-    free(m->kv_k); free(m->kv_v); free(m->ck); free(m->cv);
     if (m->enc_f32) free((void *)m->ctc_w.f);
     free(m->ctc_b);
-    free(m->achar_cp); free(m->achar_id); free(m->amerge); free(m->dither);
+    free(m->achar_cp); free(m->achar_id); free(m->amerge);
     free(m);
 }
 

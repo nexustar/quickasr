@@ -57,9 +57,6 @@ typedef struct {
     int Hd, n_dec, dh, dkv, dhd, dinter, vocab;
     float dec_theta;
     int enc_f32;         /* the encoder's matrices have f32 copies (CPU only) */
-    void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
-    int gpu_failed;      /* a GPU computation failed: every later one fails at once */
-    qwen_ctx_t *call;    /* the ctx of the call in progress, for qa_cancelled() */
 
     /* encoder */
     float *c0_w, *c0_b, *c2_w, *c2_b, *c5_w, *c5_b;  /* conv0 [C,1,3,3]; depthwise [C,9] */
@@ -90,19 +87,25 @@ typedef struct {
     int tok_eos, tok_space, tok_ctx, tok_sot, tok_pnc, tok_verbatim, tok_clean, tok_unklang;
     int n_special;       /* ids below this are special */
 
-    /* language */
-    int lang_tok;        /* <|xx|> or <|unklang|> */
-    char lang_code[8];   /* "" for auto */
+    /* settings from the environment */
     int clean_mode;
     int no_repeat_ngram;
-    int loop_met;        /* it stopped one in the last text */
-    int loop_guard;      /* a decoder loop is stopped as it starts */
 
     /* mel */
     float *mel_fb;       /* [128, 257] */
-    float *dither;       /* [CO_DITHER_N] noise added to the audio, made on first use */
     float hann[CO_NFFT];
     float tw_re[CO_NFFT / 2], tw_im[CO_NFFT / 2];
+
+    /* ---- From here on a co_model_t's own: cohere_share() copies what is above ---- */
+    int shares;          /* made by cohere_share(): the above is another's */
+    void *gpu;           /* cohere_ggml.c state when running on a GPU, else NULL */
+    int gpu_failed;      /* a GPU computation failed: every later one fails at once */
+    qwen_ctx_t *call;    /* the ctx of the call in progress, for qa_cancelled() */
+    int lang_tok;        /* <|xx|> or <|unklang|> */
+    char lang_code[8];   /* "" for auto */
+    int loop_met;        /* it stopped one in the last text */
+    int loop_guard;      /* a decoder loop is stopped as it starts */
+    float *dither;       /* [CO_DITHER_N] noise added to the audio, made on first use */
 
     /* decoder state */
     float *kv_k, *kv_v;  /* [n_dec, CO_MAX_LEN, dkv] */
@@ -121,6 +124,7 @@ typedef struct {
  * [T, 128] -> S, cross-attention K/V kept for decode, optional CTC hidden [S, D]
  * (malloc'd). decode: n tokens at pos0.. -> each row's greedy token. */
 int co_gpu_init(co_model_t *m, void *safetensors);   /* multi_safetensors_t* */
+int co_gpu_share(co_model_t *m, const co_model_t *of);   /* m->gpu on the weights of of->gpu; 0 ok */
 void co_gpu_free(co_model_t *m);
 int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid);
 int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best);

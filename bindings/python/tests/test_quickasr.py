@@ -3,6 +3,7 @@ Without QUICKASR_TEST_MODEL only the model-free tests run. The package is the in
 else this checkout's, with QUICKASR_LIBRARY=<libquickasr>."""
 
 import _thread
+import concurrent.futures
 import hashlib
 import http.server
 import os
@@ -74,7 +75,7 @@ class Library(unittest.TestCase):
         t = fields(_lib.params(_lib.TranscribeParams))
         self.assertEqual(t[:-2] + t[-1:], [None, None, 0.0, 3.0, 0, 0, 16000])
         self.assertFalse(t[-2])
-        self.assertEqual(fields(_lib.params(_lib.ModelParams)), [None, 8.0, None])
+        self.assertEqual(fields(_lib.params(_lib.ModelParams)), [None, 8.0, None, 1])
 
     def test_samples(self):
         pcm = quickasr._pcm
@@ -276,6 +277,28 @@ class WithModel(unittest.TestCase):
         s = self.model.stream()
         del s
         self.model.stream().close()
+
+    def test_max_concurrent(self):
+        with self.assertRaises(quickasr.Error) as e:
+            quickasr.Model(MODEL, device=DEVICE, max_concurrent=0)
+        self.assertEqual(e.exception.code, "QUICKASR_ERR_INVALID")
+        with quickasr.Model(MODEL, device=DEVICE, max_concurrent=3) as m, concurrent.futures.ThreadPoolExecutor(3) as pool:
+            want = m.transcribe(self.audio)
+            self.assertEqual(list(pool.map(m.transcribe, [self.audio] * 3)), [want] * 3)
+            with m.stream() as a, m.stream() as b:
+                text = pool.submit(m.transcribe, self.audio)
+                for s in (a, b):
+                    s.push(self.audio)
+                    s.finish()
+                for s in (a, b):
+                    for _ in s:
+                        pass
+                    self.assertIn(SAYS, s.text.lower())
+                self.assertEqual(text.result(), want)
+            streams = [m.stream() for _ in range(3)]
+            self.assertRaises(quickasr.BusyError, m.stream)
+            for s in streams:
+                s.close()
 
     def test_cancel(self):
         m = self.model

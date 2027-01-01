@@ -8,6 +8,7 @@ compares them with the original weights.
 - [Live streaming latency](#live-streaming-latency): audio fed in real time
 - [Files](#files): how fast a recording is transcribed
 - [Memory](#memory)
+- [Several at once](#several-at-once): `max_concurrent` of the library
 - [Model formats](#model-formats): Q8_0 and the original BF16 weights
 
 The README's table is taken from this page: file speed offline (`-S 30` for Qwen3-ASR)
@@ -136,6 +137,33 @@ For one segment the buffers scale with the sequence length:
 Segments are also a little faster, and a decoder loop costs less there.
 `--past-text yes` adds the previous text to each segment's prompt and costs some memory
 again. Cohere always splits long audio, so it stays flat.
+
+## Several At Once
+
+The library runs up to `max_concurrent` transcriptions and streams on one copy of the weights
+([c-api.md](c-api.md#concurrency)). Audio transcribed per second by all of them together, and the
+memory footprint, which leaves out the weights read from the mapped file (they are there once,
+whatever the number); an 11 s clip over and over, streams fed as fast as they take it:
+
+| | 1 | 4 at once |
+|---|---|---|
+| Qwen3-ASR 0.6B, CPU, offline | 15.4x, 0.19 GB | 23.9x, 0.57 GB |
+| Qwen3-ASR 0.6B, CPU, stream | 5.7x, 0.19 GB | 9.2x, 0.55 GB |
+| Qwen3-ASR 0.6B, GPU, offline | 24.1x, 0.77 GB | 32.5x, 0.83 GB |
+| Qwen3-ASR 0.6B, GPU, stream | 11.8x, 0.79 GB | 15.9x, 0.88 GB |
+| Qwen3-ASR 1.7B, CPU, offline | 7.7x, 0.31 GB | 9.9x, 0.94 GB |
+| Qwen3-ASR 1.7B, GPU, offline | 14.3x, 1.33 GB | 16.8x, 1.40 GB |
+| Cohere Nano, CPU, offline | 50.3x, 0.14 GB | 88.2x, 0.50 GB |
+| Cohere Nano, GPU, offline | 80.8x, 0.17 GB | 102x, 0.43 GB |
+| Cohere Nano, GPU, stream | 25.3x, 0.19 GB | 29.5x, 0.50 GB |
+| Cohere 2B, GPU, offline | 26.8x, 0.21 GB | 32.0x, 0.57 GB |
+
+One call leaves part of the machine idle: on the CPU it keeps about 3 of the 8 cores busy (6 threads
+are 1.5x as fast as one), on the GPU it has the GPU wait for the CPU 13-18% of the time, and the
+small kernels of a decoding step do not fill it. Several calls fill these gaps, but each takes
+longer than alone. Four processes do as much on the CPU and, for Cohere Nano, more on the GPU (121x),
+with more memory: Qwen3-ASR 0.6B takes 0.8 GB on the CPU and 3.1 GB on the GPU then. All of this is on the Mac; on Vulkan
+several at once have not been measured.
 
 ## Model Formats
 

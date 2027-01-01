@@ -73,7 +73,13 @@ class FindParams(ctypes.Structure):
 
 
 class ModelParams(ctypes.Structure):
-    _fields_ = [("struct_size", c_uint32), ("device", c_char_p), ("enc_window_sec", c_float), ("mmproj", c_char_p)]
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("device", c_char_p),
+        ("enc_window_sec", c_float),
+        ("mmproj", c_char_p),
+        ("max_concurrent", c_int),
+    ]
 
 
 class Stats(ctypes.Structure):

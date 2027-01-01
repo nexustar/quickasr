@@ -31,6 +31,9 @@ int qa_warm_run(qa_warm_t *w, void *(*worker)(void *), void *arg);
  * -1 when "gpu" finds none, -2 when no GPU has that name. */
 int qwen_ggml_decoder_init(qwen_ctx_t *ctx);
 void qwen_ggml_decoder_free(qwen_ctx_t *ctx);
+/* The ggml_dec of a ctx that shares the weights of another's: its own backend, KV cache
+ * and scheduler. NULL if out of (GPU) memory. */
+void *qa_ggml_share(const void *ggml_dec, const qwen_config_t *cfg);
 
 /* A GPU computation failed (out of memory, say): report it once and set
  * ctx->gpu_failed. Every later GPU call then fails at once, and the

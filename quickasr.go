@@ -25,8 +25,8 @@
 //		// u.Commit: final text to append; u.Tail: provisional, replaces the last one
 //	}
 //
-// One transcription or stream runs at a time per process; another fails with
-// ErrBusy.
+// A model runs ModelOptions.MaxConcurrent transcriptions and streams at a time (default
+// 1); another fails with ErrBusy.
 //
 // The types are those of the engine package (directory src, with the C code
 // cgo compiles), where their methods are documented.

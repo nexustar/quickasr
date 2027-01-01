@@ -16,6 +16,8 @@ int cohere_is_model_dir(const char *model_dir);
 /* Load from an opened multi_safetensors_t* (owned by the qwen ctx). NULL on error. */
 void *cohere_load(const char *model_dir, void *safetensors);
 void cohere_free(void *co);
+/* As qa_ctx_share(): the same weights, a state of its own. NULL if out of (GPU) memory. */
+void *cohere_share(const void *co);
 
 /* Have the --device GPU compile the shaders this model uses, with only two layers of
  * it loaded; the driver caches them for later runs. -1 on error. */

@@ -315,6 +315,10 @@ type ModelOptions struct {
 	EncWindow time.Duration
 	// GGUF models: the mmproj file, when it is not the one beside the model.
 	MMProj string
+	// Transcriptions and streams that may run on the model at the same time, 1..64
+	// (default 1); another fails with ErrBusy. Each beyond the first takes some memory of
+	// its own; they share the weights.
+	MaxConcurrent int
 }
 
 // Model is a loaded model. Its methods may be called from several goroutines.
@@ -351,6 +355,9 @@ func LoadModel(path string, opts *ModelOptions) (*Model, error) {
 	if o.EncWindow != 0 {
 		p.enc_window_sec = C.float(o.EncWindow.Seconds())
 	}
+	if o.MaxConcurrent != 0 {
+		p.max_concurrent = C.int(o.MaxConcurrent)
+	}
 	var m *C.quickasr_model
 	if err := call(func() C.int { return C.quickasr_model_load(cpath, &p, &m) }); err != nil {
 		return nil, err
@@ -366,7 +373,7 @@ func LoadModel(path string, opts *ModelOptions) (*Model, error) {
 	return model, nil
 }
 
-// stop sets the flags of the model's transcriptions, and ends its stream.
+// stop sets the flags of the model's transcriptions, and ends its streams.
 func (m *Model) stop(closing bool) {
 	m.callsMu.Lock()
 	m.closing = m.closing || closing
@@ -412,7 +419,7 @@ func (m *Model) Device() string { return m.device }
 // Languages: codes of the languages the Language options accept ("zh", "en", ...); LanguageName names one.
 func (m *Model) Languages() []string { return append([]string(nil), m.languages...) }
 
-// Cancel stops the transcriptions and the stream running on the model.
+// Cancel stops the transcriptions and streams running on the model.
 func (m *Model) Cancel() { m.stop(false) }
 
 // Stats of the model's last transcription or stream.

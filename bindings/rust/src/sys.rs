@@ -46,6 +46,7 @@ pub struct quickasr_model_params {
     pub device: *const c_char,
     pub enc_window_sec: f32,
     pub mmproj: *const c_char,
+    pub max_concurrent: c_int,
 }
 
 #[repr(C)]

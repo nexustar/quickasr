@@ -40,7 +40,8 @@ std::thread::scope(|s| {
 })?;
 ```
 
-One transcription or stream runs at a time per process; another fails with `Status::Busy`.
+A model runs one transcription or stream at a time; another fails with `Status::Busy`. With
+`ModelOptions { max_concurrent: n, .. }` it runs up to `n`, on one copy of the weights.
 
 ## Building
 

@@ -265,11 +265,19 @@ void qwen_w_row(float *dst, const qwen_w_t *w, int row);
  * ======================================================================== */
 
 /* Set number of threads for parallel operations (default: 1).
- * Creates a persistent thread pool. Call before inference. */
+ * Creates a persistent thread pool, which all inferences share. Not while one runs. */
 void qwen_set_threads(int n);
 
 /* Threads of the pool (as set by qwen_set_threads) */
 int qwen_get_threads(void);
+
+/* The buffers the kernels keep between calls. Each inference running at the same time
+ * needs its own: qa_scratch_use() sets those of the calling thread (NULL: the thread's
+ * own, never freed), qwen_transcribe_*() do it for their ctx. */
+typedef struct qa_scratch qa_scratch_t;
+qa_scratch_t *qa_scratch_new(void);
+void qa_scratch_free(qa_scratch_t *s);
+void qa_scratch_use(qa_scratch_t *s);
 
 /* Default thread count: CPU cores (performance cores on Apple Silicon) */
 int qwen_get_num_cpus(void);

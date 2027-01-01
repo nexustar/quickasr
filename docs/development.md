@@ -279,6 +279,24 @@ checks the resampler (`src/quickasr_resample.c`): response, aliasing, and the sa
 however the input is cut. `make tests/silu_test && tests/silu_test` checks that SiLU
 stays finite far below zero.
 
+### Several at once
+
+- A model has `max_concurrent` slots, each a `qwen_ctx_t` (`slot_acquire()` in `quickasr_api.c`).
+  The first is the loaded one and owns the weights. The others come from `qa_ctx_share()`
+  when first needed: they point at the same weights and have their own buffers, KV cache and,
+  on the GPU, ggml backend and scheduler.
+- What a call changes belongs in its ctx, never in a file static. In the structs that are
+  copied for sharing (Cohere, the ggml decoders) the fields from `shares` on are each ctx's
+  own, those before it are shared and only read after loading.
+- The kernels' buffers are a `qa_scratch_t` per ctx; the entry points set it for their
+  thread with `qa_scratch_use()`.
+- All inferences use one thread pool with a queue of jobs. The caller works on its own job
+  only, so it never waits for another inference. A job has the same parts whatever else
+  runs, which keeps the results the same.
+- `tests/sdk_test <dir> <wav> <device> --concurrent n` compares the texts of n calls at once with
+  those of each alone, and checks the limit, cancelling, and loading a second model meanwhile;
+  the SDK check runs it with 3.
+
 ## Stream loop internals
 
 What each mechanism of the Qwen stream loop (`stream_impl` in `qwen_asr.c`) does, and

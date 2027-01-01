@@ -10,6 +10,7 @@
 
 #ifdef USE_GGML
 
+#include "cohere_asr.h"
 #include "cohere_asr_impl.h"
 #include "qwen_asr.h"
 #include "quickasr_kernels.h"
@@ -42,11 +43,7 @@ typedef struct {
 } gdec_layer_t;
 
 typedef struct {
-    ggml_backend_t dev, cpu;
-    ggml_backend_sched_t sched;
-    struct ggml_context *probe_ctx;
-    struct ggml_cgraph *probe;
-
+    /* the weights */
     qa_ggml_files_t *files;
     struct ggml_context *wctx;
     ggml_backend_buffer_t wbuf;
@@ -55,6 +52,13 @@ typedef struct {
     genc_layer_t L[CO_MAX_ENC_LAYERS];
     struct ggml_tensor *emb, *bridge, *dec_norm;
     gdec_layer_t DL[CO_MAX_DEC_LAYERS];
+
+    /* ---- From here on a gco_t's own: co_gpu_share() copies what is above ---- */
+    int shares;                   /* made by co_gpu_share(): the above is another's */
+    ggml_backend_t dev, cpu;
+    ggml_backend_sched_t sched;
+    struct ggml_context *probe_ctx;
+    struct ggml_cgraph *probe;
 
     /* state: self-attention cache [kvd, CO_MAX_LEN], cross K/V [cd, G_S_MAX] per layer */
     struct ggml_context *sctx;
@@ -193,13 +197,27 @@ void co_gpu_free(co_model_t *m) {
     gco_t *g = (gco_t *)m->gpu;
     if (!g) return;
     g_state_free(g);
-    if (g->wbuf) ggml_backend_buffer_free(g->wbuf);
-    if (g->wctx) ggml_free(g->wctx);
-    qa_ggml_files_free(g->files);
+    if (!g->shares) {
+        if (g->wbuf) ggml_backend_buffer_free(g->wbuf);
+        if (g->wctx) ggml_free(g->wctx);
+        qa_ggml_files_free(g->files);
+    }
     if (g->cpu) ggml_backend_free(g->cpu);
     if (g->dev) ggml_backend_free(g->dev);
     free(g);
     m->gpu = NULL;
+}
+
+int co_gpu_share(co_model_t *m, const co_model_t *of) {
+    const gco_t *g0 = (const gco_t *)of->gpu;
+    gco_t *g = (gco_t *)calloc(1, sizeof(*g));
+    if (!g) return -1;
+    memcpy(g, g0, offsetof(gco_t, shares));
+    g->shares = 1;
+    m->gpu = g;                   /* cohere_free() frees it, whole or not */
+    if (g_backends_new(g, ggml_backend_get_device(g0->dev)) == 0 && g_state_new(g, m) == 0) return 0;
+    qa_log("ggml: no GPU memory for another transcription\n");
+    return -1;
 }
 
 int co_gpu_init(co_model_t *m, void *safetensors) {
@@ -369,6 +387,7 @@ static struct ggml_tensor *pointwise(struct ggml_context *c, struct ggml_tensor 
 static double g_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1e3 + tv.tv_usec / 1e3; }
 static double g_t_build, g_t_alloc, g_t_comp, g_t_get; static int g_n_enc;
 static double d_t_build, d_t_alloc, d_t_set, d_t_comp, d_t_get; static int d_n;
+static int g_prof = -1;   /* QUICKASR_COHERE_PROF=1, for one transcription at a time */
 static void g_print(void) {
     qa_log("  gpu encoder: %d calls, build %.0f ms, alloc %.0f ms, compute %.0f ms, read %.0f ms\n", g_n_enc,
            g_t_build, g_t_alloc, g_t_comp, g_t_get);
@@ -378,8 +397,7 @@ static void g_print(void) {
 
 int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
     gco_t *g = (gco_t *)m->gpu;
-    static int prof = -1;
-    if (prof < 0) { const char *e = getenv("QUICKASR_COHERE_PROF"); prof = e && e[0] == '1'; if (prof) atexit(g_print); }
+    if (g_prof < 0) { const char *e = getenv("QUICKASR_COHERE_PROF"); g_prof = e && e[0] == '1'; if (g_prof) atexit(g_print); }
     if (m->gpu_failed) return -1;
     double tb = g_ms();
     int D = m->D, H = m->n_heads, hd = m->hd, K = m->ksize, pad = (K - 1) / 2;
@@ -490,7 +508,7 @@ int co_gpu_encode(co_model_t *m, const float *mel, int T, float **hid) {
         }
     }
     ggml_free(c);
-    if (prof) { double te = g_ms(); g_t_build += ta - tb; g_t_alloc += tc - ta; g_t_comp += td - tc; g_t_get += te - td; g_n_enc++; }
+    if (g_prof > 0) { double te = g_ms(); g_t_build += ta - tb; g_t_alloc += tc - ta; g_t_comp += td - tc; g_t_get += te - td; g_n_enc++; }
     g->S = S;
     m->S = S;
     return S;
@@ -583,7 +601,7 @@ int co_gpu_decode(co_model_t *m, const int *toks, int n, int pos0, int *best) {
     g_report(g, gf, "decoder");
     ggml_backend_tensor_get(am, best, 0, (size_t)n * sizeof(int32_t));
     double te = g_ms();
-    d_t_build += ta - tb; d_t_alloc += ts - ta; d_t_set += tc - ts; d_t_comp += td - tc; d_t_get += te - td; d_n++;
+    if (g_prof > 0) { d_t_build += ta - tb; d_t_alloc += ts - ta; d_t_set += tc - ts; d_t_comp += td - tc; d_t_get += te - td; d_n++; }
     g->logits = lg;
     ggml_free(c);
     return 0;
@@ -607,42 +625,24 @@ typedef struct {
 
 static void *g_warm_worker(void *arg) {
     g_warm_t *w = (g_warm_t *)arg;
-    const gco_t *g0 = (const gco_t *)w->m->gpu;
-    co_model_t *m = (co_model_t *)malloc(sizeof(*m));
-    gco_t *g = (gco_t *)malloc(sizeof(*g));
+    co_model_t *m = (co_model_t *)cohere_share(w->m);
     float *mel = (float *)calloc((size_t)G_WARM_SUBSAMPLE * 8 * CO_MEL, sizeof(float)), *hid;
-    int toks[64] = {0}, best[64], ok = m && g && mel;
-    if (ok) {
-        *m = *w->m;
-        *g = *g0;                 /* the weights; the rest is this thread's own */
-        m->gpu = g;
-        g->dev = g->cpu = NULL;
-        g->sched = NULL;
-        g->probe_ctx = g->sctx = NULL;
-        g->sbuf = NULL;
-        g->meta = NULL;
-        g->mask = NULL;
-        g->mask_cap = 0;
-        ok = g_backends_new(g, ggml_backend_get_device(g0->dev)) == 0 && g_state_new(g, m) == 0;
-        for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; ) {
-            const g_shape_t *s = &w->shapes[k];
-            if (s->n > 0) {
-                g->S = s->S;
-                ok = co_gpu_decode(m, toks, s->n, s->len - s->n, best) == 0;
-                continue;
-            }
-            g->no_subsample = s->S > G_WARM_SUBSAMPLE;
-            ok = co_gpu_encode(m, mel, s->S * 8, NULL) > 0 && co_gpu_encode(m, mel, s->S * 8, &hid) > 0;
-            if (ok) free(hid);
+    int toks[64] = {0}, best[64], ok = m && mel;
+    for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; ) {
+        gco_t *g = (gco_t *)m->gpu;
+        const g_shape_t *s = &w->shapes[k];
+        if (s->n > 0) {
+            g->S = s->S;
+            ok = co_gpu_decode(m, toks, s->n, s->len - s->n, best) == 0;
+            continue;
         }
-        g_state_free(g);
-        if (g->cpu) ggml_backend_free(g->cpu);
-        if (g->dev) ggml_backend_free(g->dev);
+        g->no_subsample = s->S > G_WARM_SUBSAMPLE;
+        ok = co_gpu_encode(m, mel, s->S * 8, NULL) > 0 && co_gpu_encode(m, mel, s->S * 8, &hid) > 0;
+        if (ok) free(hid);
     }
     if (!ok) __atomic_store_n(&w->run.failed, 1, __ATOMIC_RELAXED);
     free(mel);
-    free(g);
-    free(m);
+    cohere_free(m);
     return NULL;
 }
 

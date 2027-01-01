@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -254,6 +255,53 @@ func TestSampleRate(t *testing.T) {
 	}
 	if _, err := m.Transcribe(ctx, x, &TranscribeOptions{SampleRate: 100}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("SampleRate 100: %v", err)
+	}
+}
+
+func TestMaxConcurrent(t *testing.T) {
+	one, x := loadTestModel(t)
+	ctx := context.Background()
+	want, err := one.Transcribe(ctx, x, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := LoadModel(os.Getenv("QUICKASR_TEST_MODEL"), &ModelOptions{Device: one.Device(), MaxConcurrent: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s, err := m.StartStream(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if text, err := m.Transcribe(ctx, x, nil); err != nil || text != want {
+				t.Errorf("beside others: %q, %v; alone: %q", text, err, want)
+			}
+		}()
+	}
+	s.Push(x)
+	s.Finish()
+	for _, err := range s.Updates(ctx) {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	wg.Wait()
+	s.Close()
+	for i := 0; i < 3; i++ {
+		s, err := m.StartStream(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+	}
+	if _, err := m.StartStream(nil); !errors.Is(err, ErrBusy) {
+		t.Errorf("a fourth stream: %v", err)
 	}
 }
 

@@ -11,9 +11,11 @@
  * quickasr_read_wav / quickasr_decode_wav convert WAV files.
  *
  * Threads
- *   One inference (an offline transcription or a stream, of any model)
- *   runs at a time per process; a call that would start a second one,
- *   or load a model meanwhile, fails with QUICKASR_ERR_BUSY. The functions of one stream may be
+ *   A model runs up to max_concurrent transcriptions and streams (of
+ *   quickasr_model_params; default 1) at the same time, on one copy of its
+ *   weights; a call beyond that fails with QUICKASR_ERR_BUSY. Models do
+ *   not limit each other. All of them share the CPU threads
+ *   (quickasr_set_threads). The functions of one stream may be
  *   called from different threads (push from an audio thread, next from
  *   a reader thread), all but quickasr_stream_free.
  *
@@ -67,7 +69,7 @@ typedef enum {
     QUICKASR_ERR_UNSUPPORTED = -2,   /* not supported by this model or build (language, prompt, device),
                                         or the CPU lacks instructions the build needs */
     QUICKASR_ERR_LOAD = -3,          /* the model could not be loaded */
-    QUICKASR_ERR_BUSY = -4,          /* another inference is running in this process */
+    QUICKASR_ERR_BUSY = -4,          /* the model runs max_concurrent calls already; set_threads: something runs */
     QUICKASR_ERR_STATE = -5,         /* not in this state (audio pushed after finish, ...) */
     QUICKASR_ERR_NOMEM = -6,
     QUICKASR_ERR_FAILED = -7,        /* inference failed */
@@ -108,7 +110,7 @@ typedef void (*quickasr_log_fn)(const char *line, void *userdata);
 QUICKASR_API void quickasr_set_log_callback(quickasr_log_fn fn, void *userdata);
 
 /* Threads used for inference, for the whole process; 0 = one per
- * performance core (default). Not while an inference runs (BUSY). */
+ * performance core (default). Not while an inference runs or a model loads (BUSY). */
 QUICKASR_API int quickasr_set_threads(int n_threads);
 
 /* Devices a model can load on, as a JSON array of
@@ -172,6 +174,10 @@ typedef struct {
     float enc_window_sec;    /* Qwen encoder attention window, 1..8 s (default 8) */
     const char *mmproj;      /* GGUF models: the mmproj file; NULL = $QUICKASR_MMPROJ,
                                 else the one beside the model */
+    int max_concurrent;      /* transcriptions and streams that may run on the model at the
+                                same time, 1..64 (default 1). Each beyond the first takes
+                                memory of its own when first needed, kept until the model is
+                                freed: a fraction of the weights', which they share */
 } quickasr_model_params;
 
 QUICKASR_API void quickasr_model_params_init(quickasr_model_params *p, size_t struct_size);
@@ -182,11 +188,11 @@ QUICKASR_API void quickasr_model_params_init(quickasr_model_params *p, size_t st
 QUICKASR_API int quickasr_model_load(const char *model_dir, const quickasr_model_params *params,
                                      quickasr_model **out_model);
 
-/* Free a model. Its stream, if one is still running, is cancelled first;
- * the stream handle itself must still be freed. */
+/* Free a model. Its streams still running are cancelled first; the stream
+ * handles themselves must still be freed. No quickasr_transcribe may run on it. */
 QUICKASR_API void quickasr_model_free(quickasr_model *model);
 
-/* Stop what runs on the model, from another thread: quickasr_transcribe
+/* Stop all that runs on the model, from another thread: quickasr_transcribe
  * then returns QUICKASR_ERR_CANCELLED, a stream ends as with
  * quickasr_stream_cancel. Takes effect after the step in progress. Nothing
  * happens if nothing runs: to stop a call that may not have started yet, use
@@ -219,7 +225,7 @@ typedef struct {
     int text_tokens;
 } quickasr_stats;
 
-/* Stats of the model's last transcription or stream. */
+/* Stats of the model's transcription or stream that ended last. */
 QUICKASR_API int quickasr_model_stats(const quickasr_model *model, quickasr_stats *out_stats);
 
 /* ========================================================================

@@ -56,6 +56,8 @@ the code wins.
   the inference code.
 - Kernels: dispatch in `quickasr_kernels_impl.h`; keep generic/NEON/AVX equivalent, check
   the other paths when optimizing one; no complexity for tiny wins.
+- Several inferences run at once on one model (`qa_ctx_share()`): what a call changes goes into its
+  ctx, not into file statics (docs/development.md "Several at once").
 - Library messages go through `qa_log()`, not `fprintf(stderr, ...)` (`cli/` aside).
 - Paths and strings are UTF-8, on Windows too: open files and read settings through `quickasr_fs.h`
   (`qa_fopen`, `qa_getenv`, ...).

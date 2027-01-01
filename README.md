@@ -203,8 +203,8 @@ In all of them:
   packages have the GPU path; Go and Rust build the CPU one from source. For the GPU, Rust has the
   `gpu` feature, or links the library of a [release](https://github.com/nexustar/quickasr/releases)
   (`QUICKASR_DIR`); Go links an installed library (`-tags quickasr_system`).
-- **One at a time**: one transcription or stream runs at a time per process, and no model
-  loads meanwhile.
+- **Concurrency**: a model runs one transcription or stream at a time, or up to
+  `maxConcurrent` of them on one copy of the weights ([docs/c-api.md](docs/c-api.md#concurrency)).
 
 C: [docs/c-api.md](docs/c-api.md). Rust, what building needs: [bindings/rust](bindings/rust/README.md).
 

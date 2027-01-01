@@ -31,8 +31,9 @@ with model.stream() as stream, sounddevice.InputStream(
 ```
 
 `push()` never waits, and may be called from another thread than the one that reads;
-`finish()` ends the input. One transcription or stream runs at a time per process
-(another raises `BusyError`). A `CancelToken`, or Ctrl-C, stops a transcription or a
+`finish()` ends the input. A model runs one transcription or stream at a time (another
+raises `BusyError`), or as many as `Model(..., max_concurrent=n)` says, from different
+threads and on one copy of the weights. A `CancelToken`, or Ctrl-C, stops a transcription or a
 download. Failures raise `quickasr.Error`, with the C API's status in `code`. With asyncio,
 use `asyncio.to_thread(model.transcribe, ...)`.
 

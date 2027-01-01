@@ -311,11 +311,36 @@ test('model', needModel, async (t) => {
     await rejectsWith(s.next(0.5), 'QUICKASR_TIMEOUT');
     await rejectsWith(model.transcribe(audio), 'QUICKASR_ERR_BUSY');
     assert.throws(() => model.stream(), (e) => e.code === 'QUICKASR_ERR_BUSY');
-    await rejectsWith(q.Model.load(MODEL), 'QUICKASR_ERR_BUSY');
     s.finish();
     while ((await s.next()) !== null) {}
     s.close();
     assert.match(await model.transcribe(audio.subarray(0, 32000)), /\S/);
+  });
+
+  await t.test('maxConcurrent', async () => {
+    await rejectsWith(q.Model.load(MODEL, { maxConcurrent: 0 }), 'QUICKASR_ERR_INVALID');
+    const held = model.stream();                       // a stream on another model
+    const m = await q.Model.load(MODEL, { maxConcurrent: 5 });
+    const want = await model.transcribe(audio).catch((e) => e.code);
+    assert.strictEqual(want, 'QUICKASR_ERR_BUSY');     // this one takes 1
+    held.close();
+    const one = await m.transcribe(audio);
+    assert.deepStrictEqual(await Promise.all([1, 2, 3].map(() => m.transcribe(audio))), [one, one, one]);
+    // As many streams waiting as libuv has threads, and a file to read before they get audio
+    const streams = [1, 2, 3, 4, 5].map(() => m.stream());
+    assert.throws(() => m.stream(), (e) => e.code === 'QUICKASR_ERR_BUSY');
+    const texts = Promise.all(streams.map(async (s) => {
+      for await (const u of s) assert.ok(u);
+      return s.text;
+    }));
+    await new Promise((r) => setTimeout(r, 50));
+    await require('node:fs').promises.readFile(__filename);
+    for (const s of streams) {
+      s.push(audio);
+      s.finish();
+    }
+    for (const text of await texts) assert.match(text, /ask not what your country can do for you/i);
+    m.close();
   });
 
   await t.test('cancel a transcription', async () => {

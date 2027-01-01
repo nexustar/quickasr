@@ -33,8 +33,7 @@ fn library() {
     assert_eq!(Model::load("no/such/dir", &ModelOptions::default()).err().unwrap().status, Status::Invalid);
 }
 
-// Other tests may log meanwhile: look only for the lines of this one's failures (not of
-// Model::load, which would make with_model's calls Busy).
+// Other tests may log meanwhile: look only for the lines of this one's failures.
 #[test]
 fn log_callback() {
     use std::sync::{Arc, Mutex};
@@ -115,7 +114,7 @@ fn model() -> Option<(Model, Vec<f32>)> {
     Some((model, quickasr::read_wav(jfk()).unwrap()))
 }
 
-// One test with a model: the library runs one inference at a time.
+// One test with a model: it runs one call at a time.
 #[test]
 fn with_model() {
     let Some((m, x)) = model() else {
@@ -192,6 +191,20 @@ fn with_model() {
     assert_eq!(s.text(), None);
     assert_eq!(s.push(&x).unwrap_err().status, Status::State);
     drop(s);
+
+    // several at once, on a model loaded for it
+    let options = ModelOptions { max_concurrent: 3, device: Some(m.device()), ..Default::default() };
+    let three = Model::load(std::env::var("QUICKASR_TEST_MODEL").unwrap(), &options).unwrap();
+    let want = m.transcribe(&x, &TranscribeOptions::default()).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| assert_eq!(three.transcribe(&x, &TranscribeOptions::default()).unwrap(), want));
+        }
+    });
+    let streams: Vec<_> = (0..3).map(|_| three.stream(&StreamOptions::default()).unwrap()).collect();
+    assert!(three.stream(&StreamOptions::default()).err().unwrap().status == Status::Busy);
+    drop(streams);
+    drop(three);
 
     // cancel a transcription from another thread
     let long: Vec<f32> = x.iter().copied().cycle().take(x.len() * 12).collect();

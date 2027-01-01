@@ -132,6 +132,33 @@ its rate in `sample_rate` of `quickasr_transcribe_params` or `quickasr_stream_pa
 (4000..384000), and is then resampled; the library cannot tell a wrong rate, only the text
 suffers. `quickasr_read_wav` and `quickasr_decode_wav` already return 16 kHz.
 
+## Concurrency
+
+A model runs one transcription or stream at a time, and a second one fails with
+`QUICKASR_ERR_BUSY`. To run several, on one copy of the weights, say how many when loading:
+
+```c
+quickasr_model_params mp;
+quickasr_model_params_init(&mp, sizeof mp);
+mp.max_concurrent = 4;                                 /* 1..64, default 1 */
+quickasr_model_load(path, &mp, &model);
+```
+
+Then up to four threads may be in `quickasr_transcribe`, or four streams be open, or a mix. One
+more is `QUICKASR_ERR_BUSY`: nothing is queued. Each has its own language, prompt and cancel, and
+gives the text it would give alone. In the bindings: `maxConcurrent` (Node), `max_concurrent`
+(Python, Rust), `MaxConcurrent` (Go).
+
+- They share the CPU threads (`quickasr_set_threads`) and the GPU, so each gets slower
+  as more run; what several gain in all is in [performance.md](performance.md#several-at-once). A live
+  stream falls behind once the sum of the *busy* shares there nears 100%.
+- Each beyond the first has buffers and a KV cache of its own, made when that many first
+  run and kept until the model is freed. If the memory for it is not there, the call
+  fails with `QUICKASR_ERR_NOMEM` and the others go on.
+- Different models run beside each other, and a model can load meanwhile.
+- `quickasr_model_cancel` stops all of them, `quickasr_model_stats` is about the one that
+  ended last.
+
 ## Cancelling
 
 `quickasr_transcribe_params.cancel` points to an `int` of the caller's that stops this one
@@ -186,8 +213,8 @@ that lacks them, loading a model, finding one and the other calls that need no m
 
 If a GPU computation fails (out of GPU memory, usually), the call fails with
 `QUICKASR_ERR_FAILED`, and so does every later call on that model, at once: its GPU
-state cannot be trusted. Free the model and load it again, or load it on the CPU. The
-process goes on; other models are not affected. `QUICKASR_GPU_FAIL_AT=n` (debug) makes
+state cannot be trusted. What else runs on the model at that moment goes on. Free the
+model and load it again, or load it on the CPU. The process goes on; other models are not affected. `QUICKASR_GPU_FAIL_AT=n` (debug) makes
 the n-th GPU computation of the process fail, to test this path.
 
 ## Exiting
@@ -197,12 +224,10 @@ needs to be freed first.
 
 ## Rules
 
-- **One inference at a time per process.** The runtime's thread pool and scratch
-  buffers are process-wide, so a transcription or stream started while another runs
-  (on any model) fails with `QUICKASR_ERR_BUSY`, and so does loading a model. A stream
-  holds the process until `quickasr_stream_next` returns `QUICKASR_END` or
-  `QUICKASR_ERR_FAILED`, or until it is freed. `finish` and `cancel` only ask it to end:
-  the next one can start after that, not right after them.
+- **A stream keeps its place** among the model's `max_concurrent` calls until
+  `quickasr_stream_next` returns `QUICKASR_END` or `QUICKASR_ERR_FAILED`, or until it is
+  freed. `finish` and `cancel` only ask it to end: the next one can start after that, not
+  right after them.
 - **Threads.** All functions on one stream may be called from different threads,
   except `quickasr_stream_free`; `next` has one reader at a time.
   `quickasr_transcribe` blocks; bindings call it off their main thread.

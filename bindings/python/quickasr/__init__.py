@@ -11,8 +11,8 @@
             print(update.commit, update.tail)
 
 Audio is mono, 16 kHz unless sample_rate says otherwise. Times are in seconds; an option left at None has the library's
-default. Calls that wait release the GIL, and Ctrl-C stops them. One transcription or
-stream runs at a time per process; another raises BusyError.
+default. Calls that wait release the GIL, and Ctrl-C stops them. A model runs max_concurrent
+transcriptions and streams at a time (default 1); another raises BusyError.
 """
 
 from __future__ import annotations
@@ -412,6 +412,9 @@ class Model(_Handle):
     device: "cpu", "gpu" (falls back to the CPU without one) or a name from devices();
     default: the GPU on Apple silicon, else the CPU. enc_window: Qwen encoder attention window, 1..8 s (default 8).
     mmproj: for a GGUF model, the mmproj file when it is not the one beside it.
+    max_concurrent: transcriptions and streams that may run on it at the same time, from
+        different threads, 1..64 (default 1); another raises BusyError. Each beyond the first
+        takes some memory of its own; they share the weights.
     """
 
     _what = "model"
@@ -423,6 +426,7 @@ class Model(_Handle):
         device: Optional[str] = None,
         enc_window: Optional[float] = None,
         mmproj: Optional[_Path] = None,
+        max_concurrent: Optional[int] = None,
     ) -> None:
         p = c_void_p()
         o = params(
@@ -430,6 +434,7 @@ class Model(_Handle):
             device=device,
             enc_window_sec=enc_window,
             mmproj=None if mmproj is None else os.fsencode(mmproj),
+            max_concurrent=max_concurrent,
         )
         check(lib.quickasr_model_load(os.fsencode(path), byref(o), byref(p)))
         super().__init__(p)

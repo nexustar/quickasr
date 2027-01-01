@@ -188,6 +188,8 @@ typedef void (*qa_cue_cb)(double start, double end, const char *text, void *user
  * ======================================================================== */
 
 typedef struct {
+    int shares;                /* made by qa_ctx_share(): the weights, files and tokenizer are another's */
+    qa_scratch_t *scratch;     /* the kernels' buffers */
     qwen_config_t config;
     void *cohere;              /* Cohere Transcribe model (cohere_asr.c), else NULL */
     qwen_encoder_t encoder;
@@ -217,6 +219,15 @@ typedef struct {
     float *pref_attn_out, *pref_proj_out, *pref_ffn_out;
     float *pref_gate, *pref_gate_up;
     int pref_seq_cap;
+
+    /* Row buffers of qwen_decoder_forward_batch */
+    float *bat_x, *bat_x_norm, *bat_q, *bat_k, *bat_v;
+    float *bat_attn_out, *bat_proj_out, *bat_gate, *bat_ffn_out;
+    int bat_cap;                              /* rows */
+
+    /* The decoder step qwen_decoder_next_excluding refers to */
+    const float *last_x;                      /* CPU: its final hidden state */
+    int last_row;                             /* GPU: its row of the last logits */
 
     /* Cached RoPE tables for decoder positions */
     float *rope_cache_cos, *rope_cache_sin;   /* [pos, head_dim] */
@@ -308,6 +319,10 @@ int qa_enc_f32(void);
 /* __metadata__ value of the int8 safetensors models of earlier releases, still read */
 #define QWEN_Q8_FORMAT "q8-1"
 
+/* A ctx on the weights of another (one from qa_load()), with a state of its own: the two can
+ * run at the same time. To be freed before that one. NULL if out of (GPU) memory. */
+qwen_ctx_t *qa_ctx_share(const qwen_ctx_t *ctx);
+
 /* Free all resources */
 void qwen_free(qwen_ctx_t *ctx);
 
@@ -398,7 +413,7 @@ int qwen_decoder_prefill_row_probs(qwen_ctx_t *ctx, int row, const int *ids, int
  * the weights; pred[i] is the token the step for embeds[i] returns. */
 int qwen_decoder_forward_batch(qwen_ctx_t *ctx, const float *embeds, int n, int *pred);
 /* Make qwen_decoder_next_excluding refer to row i of the last batch. */
-void qwen_decoder_select_batch_row(int i);
+void qwen_decoder_select_batch_row(qwen_ctx_t *ctx, int i);
 
 /* Global verbose flag */
 extern int qwen_verbose;

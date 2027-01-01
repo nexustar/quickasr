@@ -35,11 +35,7 @@ typedef struct {
 } gdec_layer_t;
 
 typedef struct {
-    ggml_backend_t dev, cpu;
-    ggml_backend_sched_t sched;
-    struct ggml_context *probe_ctx;
-    struct ggml_cgraph *probe;      /* empty graph, see compute() */
-
+    /* The weights */
     qa_ggml_files_t *files;
     struct ggml_context *wctx;
     ggml_backend_buffer_t wbuf;
@@ -47,6 +43,23 @@ typedef struct {
     /* decoder layer weights: f16, or Q8_0 for an int8 model */
     struct ggml_tensor *norm;
     gdec_layer_t layers[QWEN_MAX_DEC_LAYERS];
+
+    /* Encoder, on the same device unless QWEN_GPU_ENC=0 */
+    struct ggml_context *ectx;
+    ggml_backend_buffer_t ebuf;
+    struct ggml_tensor *c1w, *c1b, *c2w, *c2b, *c3w, *c3b, *conv_out;
+    struct ggml_tensor *ln_post_w, *ln_post_b, *p1w, *p1b, *p2w, *p2b;
+    struct {
+        struct ggml_tensor *wq, *bq, *wk, *bk, *wv, *bv, *wo, *bo;
+        struct ggml_tensor *ln1_w, *ln1_b, *fc1, *b1, *fc2, *b2, *ln2_w, *ln2_b;
+    } enc[QWEN_MAX_ENC_LAYERS];
+
+    /* ---- From here on a gdec_t's own: qa_ggml_share() copies what is above ---- */
+    int shares;                     /* made by qa_ggml_share(): the above is another's */
+    ggml_backend_t dev, cpu;
+    ggml_backend_sched_t sched;
+    struct ggml_context *probe_ctx;
+    struct ggml_cgraph *probe;      /* empty graph, see compute() */
 
     struct ggml_context *kvctx;
     ggml_backend_buffer_t kvbuf;
@@ -59,16 +72,6 @@ typedef struct {
     size_t mask_cap;
     float *logits;                  /* [rows][vocab] */
     size_t logits_cap;
-
-    /* Encoder, on the same device unless QWEN_GPU_ENC=0 */
-    struct ggml_context *ectx;
-    ggml_backend_buffer_t ebuf;
-    struct ggml_tensor *c1w, *c1b, *c2w, *c2b, *c3w, *c3b, *conv_out;
-    struct ggml_tensor *ln_post_w, *ln_post_b, *p1w, *p1b, *p2w, *p2b;
-    struct {
-        struct ggml_tensor *wq, *bq, *wk, *bk, *wv, *bv, *wo, *bo;
-        struct ggml_tensor *ln1_w, *ln1_b, *fc1, *b1, *fc2, *b2, *ln2_w, *ln2_b;
-    } enc[QWEN_MAX_ENC_LAYERS];
     int no_stem;                    /* warmup: encoder graphs without the convolutions */
 } gdec_t;
 
@@ -532,7 +535,7 @@ int qa_ggml_fail_test(void) {
         const char *e = getenv("QUICKASR_GPU_FAIL_AT");
         at = e ? atoi(e) : 0;
     }
-    return at > 0 && ++count == at;
+    return at > 0 && __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) == at;
 }
 
 void qwen_ggml_lost(qwen_ctx_t *ctx) {
@@ -541,19 +544,35 @@ void qwen_ggml_lost(qwen_ctx_t *ctx) {
     ctx->gpu_failed = 1;
 }
 
-void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
-    gdec_t *g = (gdec_t *)ctx->ggml_dec;
-    if (!g) return;
+static void gdec_free(gdec_t *g) {
     state_free(g);
-    ggml_backend_buffer_free(g->wbuf);
-    ggml_free(g->wctx);
-    if (g->ebuf) ggml_backend_buffer_free(g->ebuf);
-    if (g->ectx) ggml_free(g->ectx);
-    qa_ggml_files_free(g->files);
-    ggml_backend_free(g->cpu);
-    ggml_backend_free(g->dev);
+    if (!g->shares) {
+        ggml_backend_buffer_free(g->wbuf);
+        ggml_free(g->wctx);
+        if (g->ebuf) ggml_backend_buffer_free(g->ebuf);
+        if (g->ectx) ggml_free(g->ectx);
+        qa_ggml_files_free(g->files);
+    }
+    if (g->cpu) ggml_backend_free(g->cpu);
+    if (g->dev) ggml_backend_free(g->dev);
     free(g);
+}
+
+void qwen_ggml_decoder_free(qwen_ctx_t *ctx) {
+    if (ctx->ggml_dec) gdec_free((gdec_t *)ctx->ggml_dec);
     ctx->ggml_dec = NULL;
+}
+
+void *qa_ggml_share(const void *ggml_dec, const qwen_config_t *cfg) {
+    const gdec_t *of = (const gdec_t *)ggml_dec;
+    gdec_t *g = (gdec_t *)calloc(1, sizeof(*g));
+    if (!g) return NULL;
+    memcpy(g, of, offsetof(gdec_t, shares));
+    g->shares = 1;
+    if (backends_new(g, ggml_backend_get_device(of->dev)) == 0 && state_new(g, cfg) == 0) return g;
+    qa_log("ggml: no GPU memory for another transcription\n");
+    gdec_free(g);
+    return NULL;
 }
 
 /* --debug: once per graph kind, where its nodes ran. */
@@ -1030,35 +1049,15 @@ static int warm_shape(qwen_ctx_t *ctx, const warm_shape_t *s, const float *zeros
 
 static void *warm_worker(void *arg) {
     warm_qwen_t *w = (warm_qwen_t *)arg;
-    const gdec_t *g0 = (const gdec_t *)w->ctx->ggml_dec;
-    qwen_ctx_t *ctx = (qwen_ctx_t *)malloc(sizeof(*ctx));
-    gdec_t *g = (gdec_t *)malloc(sizeof(*g));
+    qwen_ctx_t *ctx = qa_ctx_share(w->ctx);
     size_t mel = 128 * WARM_STEM, emb = (size_t)WARM_MAX_LEN * w->ctx->config.dec_hidden;
     float *zeros = (float *)calloc(mel > emb ? mel : emb, sizeof(float));
-    int ok = ctx && g && zeros;
-    if (ok) {
-        *ctx = *w->ctx;
-        *g = *g0;                 /* the weights; the rest is this thread's own */
-        ctx->ggml_dec = g;
-        g->dev = g->cpu = NULL;
-        g->sched = NULL;
-        g->probe_ctx = g->kvctx = NULL;
-        g->kvbuf = NULL;
-        g->meta = NULL;
-        g->mask = NULL;
-        g->logits = NULL;
-        g->mask_cap = g->logits_cap = 0;
-        ok = backends_new(g, ggml_backend_get_device(g0->dev)) == 0 && state_new(g, &ctx->config) == 0;
-        for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; )
-            ok = warm_shape(ctx, &w->shapes[k], zeros) == 0;
-        state_free(g);
-        if (g->cpu) ggml_backend_free(g->cpu);
-        if (g->dev) ggml_backend_free(g->dev);
-    }
+    int ok = ctx && zeros;
+    for (int k; ok && (k = qa_warm_next(&w->run)) >= 0; )
+        ok = warm_shape(ctx, &w->shapes[k], zeros) == 0;
     if (!ok) __atomic_store_n(&w->run.failed, 1, __ATOMIC_RELAXED);
     free(zeros);
-    free(g);
-    free(ctx);
+    qwen_free(ctx);
     return NULL;
 }
 
