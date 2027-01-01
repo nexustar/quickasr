@@ -19,6 +19,9 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#ifdef __APPLE__
+#include "ggml-metal.h"
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -155,6 +158,23 @@ struct qa_ggml_files {
     size_t in_place;
 };
 
+/* The buffers this thread makes from now on hold weights, which the GPU only reads. Metal
+ * would otherwise make the ctx that share them wait for each other. */
+static void weight_buffers(int on) {
+#ifdef __APPLE__
+    ggml_backend_metal_set_read_only_buffers(on != 0);
+#else
+    (void)on;
+#endif
+}
+
+ggml_backend_buffer_t qa_ggml_alloc_weights(struct ggml_context *c, ggml_backend_t dev) {
+    weight_buffers(1);
+    ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c, dev);
+    weight_buffers(0);
+    return b;
+}
+
 qa_ggml_files_t *qa_ggml_files_new(ggml_backend_t dev, void *safetensors) {
     qa_ggml_files_t *f = (qa_ggml_files_t *)calloc(1, sizeof(*f));
     if (!f) return NULL;
@@ -182,7 +202,9 @@ qa_ggml_files_t *qa_ggml_files_new(ggml_backend_t dev, void *safetensors) {
         lo = lo / pg * pg;
         hi = (hi + pg - 1) / pg * pg;
         if (hi > sf->file_size) hi = sf->file_size;
+        weight_buffers(1);
         f->buf[i] = ggml_backend_dev_buffer_from_host_ptr(d, (char *)sf->data + lo, hi - lo, biggest);
+        weight_buffers(0);
         f->lo[i] = lo;
         f->hi[i] = hi;
     }
@@ -493,7 +515,7 @@ int qwen_ggml_decoder_init(qwen_ctx_t *ctx) {
         L->in_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, dim);
         L->post_norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, dim);
     }
-    g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
+    g->wbuf = qa_ggml_alloc_weights(c, g->dev);
     if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); free(g); return -1; }
 
     int bad = qa_ggml_upload_w(g->files, g->tok_emb, &dec->tok_emb);
@@ -773,7 +795,7 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx) {
         g->enc[i].ln2_w = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
         g->enc[i].ln2_b = ggml_new_tensor_1d(c, GGML_TYPE_F32, d);
     }
-    g->ebuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
+    g->ebuf = qa_ggml_alloc_weights(c, g->dev);
     if (!g->ebuf) return -1;
 
     int bad = upload_f32_as_f16(g->c1w, enc->conv1_weight) | upload_f32_as_f16(g->c2w, enc->conv2_weight) |

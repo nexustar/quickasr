@@ -1,0 +1,167 @@
+--- a/include/ggml-metal.h
++++ b/include/ggml-metal.h
+@@ -54,6 +54,10 @@
+ // capture all command buffers committed the next time `ggml_backend_graph_compute` is called
+ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t backend);
+ 
++// the GPU only reads the buffers this thread makes from now on (weights): Metal then does not track
++// hazards on them, which makes the backends that share them wait for each other
++GGML_BACKEND_API void ggml_backend_metal_set_read_only_buffers(bool read_only);
++
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
+ 
+ #ifdef __cplusplus
+--- a/src/ggml-metal/ggml-metal-context.m
++++ b/src/ggml-metal/ggml-metal-context.m
+@@ -30,6 +30,9 @@
+     ggml_metal_device_t  dev;
+     ggml_metal_library_t lib;
+ 
++    // its own, so that backends used at the same time do not wait for each other; nil: the device's
++    id<MTLCommandQueue> queue;
++
+     ggml_metal_event_t ev_cpy;  // for async copies
+     ggml_metal_event_t ev_sync; // destination completion signal
+ 
+@@ -84,6 +87,10 @@
+     bool has_error;
+ };
+ 
++static id<MTLCommandQueue> ggml_metal_get_queue(ggml_metal_t ctx) {
++    return ctx->queue ? ctx->queue : ggml_metal_device_get_queue(ctx->dev);
++}
++
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+@@ -104,9 +111,7 @@
+ 
+         GGML_LOG_INFO("%s: picking default device: %s\n", __func__, [[device name] UTF8String]);
+ 
+-        // TODO: would it be better to have one queue for the backend and one queue for the device?
+-        //       the graph encoders and async ops would use the backend queue while the sync ops would use the device queue?
+-        //res->queue = [device newCommandQueue]; [TAG_QUEUE_PER_BACKEND]
++        // the sync ops use the device queue, the graphs and async ops the backend's
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(dev);
+         if (queue == nil) {
+             GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+@@ -130,6 +135,8 @@
+             }
+         }
+ 
++        res->queue = [device newCommandQueue];
++
+         res->ev_cpy  = ggml_metal_device_event_init(dev);
+         res->ev_sync = ggml_metal_device_event_init(dev);
+ 
+@@ -237,7 +244,7 @@
+ 
+     Block_release(ctx->encode_async);
+ 
+-    //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
++    [ctx->queue release];
+ 
+     dispatch_release(ctx->d_queue);
+ 
+@@ -342,7 +349,7 @@
+ 
+         // queue the copy operation into the queue of the Metal context
+         // this will be queued at the end, after any currently ongoing GPU operations
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandQueue> queue = ggml_metal_get_queue(ctx);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+ 
+@@ -388,7 +395,7 @@
+ 
+         // queue the copy operation into the queue of the Metal context
+         // this will be queued at the end, after any currently ongoing GPU operations
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandQueue> queue = ggml_metal_get_queue(ctx);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+ 
+@@ -561,7 +568,7 @@
+         }
+ 
+         // short-hand
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandQueue> queue = ggml_metal_get_queue(ctx);
+ 
+         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
+         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
+@@ -738,7 +745,7 @@
+ 
+ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+     @autoreleasepool {
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandQueue> queue = ggml_metal_get_queue(ctx);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+ 
+         ggml_metal_event_encode_signal(ev, cmd_buf);
+@@ -754,7 +761,7 @@
+ 
+ void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+     @autoreleasepool {
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandQueue> queue = ggml_metal_get_queue(ctx);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+ 
+         ggml_metal_event_encode_wait(ev, cmd_buf);
+--- a/src/ggml-metal/ggml-metal-device.m
++++ b/src/ggml-metal/ggml-metal-device.m
+@@ -1,4 +1,6 @@
+ #import "ggml-metal-device.h"
++
++#import "ggml-metal.h"
+ #import "ggml-metal-fusion.h"
+ 
+ #import "ggml-impl.h"
+@@ -2281,6 +2283,16 @@
+     return data;
+ }
+ 
++static _Thread_local bool g_read_only_buffers = false;
++
++void ggml_backend_metal_set_read_only_buffers(bool read_only) {
++    g_read_only_buffers = read_only;
++}
++
++static MTLResourceOptions ggml_metal_buffer_options(MTLResourceOptions options) {
++    return g_read_only_buffers ? options | MTLResourceHazardTrackingModeUntracked : options;
++}
++
+ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
+     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+ 
+@@ -2320,10 +2332,10 @@
+             if (props_dev->use_shared_buffers && shared) {
+                 res->buffers[0].metal = [res->dev->mtl_device newBufferWithBytesNoCopy:res->all_data
+                                                                   length:size_aligned
+-                                                                 options:MTLResourceStorageModeShared
++                                                                 options:ggml_metal_buffer_options(MTLResourceStorageModeShared)
+                                                              deallocator:nil];
+             } else {
+-                res->buffers[0].metal = [res->dev->mtl_device newBufferWithLength:size_aligned options:MTLResourceStorageModePrivate];
++                res->buffers[0].metal = [res->dev->mtl_device newBufferWithLength:size_aligned options:ggml_metal_buffer_options(MTLResourceStorageModePrivate)];
+             }
+         }
+ 
+@@ -2387,7 +2399,7 @@
+         res->buffers[res->n_buffers].metal = nil;
+ 
+         if (size_aligned > 0) {
+-            res->buffers[res->n_buffers].metal = [res->dev->mtl_device newBufferWithBytesNoCopy:ptr length:size_aligned options:MTLResourceStorageModeShared deallocator:nil];
++            res->buffers[res->n_buffers].metal = [res->dev->mtl_device newBufferWithBytesNoCopy:ptr length:size_aligned options:ggml_metal_buffer_options(MTLResourceStorageModeShared) deallocator:nil];
+ 
+             if (res->buffers[res->n_buffers].metal == nil) {
+                 GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
+@@ -2414,7 +2426,7 @@
+             res->buffers[res->n_buffers].metal = nil;
+ 
+             if (size_step_aligned > 0) {
+-                res->buffers[res->n_buffers].metal = [res->dev->mtl_device newBufferWithBytesNoCopy:(void *) ((uint8_t *) ptr + i) length:size_step_aligned options:MTLResourceStorageModeShared deallocator:nil];
++                res->buffers[res->n_buffers].metal = [res->dev->mtl_device newBufferWithBytesNoCopy:(void *) ((uint8_t *) ptr + i) length:size_step_aligned options:ggml_metal_buffer_options(MTLResourceStorageModeShared) deallocator:nil];
+ 
+                 if (res->buffers[res->n_buffers].metal == nil) {
+                     GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_step_aligned / 1024.0 / 1024.0);

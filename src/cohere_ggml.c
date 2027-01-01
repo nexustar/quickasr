@@ -317,7 +317,7 @@ int co_gpu_init(co_model_t *m, void *safetensors) {
         G->up = qa_ggml_new_w(g->files, c, &dl->up);
         G->down = qa_ggml_new_w(g->files, c, &dl->down);
     }
-    g->wbuf = ggml_backend_alloc_ctx_tensors(c, g->dev);
+    g->wbuf = qa_ggml_alloc_weights(c, g->dev);
     if (!g->wbuf) { qa_log("ggml: weight allocation failed\n"); co_gpu_free(m); return -1; }
 
     int bad = up_f16_from_f32(g->c0w, m->c0_w) | up_f32(g->c0b, m->c0_b) | up_f32(g->c2w, m->c2_w) |

@@ -149,20 +149,20 @@ whatever the number); an 11 s clip over and over, streams fed as fast as they ta
 |---|---|---|
 | Qwen3-ASR 0.6B, CPU, offline | 15.4x, 0.19 GB | 23.9x, 0.57 GB |
 | Qwen3-ASR 0.6B, CPU, stream | 5.7x, 0.19 GB | 9.2x, 0.55 GB |
-| Qwen3-ASR 0.6B, GPU, offline | 24.1x, 0.77 GB | 32.5x, 0.83 GB |
-| Qwen3-ASR 0.6B, GPU, stream | 11.8x, 0.79 GB | 15.9x, 0.88 GB |
+| Qwen3-ASR 0.6B, GPU, offline | 24.1x, 0.77 GB | 33.2x, 0.83 GB |
+| Qwen3-ASR 0.6B, GPU, stream | 11.8x, 0.79 GB | 16.4x, 0.88 GB |
 | Qwen3-ASR 1.7B, CPU, offline | 7.7x, 0.31 GB | 9.9x, 0.94 GB |
-| Qwen3-ASR 1.7B, GPU, offline | 14.3x, 1.33 GB | 16.8x, 1.40 GB |
+| Qwen3-ASR 1.7B, GPU, offline | 14.3x, 1.33 GB | 17.6x, 1.40 GB |
 | Cohere Nano, CPU, offline | 50.3x, 0.14 GB | 88.2x, 0.50 GB |
-| Cohere Nano, GPU, offline | 80.8x, 0.17 GB | 102x, 0.43 GB |
-| Cohere Nano, GPU, stream | 25.3x, 0.19 GB | 29.5x, 0.50 GB |
-| Cohere 2B, GPU, offline | 26.8x, 0.21 GB | 32.0x, 0.57 GB |
+| Cohere Nano, GPU, offline | 80.8x, 0.17 GB | 121x, 0.43 GB |
+| Cohere Nano, GPU, stream | 25.3x, 0.19 GB | 37x, 0.50 GB |
+| Cohere 2B, GPU, offline | 26.8x, 0.21 GB | 34.9x, 0.57 GB |
 
 One call leaves part of the machine idle: on the CPU it keeps about 3 of the 8 cores busy (6 threads
 are 1.5x as fast as one), on the GPU it has the GPU wait for the CPU 13-18% of the time, and the
 small kernels of a decoding step do not fill it. Several calls fill these gaps, but each takes
-longer than alone. Four processes do as much on the CPU and, for Cohere Nano, more on the GPU (121x),
-with more memory: Qwen3-ASR 0.6B takes 0.8 GB on the CPU and 3.1 GB on the GPU then. All of this is on the Mac; on Vulkan
+longer than alone. Four processes do no more than four calls in one, with more memory: Qwen3-ASR
+0.6B takes 0.8 GB on the CPU and 3.1 GB on the GPU then. All of this is on the Mac; on Vulkan
 several at once have not been measured.
 
 ## Model Formats

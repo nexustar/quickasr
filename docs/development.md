@@ -290,6 +290,9 @@ stays finite far below zero.
   own, those before it are shared and only read after loading.
 - The kernels' buffers are a `qa_scratch_t` per ctx; the entry points set it for their
   thread with `qa_scratch_use()`.
+- On Metal, `scripts/ggml-metal-several.patch` keeps the ctx from waiting for each other on the GPU:
+  each backend has a command queue of its own, and Metal does not track hazards on the buffers
+  of `qa_ggml_alloc_weights()`, so nothing may write to them on the GPU.
 - All inferences use one thread pool with a queue of jobs. The caller works on its own job
   only, so it never waits for another inference. A job has the same parts whatever else
   runs, which keeps the results the same.

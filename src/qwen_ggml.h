@@ -60,6 +60,7 @@ int qwen_ggml_encoder_init(qwen_ctx_t *ctx);
  * QUICKASR_GPU_COPY=1, which copies everything. */
 typedef struct qa_ggml_files qa_ggml_files_t;
 struct ggml_backend;
+struct ggml_backend_buffer;
 struct ggml_context;
 struct ggml_tensor;
 qa_ggml_files_t *qa_ggml_files_new(struct ggml_backend *dev, void *safetensors);
@@ -69,6 +70,8 @@ void qa_ggml_files_free(qa_ggml_files_t *f);
  * already has its memory. Then its upload, 0 on success. */
 struct ggml_tensor *qa_ggml_new_w(qa_ggml_files_t *f, struct ggml_context *c, const qwen_w_t *w);
 int qa_ggml_upload_w(qa_ggml_files_t *f, struct ggml_tensor *t, const qwen_w_t *w);
+/* Allocate the tensors of c, which hold weights: the GPU may not write to them. */
+struct ggml_backend_buffer *qa_ggml_alloc_weights(struct ggml_context *c, struct ggml_backend *dev);
 float *qwen_ggml_encoder_forward(qwen_ctx_t *ctx, const float *mel, int mel_frames, int *out_seq_len);
 #endif
 
